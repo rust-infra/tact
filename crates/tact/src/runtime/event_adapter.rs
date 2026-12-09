@@ -8,17 +8,15 @@ use std::{
 use tact_agent_api::{
     AgentEvent, AgentNotice, EventDelivery, EventPort, MessageDelta, ModelCallKind,
     ProviderActivity, ProviderActivityKind, ProviderActivityPhase, ThinkingDelta, ToolDescriptor,
-    ToolExecutionResult, ToolExecutionStatus, ToolOutputChunk,
+    ToolDetail, ToolExecutionResult, ToolExecutionStatus, ToolOutputChunk, ToolPopup,
+    ToolPresentation, ToolVisualKind,
 };
 use tact_protocol::{
     AgentUpdate, ModelCallParams, PlanStep, StepResult, StepStatus, ThinkingChunk,
     ToolOutputChunk as HostToolOutputChunk, ToolPresentationInfo, UpdateSink,
 };
 
-use super::{
-    host_neutral_token_usage,
-    tool_presentation::{presentation_from_metadata, step_detail_for_presentation},
-};
+use super::{host_neutral_token_usage, tool_presentation::step_detail_for_presentation};
 
 #[derive(Clone)]
 struct TrackedTool {
@@ -523,21 +521,46 @@ impl TactEventBridge {
 }
 
 fn descriptor_host_fields(descriptor: &ToolDescriptor) -> (String, String, ToolPresentationInfo) {
-    let arg_full = descriptor
-        .metadata
-        .get("arg_full")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let arg_summary = descriptor
-        .metadata
-        .get("arg_summary")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let presentation =
-        presentation_from_metadata(&descriptor.name, descriptor.metadata.get("presentation"));
-    (arg_full, arg_summary, presentation)
+    let policy = &descriptor.policy;
+    (
+        policy.arg_full.clone(),
+        policy.arg_summary.clone(),
+        host_presentation(&policy.presentation, &descriptor.name),
+    )
+}
+
+fn host_presentation(presentation: &ToolPresentation, fallback_name: &str) -> ToolPresentationInfo {
+    ToolPresentationInfo {
+        visual_kind: match presentation.visual_kind {
+            ToolVisualKind::Generic => tact_protocol::ToolVisualKind::Generic,
+            ToolVisualKind::FileWrite => tact_protocol::ToolVisualKind::FileWrite,
+            ToolVisualKind::FileRead => tact_protocol::ToolVisualKind::FileRead,
+            ToolVisualKind::FileEdit => tact_protocol::ToolVisualKind::FileEdit,
+            ToolVisualKind::Command => tact_protocol::ToolVisualKind::Command,
+            ToolVisualKind::Task => tact_protocol::ToolVisualKind::Task,
+            ToolVisualKind::Subagent => tact_protocol::ToolVisualKind::Subagent,
+            ToolVisualKind::Sleep => tact_protocol::ToolVisualKind::Sleep,
+        },
+        display_name: if presentation.display_name.is_empty() {
+            fallback_name.to_string()
+        } else {
+            presentation.display_name.clone()
+        },
+        keep_full_live_output: presentation.keep_full_live_output,
+        detail: match &presentation.detail {
+            ToolDetail::None => tact_protocol::ToolDetailKind::None,
+            ToolDetail::Result => tact_protocol::ToolDetailKind::Result,
+            ToolDetail::InputField { field } => {
+                tact_protocol::ToolDetailKind::InputField(field.clone())
+            }
+        },
+        popup: match presentation.popup {
+            ToolPopup::None => tact_protocol::ToolPopupKind::None,
+            ToolPopup::SubagentTranscript => tact_protocol::ToolPopupKind::SubagentTranscript,
+        },
+        compact_result_to_meta: presentation.compact_result_to_meta,
+        keep_live: presentation.keep_live,
+    }
 }
 
 fn generic_arg_summary(input: &serde_json::Value) -> String {
@@ -623,7 +646,7 @@ mod tests {
         MessageOrigin, ModelEvent, ProviderActivity, ProviderActivityKind, ProviderActivityPhase,
         StopReason, TokenUsage, ToolCall, ToolExecutionError, ToolExecutionErrorKind,
         ToolExecutionResult, ToolExecutionStatus, ToolOutcome, ToolOutputChunk as NeutralChunk,
-        ToolOutputStream as NeutralStream,
+        ToolOutputStream as NeutralStream, ToolPermissionPrompt, ToolPolicy, ToolRisk,
     };
     use tokio::sync::mpsc;
 
@@ -1025,19 +1048,28 @@ mod tests {
             descriptor: Some(ToolDescriptor {
                 name: "read_file".into(),
                 description: "read".into(),
-                metadata: serde_json::json!({
-                    "arg_full": "README.md",
-                    "arg_summary": "README.md",
-                    "presentation": {
-                        "visual_kind": "file_read",
-                        "display_name": "Read",
-                        "keep_full_live_output": false,
-                        "detail": {"kind": "result"},
-                        "popup": "none",
-                        "compact_result_to_meta": false,
-                        "keep_live": false
-                    }
-                }),
+                policy: ToolPolicy {
+                    stable_name: "read_file".into(),
+                    risk: ToolRisk::Read,
+                    permission_prompt: ToolPermissionPrompt::Path {
+                        field: "path".into(),
+                    },
+                    sensitive: None,
+                    redaction_target: None,
+                    auto_approved: false,
+                    arg_full: "README.md".into(),
+                    arg_summary: "README.md".into(),
+                    presentation: ToolPresentation {
+                        visual_kind: ToolVisualKind::FileRead,
+                        display_name: "Read".into(),
+                        keep_full_live_output: false,
+                        detail: ToolDetail::Result,
+                        popup: ToolPopup::None,
+                        compact_result_to_meta: false,
+                        keep_live: false,
+                    },
+                },
+                metadata: serde_json::Value::Null,
             }),
         });
         bridge.emit(AgentEvent::ToolProgress {

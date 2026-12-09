@@ -13,6 +13,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::{i18n::Language, theme::Theme};
 
 pub(crate) mod app;
+#[allow(unused_imports)] // `OverlayPopup` names the overlay identity; tests assert on it.
+pub(crate) use app::surface::{MainSurface, OverlayPopup};
 mod file_picker;
 mod input_history;
 mod slash_command;
@@ -28,7 +30,8 @@ pub(crate) use agent_tui_kit::state::log::{LogCoordinator, LogItem, LogItemKind,
 pub(crate) use agent_tui_kit::state::log_scroll::LogScroll;
 #[allow(unused_imports)] // PopupHitRow is re-exported for tui's test code (hit-row helpers)
 pub(crate) use agent_tui_kit::state::mouse_state::{
-    CardSelection, LogSelection, MouseState, PopupHitRow, PopupTextHit, SurfaceId, TextPosition,
+    CardSelection, LogSelection, LogTarget, MouseState, PopupHitRow, PopupTextHit, SurfaceId,
+    TextPosition,
 };
 pub(crate) use agent_tui_kit::state::select_popup::SelectPopup;
 pub(crate) use agent_tui_kit::state::selection::PopupTextSelection;
@@ -155,12 +158,11 @@ pub struct App {
     pub(crate) model_context_window: Option<usize>,
     pub(crate) log: LogCoordinator,
     pub(crate) status: Status,
-    /// Component registry (whole-App switch, plan step 9): owns the plan,
-    /// thinking, stream, tool, status-bar and task-panel components; the shell
-    /// reads/mutates their state via the typed accessors in `app/registry.rs`
-    /// and routes updates through `dispatch_components` (agent.rs). The shared
-    /// `LogCoordinator` stays shell-owned (decision in task #42).
-    pub(crate) registry: agent_tui_kit::components::ComponentRegistry,
+    /// The one typed session log: plan, tool cards, streaming parse state,
+    /// status-bar stats and the sticky panels. Every agent update is applied
+    /// here (`apply_session_update`), and a tool card owns its log rows from
+    /// the moment it exists.
+    pub(crate) session: agent_tui_kit::state::TuiSessionLog,
     pub(crate) agent_rx: tact_protocol::UpdateReceiver,
     pub(crate) account_rx: Option<UnboundedReceiver<AccountUpdate>>,
     pub(crate) plugin_rx: UnboundedReceiver<PluginEvent>,
@@ -171,11 +173,14 @@ pub struct App {
     // Scroll
     pub(crate) log_scroll: LogScroll,
     // Panels
-    pub(crate) show_history: bool,
-    pub(crate) show_help: bool,
-    pub(crate) show_subagent_view: bool,
-    /// The trajectory page owns the main area while set.
-    pub(crate) show_trajectory: bool,
+    /// The one surface that owns the main area (`surface.rs`).
+    ///
+    /// Replaces the four `show_*` booleans this used to carry: a page switch is
+    /// now an assignment, so an opener cannot leave another surface set.
+    pub(crate) surface: app::surface::MainSurface,
+    /// Which modal overlay owns the popup layer. Payloads stay with their
+    /// domain state; this enum is the sole authority for routing and lifecycle.
+    pub(crate) overlay_owner: Option<OverlayPopup>,
     /// The run's ledger. Filled at ingestion because several fields it needs
     /// are discarded downstream; see `agent_tui_kit::state::trajectory`.
     pub(crate) trajectory: agent_tui_kit::state::trajectory::TrajectoryLog,

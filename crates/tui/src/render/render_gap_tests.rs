@@ -538,7 +538,7 @@ fn diff_popup_scroll_skips_leading_lines() {
 fn code_popup_scroll_skips_leading_lines() {
     use ratatui::text::Line;
 
-    use crate::widgets::state::{CodeBlock, CodePopup};
+    use crate::widgets::state::{CodeBlock, CodePopup, OverlayPopup};
 
     let mut app = make_app();
     let content: String = (1..=15)
@@ -554,6 +554,7 @@ fn code_popup_scroll_skips_leading_lines() {
         content: content.clone(),
         styled,
     });
+    app.activate_overlay(OverlayPopup::Code);
     app.code_popup = Some(CodePopup {
         block_id: "test-code".into(),
         lang: "rust".into(),
@@ -602,7 +603,7 @@ fn narrow_terminal_renders_without_empty_frame() {
 fn thinking_popup_scroll_shows_later_lines() {
     use ratatui::text::Line;
 
-    use crate::widgets::state::{ThinkingBlock, ThinkingPopup};
+    use crate::widgets::state::{OverlayPopup, ThinkingBlock, ThinkingPopup};
 
     let mut app = make_app();
     let markdown: Vec<Line> = (1..=12)
@@ -625,6 +626,7 @@ fn thinking_popup_scroll_shows_later_lines() {
         elapsed: Duration::from_millis(5),
         span: None,
     });
+    app.activate_overlay(OverlayPopup::Thinking);
     app.thinking_mut().popup = Some(ThinkingPopup {
         block_id: "test-thinking".into(),
         phys_idx: 0,

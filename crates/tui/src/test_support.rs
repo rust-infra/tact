@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     headless_loop::{build_auto_confirm_response, make_headless_app},
     render::test_harness::{make_app, render_app_terminal, render_app_text, render_main_area_text},
-    widgets::state::{App, InputMode, Status},
+    widgets::state::{App, InputMode, MainSurface, Status},
 };
 
 /// Thin wrapper around [`App`] for integration tests outside the `tui` crate.
@@ -142,7 +142,7 @@ impl TestApp {
     }
 
     pub fn close_diff_popup(&mut self) {
-        self.0.close_diff_popup();
+        self.0.close_overlay_popup();
     }
 
     pub fn tool_block_count(&self) -> usize {
@@ -150,19 +150,19 @@ impl TestApp {
     }
 
     pub fn is_help_visible(&self) -> bool {
-        self.0.show_help
+        self.0.on_help()
     }
 
     pub fn is_history_visible(&self) -> bool {
-        self.0.show_history
+        self.0.on_history()
     }
 
     pub fn toggle_help(&mut self) {
-        self.0.show_help = !self.0.show_help;
+        self.0.toggle_page(MainSurface::Help);
     }
 
     pub fn toggle_history(&mut self) {
-        self.0.show_history = !self.0.show_history;
+        self.0.toggle_page(MainSurface::History);
     }
 
     pub fn is_select_mode(&self) -> bool {
@@ -305,11 +305,11 @@ impl HeadlessApp {
     }
 
     pub fn is_help_visible(&self) -> bool {
-        self.inner.show_help
+        self.inner.on_help()
     }
 
     pub fn is_history_visible(&self) -> bool {
-        self.inner.show_history
+        self.inner.on_history()
     }
 
     pub fn tool_block_count(&self) -> usize {

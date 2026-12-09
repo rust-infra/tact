@@ -216,20 +216,16 @@ impl App {
             log: &self.log,
             code_blocks: &self.code_blocks,
             mermaid_blocks: &self.mermaid_blocks,
-            tools: self.tools().state(),
-            thinking: self.thinking().state(),
-            // The log owns the turn boundaries; the kit only asks. Rebuilt
-            // with `visible_indices` in `prepare_log_frame`.
-            turn_boundary_rows: &self.log_scroll.turn_boundary_rows,
-            commentary_runs: &self.log_scroll.commentary_runs,
-            runs_covered_by_region: &self.log_scroll.runs_covered_by_region,
-            stream: self.stream().state(),
+            tools: self.tools(),
+            thinking: self.thinking(),
+            projection: self.log_scroll.projection(),
+            stream: self.stream(),
             mouse: &self.mouse,
             skills_data: &self.skills_data,
             log_top_inset: self.log_scroll.pinned_top_inset,
             loading_idx: self.loading_idx,
             spinner_frame: self.spinner_frame,
-            status_bar: self.status_bar().state(),
+            status_bar: self.status_bar(),
             status: &self.status,
             input_mode: self.input_mode,
             focused_panel: self.focused_panel,
@@ -241,7 +237,7 @@ impl App {
             flash_msg: self.flash_msg.as_ref().map(|(m, _)| m.as_str()),
             copy_flash: self.copy_flash_at.is_some(),
             account: self.account_rx.as_ref().map(|_| &self.account),
-            plan: self.plan().state(),
+            plan: self.plan(),
             input: &self.input,
             input_cursor: self.input_cursor,
             input_scroll: self.input_scroll,
@@ -255,10 +251,10 @@ impl App {
             task_dag_popup: self.task_dag_popup.as_ref(),
             task_history: &self.task_history,
             select: &self.select,
-            goal_panel: self.goal_panel().state(),
-            task_panel: self.task_panel().state(),
-            subagent_panel: self.subagent_panel().state(),
-            background_panel: self.background_panel().state(),
+            goal_panel: self.goal_panel(),
+            task_panel: self.task_panel(),
+            subagent_panel: self.subagent_panel(),
+            background_panel: self.background_panel(),
         }
     }
 
@@ -326,9 +322,7 @@ impl App {
     pub(crate) fn apply_language(&mut self, language: Language) {
         self.language = language;
         let msgs = self.msgs();
-        self.thinking_mut().set_messages(msgs);
-        self.stream_mut().set_messages(msgs);
-        self.tools_mut().set_messages(msgs);
+        self.session.set_messages(msgs);
     }
 }
 

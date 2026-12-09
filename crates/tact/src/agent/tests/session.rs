@@ -238,8 +238,7 @@ async fn ensure_session_restores_matching_provider_state() {
         .await
         .expect("matching state must load");
 
-    let Some(ProviderConversationState::OpenAiResponses(loaded)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(loaded)) = agent.provider_state() else {
         panic!("provider state must be loaded from the store");
     };
     assert_eq!(loaded.compaction_id.as_deref(), Some("cmp_1"));
@@ -284,7 +283,7 @@ async fn ensure_session_rejects_provider_state_bound_to_other_base_url() {
         "error must describe the binding mismatch, got: {error}"
     );
     assert!(
-        agent.runtime.provider_state.is_none(),
+        agent.provider_state().is_none(),
         "mismatched state must not be adopted"
     );
 }

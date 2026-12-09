@@ -17,7 +17,7 @@ pub struct StatusBarState {
     /// resume). Incremented by the TUI at task dispatch.
     pub turn_user: u32,
     /// LLM turns (agent-loop iterations) completed in the current task.
-    /// Written by [`crate::components::status_bar::StatusBarComponent`] on
+    /// Written by [`crate::state::TuiSessionLog`] on
     /// `AgentUpdate::TurnStats`, reset by the host at task dispatch.
     pub turn_llm: u32,
     /// Agent-loop turn cap (`Agent::max_turns`) reported by the last

@@ -39,18 +39,21 @@ pub(crate) fn render_subagent_view(frame: &mut Frame, area: Rect, app: &mut App)
     // Prepare: rebuild layout when transcript grew, width changed, etc.
     // Use the narrowed body width so the layout matches the rendered area.
     let messages = app.msgs();
+    // Field-split borrow: the popup map and the tool state are two fields of
+    // the app, so both can be held at once.
+    let App {
+        subagent_popups,
+        session,
+        theme,
+        ..
+    } = app;
     if let Some(id) = app.active_subagent_popup.clone()
-        && let Some(popup) = app.subagent_popups.get_mut(&id)
+        && let Some(popup) = subagent_popups.get_mut(&id)
     {
-        let tools_state = app
-            .registry
-            .get::<agent_tui_kit::components::ToolComponent>()
-            .expect("tool component registered")
-            .state();
         agent_tui_kit::render::popups::subagent_popup::prepare_subagent_popup(
             popup,
-            tools_state,
-            &app.theme,
+            session.tools(),
+            theme,
             &messages,
             body_area.width,
         );
@@ -148,9 +151,10 @@ pub(crate) fn render_subagent_view(frame: &mut Frame, area: Rect, app: &mut App)
     frame.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
 
     // Body: reuse the kit's body renderer (no chrome).
-    let surface = super::render_with_ctx(app, frame, body_area, |frame, area, ctx| {
-        agent_tui_kit::render::popups::subagent_popup::render_subagent_body(frame, area, ctx)
-    });
+    let surface = {
+        let ctx = app.render_ctx();
+        agent_tui_kit::render::popups::subagent_popup::render_subagent_body(frame, body_area, &ctx)
+    };
 
     // Scrollbar on the right edge of the body.
     if scrollbar_w > 0

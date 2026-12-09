@@ -49,6 +49,20 @@ The scheduler and resource conflict rules are in
 
 `crates/agent_tui_kit/src/state/ui_types.rs` defines the reusable TUI states.
 
+Two of them are the TUI's own closed sets rather than kit types:
+`MainSurface` (which page owns the main area: `Log`, `History`, `Help`,
+`Subagent`, `Trajectory`) and `OverlayPopup` (which overlay is on top). Both
+live in `crates/tui/src/widgets/state/app/surface.rs`; the four `show_*` booleans
+and the hand-written overlay dispatch chains they replaced are gone, so a page
+switch or an overlay close is one match over one value.
+
+The overlay enum is the shared **route**, not a second copy of popup data. The
+payload stays with its domain state (`ThinkingState`, `ToolState`, or `App`) so
+existing render contexts can borrow it directly. `activate_overlay` clears all
+other payloads and stale pointer geometry; shared operations dispatch only on
+the route. This preserves ownership without allowing an inactive stale payload
+to become visible or receive input.
+
 ```rust
 pub enum Status {
     Idle,
@@ -112,10 +126,25 @@ same class.
 `AgentLoopStop::EmptyTurn` — a turn that left no text, tool call or image — is
 retried by the driver before it is reported, with the protocol's
 `TRY_AGAIN_PROMPT` (the text the reader's `Try again` sends). The budget is
-`MAX_EMPTY_TURN_RETRIES` (2) in the `SubmitTask` loop of
-`crates/tact_host/src/driver.rs`; only when it is spent does the empty turn reach
-`AgentUpdate::Error` and `Failed`. A cancellation ends the retries, so a stop the
-reader asked for is never followed by a prompt they did not.
+`MAX_EMPTY_TURN_RETRIES` (2) in `crates/tact_host/src/turn_runner.rs`, which
+both the TUI driver and the headless CLI share; only when it is spent does the
+empty turn reach `AgentUpdate::Error` and `Failed`. A cancellation ends the
+retries, so a stop the reader asked for is never followed by a prompt they did
+not.
+
+## Desktop host batch
+
+`crates/desktop_core/src/session_machine.rs` reduces one batch of `HostEvent`s
+to typed `HostBatchEffect`s: the controller drains a batch, hands it to
+`SessionStateMachine::apply_host_batch`, and applies what comes back (one
+coalesced `AgentUpdate`, a run edge, a failure banner). The scan used to happen
+four times per batch in the controller, and a `RunFailed` followed by an
+`AgentUpdate::Error` lost `retryable` because the second overwrote the first;
+`coalesce_agent_updates` keeps the richer failure now.
+
+The reducer's `active_run_id()` is the sole authority for "is a run live" —
+`DesktopState` and `SessionUiState` no longer keep their own `pending_run` /
+`active_run` copies to drift out of step.
 
 `crates/desktop_core/src/controller.rs` owns the transitions. The UI reads the
 phase from `DesktopSnapshot`; it does not infer host state from individual

@@ -161,7 +161,8 @@ async fn an_in_process_acp_turn_reaches_the_desktop_transcript() {
 
     let transcript = tokio::time::timeout(
         TURN_TIMEOUT,
-        tact_desktop_core::acp_inprocess::transcript_after_prompt(
+        tact_desktop_core::acp_client::transcript_after_prompt(
+            tact_desktop_core::acp_client::AcpTransport::InProcess,
             &config,
             project.path(),
             "say something",
@@ -214,7 +215,8 @@ async fn a_real_acp_turn_reaches_the_desktop_transcript() {
 
     let transcript = tokio::time::timeout(
         TURN_TIMEOUT,
-        tact_desktop_core::acp_host::transcript_after_prompt(
+        tact_desktop_core::acp_client::transcript_after_prompt(
+            tact_desktop_core::acp_client::AcpTransport::Subprocess,
             &config,
             project.path(),
             "say something",

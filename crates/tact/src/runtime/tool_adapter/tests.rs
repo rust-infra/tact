@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use serde_json::json;
 use tact_agent_api::{
     AgentContentBlock, CancelToken, RunContext, RunId, SessionRef, ToolExecutionContext,
     ToolOutputChunk, ToolProgressSink, ToolResolver,

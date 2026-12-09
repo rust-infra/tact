@@ -2594,15 +2594,12 @@ impl SessionActor {
         let _ = reply.send(Ok(self.state.config_options()));
     }
 
-    /// Hand every queued config change to the host. Safe only at an idle
-    /// boundary: the driver parks the model and thinking-budget commands behind
-    /// the active turn, which would also park the `UiResponse` and `Cancel`
-    /// commands a blocked turn needs.
+    /// Flush queued config changes to the host at an idle turn edge.
     ///
-    /// Permission mode is the one config the host applies mid-turn, so it does
-    /// not have to wait — but this path is shared with the model switch and the
-    /// adapter still settles the whole set at the boundary, which keeps the
-    /// client's option list consistent with what it was told applied.
+    /// `tact_host`'s `CommandScheduler` already queues exclusive model/thought
+    /// changes without starving `UiResponse` or `Cancel`; flushing here at the
+    /// turn edge keeps the ACP client's reported `SessionConfigOption` list
+    /// consistent with what actually applied to the completed vs upcoming turn.
     fn apply_config_now(&mut self) {
         // The model must be applied first: a permission change is
         // session-scoped and cheap, but the driver still processes commands in

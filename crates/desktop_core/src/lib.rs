@@ -2,9 +2,7 @@
 
 pub mod acp_bridge;
 #[cfg(feature = "acp-host")]
-pub mod acp_host;
-#[cfg(feature = "acp-host")]
-pub mod acp_inprocess;
+pub mod acp_client;
 mod command_router;
 mod commands;
 mod config;
@@ -17,6 +15,7 @@ mod project;
 mod runtime;
 mod session;
 mod session_lock;
+mod session_machine;
 mod snapshot;
 mod state;
 pub mod trajectory;

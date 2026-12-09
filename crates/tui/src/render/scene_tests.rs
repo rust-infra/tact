@@ -12,7 +12,7 @@ use super::{
 use crate::test_fixtures::StepCall;
 use crate::{
     handlers::execute_palette_command,
-    widgets::state::{App, HistoryEntry, InputMode, Status},
+    widgets::state::{App, HistoryEntry, InputMode, MainSurface, Status},
 };
 
 fn seed_executing_read_step(app: &mut App) {
@@ -273,7 +273,7 @@ fn full_frame_insert_mode_shows_typed_input() {
 #[test]
 fn full_frame_help_panel_replaces_main() {
     let mut app = make_app();
-    app.show_help = true;
+    app.set_main_surface(MainSurface::Help);
 
     let text = render_app_text(&mut app, 100, 30);
 
@@ -286,7 +286,7 @@ fn full_frame_help_panel_replaces_main() {
 #[test]
 fn full_frame_history_panel_lists_tasks() {
     let mut app = make_app();
-    app.show_history = true;
+    app.set_main_surface(MainSurface::History);
     app.task_history.push(HistoryEntry {
         task: "refactor auth module".into(),
         timestamp: "12:00:00".into(),

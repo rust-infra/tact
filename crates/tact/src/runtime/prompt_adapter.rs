@@ -98,6 +98,14 @@ impl SystemPromptAssembler {
     }
 
     pub(crate) fn build(&self, state: &ContextView<'_>) -> Result<String> {
+        self.build_with_mode(state, true)
+    }
+
+    pub(crate) fn build_with_mode(
+        &self,
+        state: &ContextView<'_>,
+        assembled: bool,
+    ) -> Result<String> {
         if let Some(prompt) = &self.static_prompt {
             return Ok(prompt.clone());
         }
@@ -105,6 +113,33 @@ impl SystemPromptAssembler {
         let mut prompt_builder = SystemPrompt::builder();
         if self.responses_prompt {
             prompt_builder.template(responses_prompt_template());
+        }
+        prompt_builder
+            .role(format!(
+                "You are a coding agent operating in {}.",
+                self.workdir.display()
+            ))
+            .guidelines([
+                "Try to understand how to complete the task well before completing it.",
+            ])
+            .constraints([
+                "Think step by step",
+                "Think before you act; respond with your thoughts before calling tools",
+                "Do not make up any assumptions, use tools to get the information you need",
+                "Use the provided tools to interact with the system and accomplish the task",
+                "If you are stuck, or otherwise cannot complete the task, respond with your thoughts and stop",
+                "If the task is completed, or otherwise cannot continue, like requiring user feedback, stop.",
+                "Always end your response with a visible text conclusion; never exit after thinking alone without a text block — even a single-sentence summary of your reasoning result is enough.",
+                "When editing files, always re-read the file first if its content may have changed since you last read it",
+                "If a tool result was truncated and you need the details, re-run the relevant tool (e.g., read_file)",
+                "For small edits to existing files, prefer edit_file over write_file; use write_file only for new files or complete rewrites",
+            ]);
+        if !assembled {
+            return prompt_builder
+                .build()?
+                .to_prompt()
+                .render()
+                .context("failed to render system prompt");
         }
         let memory = if self.settings.memory_enabled {
             self.load_memory_prompt()?
@@ -133,25 +168,6 @@ impl SystemPromptAssembler {
         );
 
         let prompt = prompt_builder
-            .role(format!(
-                "You are a coding agent operating in {}.",
-                self.workdir.display()
-            ))
-            .guidelines([
-                "Try to understand how to complete the task well before completing it.",
-            ])
-            .constraints([
-                "Think step by step",
-                "Think before you act; respond with your thoughts before calling tools",
-                "Do not make up any assumptions, use tools to get the information you need",
-                "Use the provided tools to interact with the system and accomplish the task",
-                "If you are stuck, or otherwise cannot complete the task, respond with your thoughts and stop",
-                "If the task is completed, or otherwise cannot continue, like requiring user feedback, stop.",
-                "Always end your response with a visible text conclusion; never exit after thinking alone without a text block — even a single-sentence summary of your reasoning result is enough.",
-                "When editing files, always re-read the file first if its content may have changed since you last read it",
-                "If a tool result was truncated and you need the details, re-run the relevant tool (e.g., read_file)",
-                "For small edits to existing files, prefer edit_file over write_file; use write_file only for new files or complete rewrites",
-            ])
             .skills_available({
                 let registry = lock_skills(&self.skill_registry);
                 if self.settings.skill_body_auto_inject {

@@ -8,8 +8,8 @@ use super::test_harness::{buffer_text, make_app, render_app_text, render_main_ar
 use crate::handle_mouse_event;
 use crate::test_fixtures::StepCall;
 use crate::widgets::state::{
-    App, CodeBlock, CodePopup, DiffPopup, InputMode, LogItemKind, PopupTextSelection, SurfaceId,
-    ThinkingBlock, ThinkingPopup,
+    App, CodeBlock, CodePopup, DiffPopup, InputMode, LogItemKind, OverlayPopup, PopupTextSelection,
+    SurfaceId, ThinkingBlock, ThinkingPopup,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use tact_protocol::{
@@ -18,6 +18,7 @@ use tact_protocol::{
 };
 
 fn seed_diff_popup(app: &mut App) {
+    app.activate_overlay(OverlayPopup::Diff);
     app.tools_mut().popup = Some(DiffPopup {
         title: "read_file".into(),
         tool_name: Some("read_image".into()),
@@ -53,9 +54,7 @@ fn render_thinking_popup_terminal(app: &mut App, width: u16, height: u16) -> Ter
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("terminal");
     terminal
-        .draw(|frame| {
-            super::popups::thinking_popup::render_thinking_popup(frame, frame.area(), app)
-        })
+        .draw(|frame| super::overlays::render_overlays(frame, frame.area(), app))
         .expect("draw");
     terminal
 }
@@ -69,6 +68,7 @@ fn seed_code_popup(app: &mut App) {
         content: "fn main() {}".into(),
         styled: vec![Line::from("fn main() {}")],
     });
+    app.activate_overlay(OverlayPopup::Code);
     app.code_popup = Some(CodePopup {
         block_id: "test-code".into(),
         lang: "rust".into(),
@@ -91,6 +91,7 @@ fn seed_thinking_popup(app: &mut App) {
         elapsed: Duration::from_millis(10),
         span: None,
     });
+    app.activate_overlay(OverlayPopup::Thinking);
     app.thinking_mut().popup = Some(ThinkingPopup {
         block_id: "test-thinking".into(),
         phys_idx: 0,
@@ -1107,6 +1108,7 @@ fn completed_thinking_popup_separates_adjacent_ordered_list_items() {
         elapsed: Duration::ZERO,
         span: None,
     });
+    app.activate_overlay(OverlayPopup::Thinking);
     app.thinking_mut().popup = Some(ThinkingPopup {
         block_id: "test-thinking".into(),
         phys_idx: 0,
@@ -1472,6 +1474,7 @@ fn diff_popup_renders_unified_diff_markers() {
 +fn yet_another() {}
 ";
     let mut app = make_app();
+    app.activate_overlay(OverlayPopup::Diff);
     app.tools_mut().popup = Some(DiffPopup {
         tool_name: None,
         title: "edit_file".into(),
@@ -1524,6 +1527,7 @@ fn diff_popup_renders_unified_diff_markers() {
 #[test]
 fn diff_popup_no_diff_mode_shows_line_numbers_and_syntax() {
     let mut app = make_app();
+    app.activate_overlay(OverlayPopup::Diff);
     app.tools_mut().popup = Some(DiffPopup {
         tool_name: None,
         title: "read_file".into(),

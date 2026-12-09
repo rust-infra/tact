@@ -45,6 +45,7 @@ pub mod store;
 pub mod subagent;
 pub mod task;
 pub mod team;
+pub mod thought;
 pub mod tool;
 pub mod ui_responder;
 pub mod upgrade;

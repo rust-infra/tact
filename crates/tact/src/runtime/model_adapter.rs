@@ -1,9 +1,9 @@
 //! Tact's `ModelPort` adapters.
 //!
-//! [`TactModelPort`] is the provider-backed port. [`StatsModelPort`] wraps any
-//! port with the session's `/stats` accounting, because the numbers it reports
-//! (prompt/response characters, thinking blocks, per-call duration) only exist
-//! where the request and response bodies meet — kernel events carry neither.
+//! [`StatsModelPort`] wraps any provider port with the session's `/stats`
+//! accounting, because the numbers it reports (prompt/response characters,
+//! thinking blocks, per-call duration) only exist where the request and
+//! response bodies meet — kernel events carry neither.
 
 use std::{
     sync::{Arc, RwLock},
@@ -16,7 +16,7 @@ use tact_agent_api::{
     AgentContentBlock, CancelToken, ModelCapabilities, ModelCursor, ModelError, ModelEvent,
     ModelPort, ModelRequest, ModelResponse, ModelStream,
 };
-use tact_llm::{LlmProvider, ProviderMetadata, ProviderModel};
+use tact_llm::ProviderMetadata;
 
 use super::host_neutral_token_usage;
 use crate::stats::SessionStats;
@@ -26,53 +26,6 @@ use crate::stats::SessionStats;
 pub(crate) struct ActiveModelSnapshot {
     pub model: Arc<dyn ModelPort>,
     pub metadata: ProviderMetadata,
-}
-
-/// Product wrapper around the provider-neutral `tact_llm` model implementation.
-pub(crate) struct TactModelPort {
-    inner: ProviderModel,
-}
-
-impl TactModelPort {
-    pub(crate) fn from_provider(provider: LlmProvider, capabilities: ModelCapabilities) -> Self {
-        Self {
-            inner: ProviderModel::from_provider(provider, capabilities),
-        }
-    }
-}
-
-#[async_trait]
-impl ModelPort for TactModelPort {
-    fn capabilities(&self) -> ModelCapabilities {
-        self.inner.capabilities()
-    }
-
-    async fn stream(
-        &self,
-        request: ModelRequest,
-        cursor: Option<&ModelCursor>,
-        cancel: CancelToken,
-    ) -> Result<ModelStream, ModelError> {
-        self.inner.stream(request, cursor, cancel).await
-    }
-
-    async fn complete(
-        &self,
-        request: ModelRequest,
-        cursor: Option<&ModelCursor>,
-        cancel: CancelToken,
-    ) -> Result<ModelResponse, ModelError> {
-        self.inner.complete(request, cursor, cancel).await
-    }
-
-    async fn compact(
-        &self,
-        request: ModelRequest,
-        cursor: Option<&ModelCursor>,
-        cancel: CancelToken,
-    ) -> Result<ModelResponse, ModelError> {
-        self.inner.compact(request, cursor, cancel).await
-    }
 }
 
 /// Wraps a model port with the `/stats` accounting the kernel events cannot do.
@@ -194,7 +147,9 @@ impl ModelPort for StatsModelPort {
 #[cfg(test)]
 mod tests {
     use tact_agent_api::ModelCallOptions;
-    use tact_llm::{ContentBlock, LlmProvider, MockClient, StopReason as LlmStopReason};
+    use tact_llm::{
+        ContentBlock, LlmProvider, MockClient, ProviderModel, StopReason as LlmStopReason,
+    };
 
     use super::*;
 
@@ -206,14 +161,6 @@ mod tests {
             supports_streaming: true,
             supports_native_compaction: false,
         }
-    }
-
-    #[test]
-    fn capabilities_are_preserved_through_the_product_wrapper() {
-        let client = MockClient::new(Vec::new());
-        let expected = capabilities();
-        let model = TactModelPort::from_provider(LlmProvider::Mock(client), expected.clone());
-        assert_eq!(model.capabilities(), expected);
     }
 
     fn request() -> ModelRequest {
@@ -252,7 +199,7 @@ mod tests {
         )]);
         let stats = Arc::new(RwLock::new(SessionStats::default()));
         let model = StatsModelPort::new(
-            Arc::new(TactModelPort::from_provider(
+            Arc::new(ProviderModel::from_provider(
                 LlmProvider::Mock(client),
                 capabilities(),
             )),

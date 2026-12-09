@@ -6,9 +6,9 @@ use super::{
     cli::CliArgs,
     instruction_sources::InstructionSources,
     types::{
-        AgentSettings, GoalSettings, LlmSettings, McpSettings, ResolvedConfig, SubagentSettings,
-        TactTomlConfig, ToolSettings, UiSettings, VisionImageSettings, VoiceProvider,
-        VoiceSettings,
+        AgentSettings, GoalSettings, LlmSettings, McpSettings, ProviderEntryToml, ResolvedConfig,
+        SubagentSettings, TactTomlConfig, ToolSettings, UiSettings, VisionImageSettings,
+        VoiceProvider, VoiceSettings,
     },
 };
 use crate::permission::PermissionMode;
@@ -294,44 +294,65 @@ pub(crate) fn resolve_responses_compact_threshold(
     })
 }
 
-fn resolve_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<LlmSettings> {
-    let provider = resolve_provider_kind(args, toml_cfg)?;
+struct ResolvedProviderEntry {
+    provider: ProviderKind,
+    protocol: OpenAiProtocol,
+    reasoning_effort: Option<tact_llm::OpenAiReasoningEffort>,
+    api_key: String,
+    base_url: String,
+    model: String,
+    models: Vec<String>,
+}
 
-    let entry = toml_cfg
-        .llm
-        .providers
-        .get(provider.as_str())
-        .ok_or_else(|| {
-            let have: Vec<_> = toml_cfg.llm.providers.keys().cloned().collect();
-            anyhow::anyhow!(
-                "provider '{provider}' not found in llm.providers (have: {})",
-                if have.is_empty() {
-                    "<none>".into()
-                } else {
-                    have.join(", ")
-                }
-            )
-        })?;
+fn provider_entry<'a>(
+    toml_cfg: &'a TactTomlConfig,
+    provider_name: &str,
+    label: &str,
+) -> anyhow::Result<&'a ProviderEntryToml> {
+    toml_cfg.llm.providers.get(provider_name).ok_or_else(|| {
+        let have: Vec<_> = toml_cfg.llm.providers.keys().cloned().collect();
+        anyhow::anyhow!(
+            "{label} '{provider_name}' not found in llm.providers (have: {})",
+            if have.is_empty() {
+                "<none>".into()
+            } else {
+                have.join(", ")
+            }
+        )
+    })
+}
 
-    let api_key = args
-        .api_key
-        .clone()
+/// Resolves the one credential/protocol ladder shared by the main agent and a
+/// subagent. Only the overrides differ; the validation cannot.
+fn resolve_provider_entry(
+    provider: ProviderKind,
+    provider_name: &str,
+    entry: &ProviderEntryToml,
+    api_key_override: Option<&str>,
+    base_url_override: Option<&str>,
+    model_override: Option<&str>,
+    label: &str,
+) -> anyhow::Result<ResolvedProviderEntry> {
+    let api_key = api_key_override
+        .map(str::to_string)
         .or_else(|| entry.api_key.clone())
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("api_key not configured for provider '{provider}'"))?;
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("api_key not configured for {label} '{provider_name}'"))?;
 
-    let base_url = args
-        .base_url
-        .clone()
+    let base_url = base_url_override
+        .map(str::to_string)
         .or_else(|| entry.base_url.clone())
         .or_else(|| provider.default_base_url().map(str::to_string))
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("base_url not configured for provider '{provider}'"))?;
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("base_url not configured for {label} '{provider_name}'"))?;
 
-    let model =
-        args.model.clone().or_else(|| entry.model.clone()).filter(|m| !m.trim().is_empty()).ok_or_else(|| {
+    let model = model_override
+        .map(str::to_string)
+        .or_else(|| entry.model.clone())
+        .filter(|model| !model.trim().is_empty())
+        .ok_or_else(|| {
             anyhow::anyhow!(
-                "model not configured for provider '{provider}'. Set llm.providers.{provider}.model or pass --model"
+                "model not configured for {label} '{provider_name}'. Set [llm.providers.{provider_name}].model or the matching override"
             )
         })?;
 
@@ -351,16 +372,21 @@ fn resolve_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<LlmS
             "protocol 'responses' is only supported for provider 'openai', 'deepseek' or custom OpenAI-compatible providers"
         );
     }
-
     if protocol == OpenAiProtocol::Responses && provider == ProviderKind::DeepSeek {
+        let context = if label == "provider" {
+            String::new()
+        } else {
+            format!("{label}: ")
+        };
         anyhow::bail!(
-            "DeepSeek Responses protocol support is incomplete and not yet production-ready.\n\
+            "{context}DeepSeek Responses protocol support is incomplete and not yet production-ready.\n\
              Please set protocol = \"openai\" (Chat Completions) for the deepseek provider in config.toml:\n\
                [llm.providers.deepseek]\n\
                protocol = \"openai\"\n\
              Or remove the protocol line (Chat Completions is the default)."
         );
     }
+
     let reasoning_effort = entry.reasoning_effort;
     if reasoning_effort.is_some() && !provider.is_openai_compatible() {
         anyhow::bail!(
@@ -368,7 +394,7 @@ fn resolve_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<LlmS
         );
     }
 
-    Ok(LlmSettings {
+    Ok(ResolvedProviderEntry {
         provider,
         protocol,
         reasoning_effort,
@@ -376,6 +402,31 @@ fn resolve_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<LlmS
         base_url,
         model,
         models: entry.models.clone(),
+    })
+}
+
+fn resolve_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<LlmSettings> {
+    let provider = resolve_provider_kind(args, toml_cfg)?;
+    let provider_name = provider.as_str().to_string();
+    let entry = provider_entry(toml_cfg, &provider_name, "provider")?;
+    let resolved = resolve_provider_entry(
+        provider,
+        &provider_name,
+        entry,
+        args.api_key.as_deref(),
+        args.base_url.as_deref(),
+        args.model.as_deref(),
+        "provider",
+    )?;
+
+    Ok(LlmSettings {
+        provider: resolved.provider,
+        protocol: resolved.protocol,
+        reasoning_effort: resolved.reasoning_effort,
+        api_key: resolved.api_key,
+        base_url: resolved.base_url,
+        model: resolved.model,
+        models: resolved.models,
         model_profiles: HashMap::new(), // merged by `resolve_config`
         // Filled in by `resolve_config` once max_tokens and the model context
         // window are resolved (needs both for validation/derivation).
@@ -426,66 +477,19 @@ fn resolve_subagent(
         .parse::<ProviderKind>()
         .map_err(|e| anyhow::anyhow!("subagent provider '{provider_name}' is not valid: {e}"))?;
 
-    let entry = toml_cfg.llm.providers.get(provider_name).ok_or_else(|| {
-        let have: Vec<_> = toml_cfg.llm.providers.keys().cloned().collect();
-        anyhow::anyhow!(
-            "subagent provider '{provider_name}' not found in llm.providers (have: {})",
-            if have.is_empty() {
-                "<none>".into()
-            } else {
-                have.join(", ")
-            }
-        )
-    })?;
-
-    let api_key = entry
-        .api_key
-        .clone()
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!("api_key missing for subagent provider '{provider_name}'")
-        })?;
-
-    let base_url = entry
-        .base_url
-        .clone()
-        .or_else(|| provider_kind.default_base_url().map(str::to_string))
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!("base_url missing for subagent provider '{provider_name}'")
-        })?;
-
-    let model = subagent_cfg
-        .model
-        .clone()
-        .or_else(|| entry.model.clone())
-        .filter(|m| !m.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "model not configured for subagent provider '{provider_name}'. \
-                 Set [agent.subagent].model or [llm.providers.{provider_name}].model"
-            )
-        })?;
-
-    let protocol = entry
-        .protocol
-        .as_deref()
-        .unwrap_or(OpenAiProtocol::default().as_str())
-        .parse::<OpenAiProtocol>()
-        .map_err(anyhow::Error::msg)?;
-
-    if protocol == OpenAiProtocol::Responses && provider_kind == ProviderKind::DeepSeek {
-        anyhow::bail!(
-            "subagent: DeepSeek Responses protocol support is incomplete and not yet production-ready.\n\
-             Please set protocol = \"openai\" (Chat Completions) for the deepseek provider entry in config.toml:\n\
-               [llm.providers.deepseek]\n\
-               protocol = \"openai\"\n\
-             Or remove the protocol line (Chat Completions is the default)."
-        );
-    }
-
-    // Resolve reasoning_effort from the referenced provider entry
-    let reasoning_effort = entry.reasoning_effort;
+    let entry = provider_entry(toml_cfg, provider_name, "subagent provider")?;
+    let resolved = resolve_provider_entry(
+        provider_kind.clone(),
+        provider_name,
+        entry,
+        None,
+        None,
+        subagent_cfg.model.as_deref(),
+        "subagent provider",
+    )?;
+    let protocol = resolved.protocol;
+    let reasoning_effort = resolved.reasoning_effort;
+    let model = resolved.model;
 
     let explicit_max_tokens = subagent_cfg.max_tokens.or(entry.max_tokens);
     let max_tokens = explicit_max_tokens
@@ -544,10 +548,10 @@ fn resolve_subagent(
 
     Ok(Some(SubagentSettings {
         provider: ProviderInfo {
-            api_key,
-            base_url,
+            api_key: resolved.api_key,
+            base_url: resolved.base_url,
             model,
-            provider: provider_kind,
+            provider: resolved.provider,
             protocol,
             responses_compact_threshold,
         },
@@ -558,7 +562,7 @@ fn resolve_subagent(
         model_context_window: subagent_context_window,
         model_context_window_override: subagent_cfg.model_context_window,
         responses_compact_threshold_override: entry.responses_compact_threshold,
-        models: entry.models.clone(),
+        models: resolved.models,
     }))
 }
 

@@ -2835,16 +2835,9 @@ impl DesktopActor {
     }
 
     async fn drain_host_events(&mut self) {
-        let mut agent_updates = Vec::new();
-        let mut account_updates = Vec::new();
-        let mut force_publish = false;
-        let mut run_finished = false;
-        let mut run_cancelled = false;
-        let mut run_failed = false;
-        let mut failed_run_detail: Option<(String, bool)> = None;
-        let mut agent_error_message: Option<String> = None;
-        let mut became_ready = false;
-        let mut gates_hinted = false;
+        use crate::session_machine::{HostBatchContext, HostBatchEffect, SessionStateMachine};
+
+        let mut raw_events = Vec::new();
         let mut drained = 0usize;
         loop {
             if drained >= MAX_HOST_EVENTS_PER_DRAIN {
@@ -2864,182 +2857,57 @@ impl DesktopActor {
                     }
                 }
             };
-            match event {
-                HostEvent::Agent(update) => {
-                    let update = *update;
-                    gates_hinted |= matches!(
-                        &update,
-                        tact_protocol::AgentUpdate::RequestSelect { .. }
-                            | tact_protocol::AgentUpdate::RequestMultiSelect { .. }
-                    );
-                    if let tact_protocol::AgentUpdate::PopupMarkdown { title, source } = &update
-                        && !self.parked_drain
-                    {
-                        let _ = self.events.urgent.send(DesktopEvent::Effect(
-                            DesktopEffect::OpenReader(ReaderRequest {
-                                title: Arc::from(title.as_str()),
-                                markdown: Arc::from(source.as_str()),
-                            }),
-                        ));
-                    }
-                    run_failed |= matches!(&update, tact_protocol::AgentUpdate::Error(_));
-                    if let tact_protocol::AgentUpdate::Error(error) = &update {
-                        agent_error_message = Some(error.to_string());
-                    }
-                    // The kernel's own terminal failure carries the reason and
-                    // the retry class, so the failure banner can say what went
-                    // wrong instead of only that the run ended. A later `Error`
-                    // update (the driver's own rendering) replaces this with the
-                    // user-facing sentence, which is the more specific of the
-                    // two; both keep the same retry decision.
-                    if let tact_protocol::AgentUpdate::RunFailed {
-                        retryable,
-                        message: Some(message),
-                        ..
-                    } = &update
-                    {
-                        failed_run_detail = Some((message.clone(), *retryable));
-                    }
-                    run_finished |= matches!(
-                        &update,
-                        tact_protocol::AgentUpdate::TaskComplete(_)
-                            | tact_protocol::AgentUpdate::TaskIdle
-                    );
-                    run_cancelled |= matches!(&update, tact_protocol::AgentUpdate::TaskCancelled);
-                    agent_updates.push(update);
+            raw_events.push(event);
+        }
+
+        if raw_events.is_empty() {
+            self.reconcile_gate_snapshot();
+            return;
+        }
+
+        let ctx = HostBatchContext {
+            parked_drain: self.parked_drain,
+            restore_failure: self.restore_failure.clone(),
+            host_permission_mode: self.config.host.permission_mode,
+        };
+        let effects = SessionStateMachine::apply_host_batch(&mut self.state, raw_events, &ctx);
+
+        for effect in effects {
+            match effect {
+                HostBatchEffect::OpenReader(reader) => {
+                    let _ = self
+                        .events
+                        .urgent
+                        .send(DesktopEvent::Effect(DesktopEffect::OpenReader(reader)));
                 }
-                HostEvent::Account(update) => account_updates.push(update),
-                HostEvent::Ready => {
-                    if let Some(failure) = self.restore_failure.clone() {
-                        self.state.failure = Some(failure);
-                        self.state.session.phase = SessionPhase::Failed {
-                            reason: Arc::from(localized(
-                                self.state.language,
-                                "Session restore failed",
-                                "会话恢复失败",
-                            )),
-                        };
-                        self.state.runtime.current_phase = RunPhase::Failed;
-                    } else {
-                        self.state.session.phase = SessionPhase::Ready;
-                        self.state.runtime.current_phase = RunPhase::Idle;
-                        self.state.failure = None;
-                    }
-                    let mode = match self.config.host.permission_mode {
-                        PermissionModeView::Default => PermissionMode::Default,
-                        PermissionModeView::Plan => PermissionMode::Plan,
-                        PermissionModeView::Auto => PermissionMode::Auto,
-                    };
+                HostBatchEffect::SyncReadyHost(mode) => {
                     let _ = self.send_command(UserCommand::SetPermissionMode(mode));
                     let _ = self.send_command(UserCommand::SyncBackgroundTasks);
-                    became_ready = self.restore_failure.is_none();
-                    force_publish = true;
                 }
-                HostEvent::StartupFailed(failure) => {
-                    self.state.session.phase = SessionPhase::Failed {
-                        reason: Arc::from(format!("{failure:?}")),
-                    };
-                    self.state.failure = Some(FailureView::from_host(failure, self.state.language));
-                    self.state.runtime.current_phase = RunPhase::Failed;
-                    force_publish = true;
+                HostBatchEffect::ReconcileGatesImmediate => {
+                    self.reconcile_gate_snapshot_now();
                 }
-                HostEvent::Disconnected => {
-                    if !matches!(self.state.session.phase, SessionPhase::Failed { .. }) {
-                        let reason =
-                            localized(self.state.language, "Runtime disconnected", "运行时已断开")
-                                .to_string();
-                        self.mark_disconnected(&reason);
+                HostBatchEffect::LoadExtensions => {
+                    if let Some(extension_host) =
+                        self.host.as_ref().map(|host| host.extension_host())
+                        && let Ok(snapshot) = extension_host.snapshot().await
+                    {
+                        self.state.extensions.snapshot = snapshot;
                     }
-                    force_publish = true;
+                }
+                HostBatchEffect::Publish {
+                    dirty_rows,
+                    sections,
+                } => {
+                    self.publish_rows(dirty_rows, sections);
+                }
+                HostBatchEffect::FlushQueue => {
+                    self.flush_queue();
+                }
+                HostBatchEffect::RefreshSessions => {
+                    let _ = self.refresh_sessions().await;
                 }
             }
-        }
-        let had_agent_updates = !agent_updates.is_empty();
-        let (mut dirty, matched_finished, matched_failed) = if agent_updates.is_empty() {
-            (Vec::new(), false, false)
-        } else {
-            let outcome = self.state.apply_agent_batch(agent_updates);
-            (
-                outcome.dirty_rows,
-                outcome.matched_finished,
-                outcome.matched_failed,
-            )
-        };
-        run_finished |= matched_finished;
-        run_failed |= matched_failed;
-        // Typed snapshots and runtime-only updates do not create transcript
-        // rows. Publish them even when the reducer has no dirty row so the
-        // shell sees the new surface/runtime state.
-        if had_agent_updates && dirty.is_empty() {
-            force_publish = true;
-        }
-        if gates_hinted {
-            self.reconcile_gate_snapshot_now();
-        }
-        if !account_updates.is_empty() {
-            for update in account_updates {
-                self.state.apply_account_update(update);
-            }
-            force_publish = true;
-        }
-        if run_finished || run_cancelled || run_failed {
-            self.state.runtime.current_phase = if run_failed {
-                RunPhase::Failed
-            } else {
-                RunPhase::Idle
-            };
-            self.state.session.phase = SessionPhase::Ready;
-            self.state.runtime.queue_paused |= run_cancelled;
-        }
-        // The banner is the one place a desktop user reads why the run stopped.
-        // Prefer the driver's user-facing sentence (`AgentUpdate::Error`, which
-        // names the provider and the fix) and fall back to the kernel's own
-        // `RunFailed` text, which at least names the failure class.
-        if run_failed {
-            let banner = agent_error_message
-                .as_ref()
-                .map(|message| (message.clone(), false));
-            let banner = banner.or(failed_run_detail);
-            if let Some((message, retryable)) = banner {
-                self.state.failure = Some(FailureView {
-                    kind: FailureKind::Other,
-                    message: Arc::from(message.as_str()),
-                    retryable,
-                    retry_label: retryable
-                        .then(|| Arc::from(localized(self.state.language, "Retry", "重试"))),
-                });
-                force_publish = true;
-            }
-        }
-        if became_ready
-            && let Some(extension_host) = self.host.as_ref().map(|host| host.extension_host())
-            && let Ok(snapshot) = extension_host.snapshot().await
-        {
-            self.state.extensions.snapshot = snapshot;
-            force_publish = true;
-        }
-        if !dirty.is_empty() || force_publish {
-            let sections = if force_publish {
-                SectionMask::SESSION
-                    .union(SectionMask::TRANSCRIPT)
-                    .union(SectionMask::INSPECTOR)
-                    .union(SectionMask::GATES)
-                    .union(SectionMask::COMMANDS)
-                    .union(SectionMask::EXTENSIONS)
-                    .union(SectionMask::FAILURE)
-            } else {
-                SectionMask::TRANSCRIPT
-            };
-            self.publish_rows(std::mem::take(&mut dirty), sections);
-        }
-        if run_finished && !run_cancelled && !run_failed {
-            self.flush_queue();
-        }
-        if became_ready {
-            self.flush_queue();
-        }
-        if run_finished || run_failed {
-            let _ = self.refresh_sessions().await;
         }
         self.reconcile_gate_snapshot();
     }
@@ -3256,16 +3124,7 @@ impl DesktopActor {
     }
 
     fn mark_disconnected(&mut self, reason: &str) {
-        self.state.session.phase = SessionPhase::Disconnected {
-            reason: Arc::from(reason),
-        };
-        self.state.runtime.current_phase = RunPhase::Failed;
-        self.state.failure = Some(FailureView {
-            kind: FailureKind::RuntimeDisconnected,
-            message: Arc::from(reason),
-            retryable: true,
-            retry_label: Some(Arc::from(localized(self.state.language, "Retry", "重试"))),
-        });
+        self.state.mark_disconnected(reason);
     }
 
     fn mark_host_disconnected(&mut self) {

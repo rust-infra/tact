@@ -58,14 +58,12 @@ const GLOBAL_SHORTCUTS: &[GlobalShortcut] = &[
         }
     }),
     ('h', |app| {
-        app.show_history = !app.show_history;
-        app.show_help = false;
+        app.toggle_page(crate::widgets::state::MainSurface::History);
     }),
     ('t', |app| app.toggle_theme()),
     ('l', |app| app.toggle_language()),
     ('?', |app| {
-        app.show_help = !app.show_help;
-        app.show_history = false;
+        app.toggle_page(crate::widgets::state::MainSurface::Help);
     }),
 ];
 
@@ -412,13 +410,11 @@ fn run_command(app: &mut App, command: SlashCommand) -> CommandExecOutcome {
             CommandExecOutcome::handled()
         }
         C::Help => {
-            app.show_help = !app.show_help;
-            app.show_history = false;
+            app.toggle_page(crate::widgets::state::MainSurface::Help);
             CommandExecOutcome::handled()
         }
         C::History => {
-            app.show_history = !app.show_history;
-            app.show_help = false;
+            app.toggle_page(crate::widgets::state::MainSurface::History);
             CommandExecOutcome::handled()
         }
         C::Skill => skills::handle_skill_builtin_command(app),
@@ -651,7 +647,7 @@ fn steer_request(app: &App, args: &str) -> Option<UserCommand> {
     let mut tokens = args.splitn(2, char::is_whitespace);
     let first = tokens.next().unwrap_or_default();
     let rest = tokens.next().unwrap_or_default().trim();
-    let goals = &app.goal_panel().state().snapshot;
+    let goals = &app.goal_panel().snapshot;
 
     let mut matches = goals
         .iter()
@@ -1044,8 +1040,8 @@ mod tests {
         assert_ne!(app.language, language, "Ctrl+L flips the language");
         // Ctrl+H then Ctrl+? — the two panels are mutually exclusive, and the
         // later one wins.
-        assert!(app.show_help, "Ctrl+? shows the help panel");
-        assert!(!app.show_history, "Ctrl+? hides the history panel");
+        assert!(app.on_help(), "Ctrl+? shows the help panel");
+        assert!(!app.on_history(), "Ctrl+? hides the history panel");
     }
 
     #[test]
@@ -1883,7 +1879,7 @@ mod tests {
         use tact_protocol::{GoalSnapshot, GoalStatusSnapshot};
 
         let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
-        app.goal_panel_mut().state_mut().snapshot = vec![
+        app.goal_panel_mut().snapshot = vec![
             GoalSnapshot {
                 id: "goal-1".into(),
                 title: "paused work".into(),
@@ -1917,7 +1913,7 @@ mod tests {
         let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
         // The panel can still show `draft` while a freshly created Goal's
         // first activation is already in flight.
-        app.goal_panel_mut().state_mut().snapshot = vec![GoalSnapshot {
+        app.goal_panel_mut().snapshot = vec![GoalSnapshot {
             id: "goal-3".into(),
             title: "new goal".into(),
             status: GoalStatusSnapshot::Draft,
@@ -1939,7 +1935,7 @@ mod tests {
         use tact_protocol::{GoalSnapshot, GoalStatusSnapshot};
 
         let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
-        app.goal_panel_mut().state_mut().snapshot = vec![
+        app.goal_panel_mut().snapshot = vec![
             GoalSnapshot {
                 id: "goal-1".into(),
                 title: "paused work".into(),
@@ -1970,7 +1966,7 @@ mod tests {
         use tact_protocol::{GoalSnapshot, GoalStatusSnapshot};
 
         let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
-        app.goal_panel_mut().state_mut().snapshot = vec![
+        app.goal_panel_mut().snapshot = vec![
             GoalSnapshot {
                 id: "goal-1".into(),
                 title: "first".into(),

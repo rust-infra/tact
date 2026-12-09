@@ -9,15 +9,17 @@ use std::{
 };
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tact_agent_api::{
     AgentContentBlock, CancelToken, ResolvedToolCall, ResourceAccess, ResourceKey, ResourceScope,
-    ToolCall, ToolDescriptor, ToolDirective, ToolError, ToolErrorKind, ToolExecutionContext,
-    ToolExecutionError, ToolExecutionErrorKind, ToolExecutionResult, ToolOutcome, ToolPort,
-    ToolResolver, ToolSnapshot, ToolSpec,
+    ToolCall, ToolDescriptor, ToolDetail, ToolDirective, ToolError, ToolErrorKind,
+    ToolExecutionContext, ToolExecutionError, ToolExecutionErrorKind, ToolExecutionResult,
+    ToolOutcome, ToolPermissionPrompt, ToolPolicy, ToolPopup, ToolPort, ToolPresentation,
+    ToolResolver, ToolRisk, ToolSensitive, ToolSensitiveKind, ToolSensitiveTier, ToolSnapshot,
+    ToolSpec, ToolVisualKind,
 };
 
-use crate::runtime::tool_presentation::{argument_pair, presentation_for, presentation_metadata};
+use crate::runtime::tool_presentation::{argument_pair, presentation_for};
 use crate::{
     agent::tool_schedule::ToolResources,
     compact::{persist_large_output, persist_large_output_over_tokens},
@@ -27,7 +29,7 @@ use crate::{
     security::{
         RedactionConfig, SecurityConfig,
         redact::level_for_call,
-        sensitive::{Scanner, Tier},
+        sensitive::{Scanner, SensitiveKind, Tier},
     },
     tool::{ToolContext, ToolEffect, ToolMetadata, ToolRouter},
 };
@@ -107,25 +109,22 @@ impl TactToolPort {
     }
 
     fn descriptor(&self, call: &ToolCall, kind: &ResolvedKind) -> ToolDescriptor {
-        let (description, metadata) = match kind {
+        let (description, policy) = match kind {
             ResolvedKind::Native { metadata } => {
                 let (arg_full, arg_summary) = argument_pair(metadata, &call.input, None, None);
                 let presentation = presentation_for(metadata, &call.input);
-                (
-                    metadata.description.to_string(),
-                    json!({
-                        "kind": "native",
-                        "stable_name": metadata.name,
-                        "risk": native_risk(metadata, &call.input, &self.scanner).to_string(),
-                        "permission_prompt": prompt_policy(metadata),
-                        "sensitive": sensitive_json(metadata, &call.input, &self.scanner),
-                        "redaction_target": metadata.permission.target(&call.input),
-                        "auto_approved": false,
-                        "arg_full": arg_full,
-                        "arg_summary": arg_summary,
-                        "presentation": presentation_metadata(&presentation),
-                    }),
-                )
+                let policy = ToolPolicy {
+                    stable_name: metadata.name.to_string(),
+                    risk: policy_risk(native_risk(metadata, &call.input, &self.scanner)),
+                    permission_prompt: policy_prompt(metadata),
+                    sensitive: policy_sensitive(metadata, &call.input, &self.scanner),
+                    redaction_target: metadata.permission.target(&call.input),
+                    auto_approved: false,
+                    arg_full,
+                    arg_summary,
+                    presentation: policy_presentation(&presentation),
+                };
+                (metadata.description.to_string(), policy)
             }
             ResolvedKind::Mcp {
                 full_name,
@@ -133,53 +132,52 @@ impl TactToolPort {
                 tool,
             } => (
                 self.mcp_description(full_name),
-                json!({
-                    "kind": "mcp",
-                    "stable_name": full_name,
-                    "server": server,
-                    "tool": tool,
-                    "risk": self.mcp.risk_for(server, tool).to_string(),
-                    "permission_prompt": {"kind": "json"},
-                    "sensitive": Value::Null,
-                    "redaction_target": Value::Null,
-                    "auto_approved": self.mcp.is_auto_approved(server, tool),
-                    "arg_full": call.input.to_string(),
-                    "arg_summary": generic_arg_summary(&call.input),
-                }),
+                ToolPolicy {
+                    stable_name: full_name.clone(),
+                    risk: policy_risk(self.mcp.risk_for(server, tool)),
+                    permission_prompt: ToolPermissionPrompt::Json,
+                    sensitive: None,
+                    redaction_target: None,
+                    auto_approved: self.mcp.is_auto_approved(server, tool),
+                    arg_full: call.input.to_string(),
+                    arg_summary: generic_arg_summary(&call.input),
+                    presentation: ToolPresentation::generic(full_name),
+                },
             ),
             ResolvedKind::Resource(tool) => (
                 self.mcp_description(tool.name()),
-                json!({
-                    "kind": "mcp_resource",
-                    "stable_name": tool.name(),
-                    "risk": self.mcp.resource_risk(*tool).to_string(),
-                    "permission_prompt": {"kind": "json"},
-                    "sensitive": Value::Null,
-                    "redaction_target": Value::Null,
-                    "auto_approved": false,
-                    "arg_full": call.input.to_string(),
-                    "arg_summary": generic_arg_summary(&call.input),
-                }),
+                ToolPolicy {
+                    stable_name: tool.name().to_string(),
+                    risk: policy_risk(self.mcp.resource_risk(*tool)),
+                    permission_prompt: ToolPermissionPrompt::Json,
+                    sensitive: None,
+                    redaction_target: None,
+                    auto_approved: false,
+                    arg_full: call.input.to_string(),
+                    arg_summary: generic_arg_summary(&call.input),
+                    presentation: ToolPresentation::generic(tool.name()),
+                },
             ),
             ResolvedKind::Prompt(tool) => (
                 self.mcp_description(tool.name()),
-                json!({
-                    "kind": "mcp_prompt",
-                    "stable_name": tool.name(),
-                    "risk": self.mcp.prompt_risk(*tool).to_string(),
-                    "permission_prompt": {"kind": "json"},
-                    "sensitive": Value::Null,
-                    "redaction_target": Value::Null,
-                    "auto_approved": false,
-                    "arg_full": call.input.to_string(),
-                    "arg_summary": generic_arg_summary(&call.input),
-                }),
+                ToolPolicy {
+                    stable_name: tool.name().to_string(),
+                    risk: policy_risk(self.mcp.prompt_risk(*tool)),
+                    permission_prompt: ToolPermissionPrompt::Json,
+                    sensitive: None,
+                    redaction_target: None,
+                    auto_approved: false,
+                    arg_full: call.input.to_string(),
+                    arg_summary: generic_arg_summary(&call.input),
+                    presentation: ToolPresentation::generic(tool.name()),
+                },
             ),
         };
         ToolDescriptor {
             name: call.name.clone(),
             description,
-            metadata,
+            policy,
+            metadata: Value::Null,
         }
     }
 
@@ -646,37 +644,85 @@ fn native_risk(metadata: &ToolMetadata, input: &Value, scanner: &Scanner) -> Cap
     }
 }
 
-fn prompt_policy(metadata: &ToolMetadata) -> Value {
+fn policy_prompt(metadata: &ToolMetadata) -> ToolPermissionPrompt {
     match metadata.permission_prompt {
-        crate::tool::PermissionPromptPolicy::Json => json!({"kind": "json"}),
-        crate::tool::PermissionPromptPolicy::Command { field } => {
-            json!({"kind": "command", "field": field})
-        }
-        crate::tool::PermissionPromptPolicy::Question { field } => {
-            json!({"kind": "question", "field": field})
-        }
-        crate::tool::PermissionPromptPolicy::Path { field } => {
-            json!({"kind": "path", "field": field})
-        }
+        crate::tool::PermissionPromptPolicy::Json => ToolPermissionPrompt::Json,
+        crate::tool::PermissionPromptPolicy::Command { field } => ToolPermissionPrompt::Command {
+            field: field.to_string(),
+        },
+        crate::tool::PermissionPromptPolicy::Question { field } => ToolPermissionPrompt::Question {
+            field: field.to_string(),
+        },
+        crate::tool::PermissionPromptPolicy::Path { field } => ToolPermissionPrompt::Path {
+            field: field.to_string(),
+        },
         crate::tool::PermissionPromptPolicy::PatchTarget { patch_field } => {
-            json!({"kind": "patch_target", "patch_field": patch_field})
+            ToolPermissionPrompt::PatchTarget {
+                patch_field: patch_field.to_string(),
+            }
         }
     }
 }
 
-fn sensitive_json(metadata: &ToolMetadata, input: &Value, scanner: &Scanner) -> Value {
-    let Some(hit) = metadata.permission.sensitive(input, scanner) else {
-        return Value::Null;
-    };
-    json!({
-        "tier": match hit.tier {
-            Tier::Credential => "credential",
-            Tier::Secret => "secret",
+fn policy_risk(risk: CapabilityRisk) -> ToolRisk {
+    match risk {
+        CapabilityRisk::Read => ToolRisk::Read,
+        CapabilityRisk::Write => ToolRisk::Write,
+        CapabilityRisk::High => ToolRisk::High,
+    }
+}
+
+fn policy_sensitive(
+    metadata: &ToolMetadata,
+    input: &Value,
+    scanner: &Scanner,
+) -> Option<ToolSensitive> {
+    let hit = metadata.permission.sensitive(input, scanner)?;
+    Some(ToolSensitive {
+        tier: match hit.tier {
+            Tier::Credential => ToolSensitiveTier::Credential,
+            Tier::Secret => ToolSensitiveTier::Secret,
         },
-        "kind": hit.kind.label(),
-        "matched": hit.matched,
-        "pattern": hit.pattern,
+        kind: match hit.kind {
+            SensitiveKind::PrivateKey => ToolSensitiveKind::PrivateKey,
+            SensitiveKind::CredentialStore => ToolSensitiveKind::CredentialStore,
+            SensitiveKind::AgentConfig => ToolSensitiveKind::AgentConfig,
+            SensitiveKind::EnvFile => ToolSensitiveKind::EnvFile,
+            SensitiveKind::ShellHistory => ToolSensitiveKind::ShellHistory,
+            SensitiveKind::KeyMaterial => ToolSensitiveKind::KeyMaterial,
+        },
+        matched: hit.matched,
     })
+}
+
+fn policy_presentation(presentation: &tact_protocol::ToolPresentationInfo) -> ToolPresentation {
+    ToolPresentation {
+        visual_kind: match presentation.visual_kind {
+            tact_protocol::ToolVisualKind::Generic => ToolVisualKind::Generic,
+            tact_protocol::ToolVisualKind::FileWrite => ToolVisualKind::FileWrite,
+            tact_protocol::ToolVisualKind::FileRead => ToolVisualKind::FileRead,
+            tact_protocol::ToolVisualKind::FileEdit => ToolVisualKind::FileEdit,
+            tact_protocol::ToolVisualKind::Command => ToolVisualKind::Command,
+            tact_protocol::ToolVisualKind::Task => ToolVisualKind::Task,
+            tact_protocol::ToolVisualKind::Subagent => ToolVisualKind::Subagent,
+            tact_protocol::ToolVisualKind::Sleep => ToolVisualKind::Sleep,
+        },
+        display_name: presentation.display_name.clone(),
+        keep_full_live_output: presentation.keep_full_live_output,
+        detail: match &presentation.detail {
+            tact_protocol::ToolDetailKind::None => ToolDetail::None,
+            tact_protocol::ToolDetailKind::Result => ToolDetail::Result,
+            tact_protocol::ToolDetailKind::InputField(field) => ToolDetail::InputField {
+                field: field.clone(),
+            },
+        },
+        popup: match presentation.popup {
+            tact_protocol::ToolPopupKind::None => ToolPopup::None,
+            tact_protocol::ToolPopupKind::SubagentTranscript => ToolPopup::SubagentTranscript,
+        },
+        compact_result_to_meta: presentation.compact_result_to_meta,
+        keep_live: presentation.keep_live,
+    }
 }
 
 fn directives(effects: Vec<ToolEffect>) -> Vec<ToolDirective> {

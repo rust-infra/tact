@@ -45,6 +45,48 @@ fn hooks_from(hooks: &[Hook]) -> (SessionStartHooks, UserPromptSubmitHooks) {
     (session_start, user_prompt)
 }
 
+/// Shared session-start hook lifecycle state for one activation.
+///
+/// Owned at the composition root and shared between `TactContextPolicy` (which
+/// dispatches `SessionStart` hooks) and `TactCompactor` (which re-queues them
+/// with `SessionStartSource::Compact` after compaction commits).
+pub(crate) struct SessionStartState {
+    pending: AtomicBool,
+    source: Mutex<SessionStartSource>,
+}
+
+impl SessionStartState {
+    pub(crate) fn new(pending: bool, source: SessionStartSource) -> Self {
+        Self {
+            pending: AtomicBool::new(pending),
+            source: Mutex::new(source),
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn source(&self) -> SessionStartSource {
+        *self
+            .source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn mark_compact_requeue(&self) {
+        self.pending.store(true, Ordering::Release);
+        *self
+            .source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionStartSource::Compact;
+    }
+}
+
 /// Context policy for a kernel activation.
 ///
 /// It owns prompt assembly, hook execution, queue draining, and compaction
@@ -55,6 +97,7 @@ pub(crate) struct TactContextPolicy {
     session_id: String,
     prompt: Arc<SystemPromptAssembler>,
     compactor: Arc<dyn Compactor>,
+    session_start: Arc<SessionStartState>,
     model: ModelIdentity,
     initial_session_context: Mutex<VecDeque<HookContextChunk>>,
     session_start_hooks: Vec<Arc<dyn SessionStartFn>>,
@@ -73,6 +116,7 @@ impl TactContextPolicy {
         session_id: impl Into<String>,
         prompt: Arc<SystemPromptAssembler>,
         compactor: Arc<dyn Compactor>,
+        session_start: Arc<SessionStartState>,
         model: ModelIdentity,
         initial_session_context: Vec<HookContextChunk>,
         hooks: &[Hook],
@@ -85,6 +129,7 @@ impl TactContextPolicy {
             session_id: session_id.into(),
             prompt,
             compactor,
+            session_start,
             model,
             initial_session_context: Mutex::new(initial_session_context.into()),
             session_start_hooks,
@@ -98,11 +143,11 @@ impl TactContextPolicy {
     }
 
     pub(crate) fn session_start_pending(&self) -> bool {
-        self.compactor.session_start_pending()
+        self.session_start.is_pending()
     }
 
     pub(crate) fn session_start_source(&self) -> SessionStartSource {
-        self.compactor.session_start_source()
+        self.session_start.source()
     }
 
     pub(crate) fn pending_session_context(&self) -> Vec<HookContextChunk> {
@@ -115,7 +160,7 @@ impl TactContextPolicy {
     }
 
     fn activation_view<'a>(&'a self, state: &'a ContextView<'_>) -> TactActivationView<'a> {
-        TactActivationView::new_with_agent_messages(
+        TactActivationView::new(
             self.services.as_ref(),
             Some(state.transcript),
             SessionIdentity {
@@ -124,7 +169,7 @@ impl TactContextPolicy {
             self.model.clone(),
             state.total_turns,
             state.remaining_turns,
-            self.compactor.session_start_source(),
+            self.session_start.source(),
         )
     }
 
@@ -133,7 +178,7 @@ impl TactContextPolicy {
         state: &ContextView<'_>,
         cancel: &CancelToken,
     ) -> Result<Result<Vec<HookContextChunk>, RunStop>, ContextError> {
-        if !self.compactor.take_session_start_pending() {
+        if !self.session_start.take_pending() {
             return Ok(Ok(Vec::new()));
         }
         let view = self.activation_view(state);
@@ -326,7 +371,7 @@ impl TactContextPolicy {
         })
     }
 
-    fn auto_compact_due(&self, state: &ContextView<'_>, incoming_tokens: usize) -> bool {
+    pub(crate) fn auto_compact_due(state: &ContextView<'_>, incoming_tokens: usize) -> bool {
         let last_token_total = state.last_token_total.unwrap_or(0);
         let Some(context_window) = state.capabilities.known_context_window() else {
             return false;
@@ -431,7 +476,7 @@ impl ContextPolicy for TactContextPolicy {
             .iter()
             .map(estimate_agent_message_tokens)
             .fold(0usize, usize::saturating_add);
-        if self.auto_compact_due(state, incoming_tokens) {
+        if Self::auto_compact_due(state, incoming_tokens) {
             *self
                 .prepared_run
                 .lock()
@@ -462,7 +507,7 @@ impl ContextPolicy for TactContextPolicy {
         if !suppress_auto {
             let request = if self.micro_compact_due(state) {
                 Some(CompactionRequest::Micro)
-            } else if self.auto_compact_due(state, 0) {
+            } else if Self::auto_compact_due(state, 0) {
                 Some(CompactionRequest::Auto { focus: None })
             } else {
                 None

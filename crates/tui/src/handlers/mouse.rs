@@ -5,8 +5,8 @@ use tact_protocol::UserCommand;
 
 use super::{scroll_active_sticky, sticky_scrollable};
 use crate::widgets::state::{
-    App, FocusedPanel, LogSelection, PopupTextHit, PopupTextSelection, SurfaceId, TextPosition,
-    VoicePhase, VoiceStartResult,
+    App, FocusedPanel, LogSelection, LogTarget, PopupTextHit, PopupTextSelection, SurfaceId,
+    TextPosition, VoicePhase, VoiceStartResult,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -143,10 +143,10 @@ pub(crate) fn handle_mouse_event(app: &mut App, mouse: MouseEvent) {
 pub(crate) fn handle_mouse_scroll_up(app: &mut App, hit: MousePanelHit) {
     if app.has_overlay_popup() {
         app.overlay_popup_scroll_up();
-    } else if app.show_subagent_view {
+    } else if app.on_subagent_view() {
         // A wheel-up is the same decision as `k`: stop following the tail.
         app.subagent_scroll_by(-(crate::widgets::state::app::scroll::SUBAGENT_WHEEL_STEP as isize));
-    } else if app.show_trajectory {
+    } else if app.on_trajectory_page() {
         // The page owns the main area, so the wheel means "previous record"
         // here whatever the pointer is over. Gating on the hit rect instead
         // would make the wheel do nothing whenever the pointer drifted onto
@@ -167,10 +167,10 @@ pub(crate) fn handle_mouse_scroll_up(app: &mut App, hit: MousePanelHit) {
 pub(crate) fn handle_mouse_scroll_down(app: &mut App, hit: MousePanelHit) {
     if app.has_overlay_popup() {
         app.overlay_popup_scroll_down();
-    } else if app.show_subagent_view {
+    } else if app.on_subagent_view() {
         // Wheel-down re-arms following once it reaches the end (the helper).
         app.subagent_scroll_by(crate::widgets::state::app::scroll::SUBAGENT_WHEEL_STEP as isize);
-    } else if app.show_trajectory {
+    } else if app.on_trajectory_page() {
         app.trajectory_scroll_by(
             crate::widgets::state::app::scroll::TRAJECTORY_WHEEL_STEP as isize,
         );
@@ -204,13 +204,8 @@ fn handle_mouse_down(app: &mut App, mouse: MouseEvent, hit: MousePanelHit) {
         app.open_action(action.target);
         return;
     }
-    if let Some((child_id, _)) = app
-        .mouse
-        .subagent_cancel_btn_areas
-        .iter()
-        .find(|(_, rect)| point_in_rect(mouse.column, mouse.row, *rect))
-    {
-        let child_id = child_id.clone();
+    if let Some(button) = app.mouse.cancel_button_at(mouse.column, mouse.row) {
+        let child_id = button.child_id.clone();
         let _ = app
             .user_cmd_tx
             .send(UserCommand::CancelSubagent { child_id });
@@ -599,109 +594,93 @@ fn handle_log_click(app: &mut App, mouse: MouseEvent) {
         return;
     }
 
-    let thinking_hit = app
-        .find_thinking_at_logical(line_idx)
-        .map(|(thinking_phys, _, _)| thinking_phys);
-    if let Some(thinking_phys) = thinking_hit {
-        // The card's semantic content is selectable even though the shared-log
-        // rows are placeholders. The footer Open button remains a control.
-        let open_block_id = app
-            .mouse
-            .open_action_at(mouse.column, mouse.row)
-            .and_then(|action| {
-                let agent_tui_kit::render::log::OpenTarget::Thinking { block_id } = &action.target
-                else {
-                    return None;
-                };
-                let matches_card =
-                    app.thinking().active.as_ref().is_some_and(|active| {
-                        &active.block_id == block_id && active.phys_idx == thinking_phys
-                    }) || app.thinking().blocks.iter().any(|block| {
-                        &block.block_id == block_id && block.phys_idx == thinking_phys
+    match app.mouse.row_target_at(line_idx).cloned() {
+        Some(LogTarget::Thinking { block_id, phys_idx }) => {
+            // The card's semantic content is selectable even though the
+            // shared-log rows are placeholders. The footer Open button remains
+            // a control.
+            let open_block_id =
+                app.mouse
+                    .open_action_at(mouse.column, mouse.row)
+                    .and_then(|action| {
+                        let agent_tui_kit::render::log::OpenTarget::Thinking { block_id: open_id } =
+                            &action.target
+                        else {
+                            return None;
+                        };
+                        (open_id == &block_id).then(|| open_id.clone())
                     });
-                matches_card.then(|| block_id.clone())
-            });
-        let on_button = open_block_id.is_some();
-        if on_button {
+            let on_button = open_block_id.is_some();
+            if on_button {
+                if app.mouse.click_count == 1 {
+                    app.mouse.last_click_card = Some(phys_idx);
+                    app.mouse.log_selection = None;
+                    app.mouse.dragging_log = false;
+                } else if app.mouse.click_count == 2
+                    && app.mouse.last_click_card == Some(phys_idx)
+                    && let Some(block_id) = open_block_id
+                {
+                    app.open_thinking_popup_by_id(&block_id);
+                }
+            } else {
+                app.mouse.last_click_card = None;
+                if app.mouse.click_count >= 2 {
+                    start_card_selection(app, phys_idx);
+                } else {
+                    arm_card_selection(app, phys_idx);
+                }
+            }
+            return;
+        }
+        Some(LogTarget::Tool {
+            index,
+            phys_idx,
+            logical_start,
+        }) => {
+            app.mouse.last_click_card = None;
+            let relative_row = line_idx.saturating_sub(logical_start);
+            handle_tool_block_click(app, index, phys_idx, relative_row, col);
+            if app.mouse.click_count >= 3 {
+                handle_log_triple_click(app, line_idx, false);
+            }
+            return;
+        }
+        Some(LogTarget::Code { index, block_id }) => {
+            app.mouse.last_click_card = None;
+            app.mouse.last_click_tool = None;
             if app.mouse.click_count == 1 {
-                app.mouse.last_click_card = Some(thinking_phys);
+                app.mouse.last_click_code = Some(index);
                 app.mouse.log_selection = None;
                 app.mouse.dragging_log = false;
-            } else if app.mouse.click_count == 2
-                && app.mouse.last_click_card == Some(thinking_phys)
-                && let Some(block_id) = open_block_id
-            {
-                app.open_thinking_popup_by_id(&block_id);
+            } else if app.mouse.click_count == 2 && app.mouse.last_click_code == Some(index) {
+                app.open_code_popup_by_id(&block_id);
+            } else if app.mouse.click_count >= 3 {
+                handle_log_triple_click(app, line_idx, false);
             }
-        } else {
+            return;
+        }
+        Some(LogTarget::Mermaid { index, block_id }) => {
             app.mouse.last_click_card = None;
-            if app.mouse.click_count >= 2 {
-                start_card_selection(app, thinking_phys);
-            } else {
-                arm_card_selection(app, thinking_phys);
+            app.mouse.last_click_tool = None;
+            app.mouse.last_click_code = None;
+            if app.mouse.click_count == 1 {
+                app.mouse.last_click_mermaid = Some(index);
+                app.mouse.log_selection = None;
+                app.mouse.dragging_log = false;
+            } else if app.mouse.click_count == 2 && app.mouse.last_click_mermaid == Some(index) {
+                app.open_mermaid_popup_by_id(&block_id);
+            } else if app.mouse.click_count >= 3 {
+                handle_log_triple_click(app, line_idx, false);
             }
+            return;
         }
-        return;
-    } else {
-        app.mouse.last_click_card = None;
-    }
-
-    if let Some((tool_idx, tool_phys, logical_start, _)) = app.find_tool_at_logical(line_idx) {
-        let relative_row = line_idx - logical_start;
-        handle_tool_block_click(app, tool_idx, tool_phys, relative_row, col);
-        if app.mouse.click_count >= 3 {
-            handle_log_triple_click(app, line_idx, false);
+        None => {
+            app.mouse.last_click_card = None;
+            app.mouse.last_click_tool = None;
+            app.mouse.last_click_code = None;
+            app.mouse.last_click_mermaid = None;
         }
-        return;
     }
-
-    app.mouse.last_click_tool = None;
-    let code_hit = app.code_blocks.iter().enumerate().find_map(|(idx, b)| {
-        let hit = app
-            .phys_to_logical_fast(b.start_idx)
-            .is_some_and(|si| line_idx >= si)
-            && app
-                .phys_to_logical_fast(b.end_idx)
-                .is_some_and(|ei| line_idx < ei);
-        hit.then(|| (idx, b.block_id.clone()))
-    });
-    if let Some((code_idx, block_id)) = code_hit {
-        if app.mouse.click_count == 1 {
-            app.mouse.last_click_code = Some(code_idx);
-            app.mouse.log_selection = None;
-            app.mouse.dragging_log = false;
-        } else if app.mouse.click_count == 2 && app.mouse.last_click_code == Some(code_idx) {
-            app.open_code_popup_by_id(&block_id);
-        } else if app.mouse.click_count >= 3 {
-            handle_log_triple_click(app, line_idx, false);
-        }
-        return;
-    }
-
-    app.mouse.last_click_code = None;
-    let mermaid_hit = app.mermaid_blocks.iter().enumerate().find_map(|(idx, b)| {
-        let hit = app
-            .phys_to_logical_fast(b.start_idx)
-            .is_some_and(|si| line_idx >= si)
-            && app
-                .phys_to_logical_fast(b.end_idx)
-                .is_some_and(|ei| line_idx < ei);
-        hit.then(|| (idx, b.block_id.clone()))
-    });
-    if let Some((mermaid_idx, block_id)) = mermaid_hit {
-        if app.mouse.click_count == 1 {
-            app.mouse.last_click_mermaid = Some(mermaid_idx);
-            app.mouse.log_selection = None;
-            app.mouse.dragging_log = false;
-        } else if app.mouse.click_count == 2 && app.mouse.last_click_mermaid == Some(mermaid_idx) {
-            app.open_mermaid_popup_by_id(&block_id);
-        } else if app.mouse.click_count >= 3 {
-            handle_log_triple_click(app, line_idx, false);
-        }
-        return;
-    }
-
-    app.mouse.last_click_mermaid = None;
     if app.mouse.click_count == 2 {
         if let Some((phys, byte)) = app.byte_offset_from_log_position(line_idx, visual_row, col)
             && let Some((ws, we)) = app.find_word_bounds(line_idx, byte)
@@ -848,6 +827,7 @@ pub(crate) fn handle_tool_block_click(
 mod tests {
     use std::collections::HashMap;
 
+    use agent_tui_kit::render::cells::tool::ToolCell;
     use crossterm::event::KeyModifiers;
     use ratatui::layout::Rect;
     use tact_protocol::{AgentUpdate, PlanStep, ThinkingChunk, ToolPresentationInfo};
@@ -858,8 +838,8 @@ mod tests {
         render::test_harness::make_app,
         widgets::{
             state::{
-                DiffPopup, LogSelection, PopupHitRow, PopupTextHit, PopupTextSelection,
-                ThinkingPopup,
+                DiffPopup, LogSelection, OverlayPopup, PopupHitRow, PopupTextHit,
+                PopupTextSelection, ThinkingPopup,
             },
             tool_widget::{TOOL_HEADER_ROWS, TOOL_META_ROW},
         },
@@ -1337,8 +1317,14 @@ mod tests {
             String::new(),
             Vec::new(),
         );
-        app.mouse.subagent_cancel_btn_areas =
-            vec![("child-123".to_string(), Rect::new(70, 0, 10, 1))];
+        app.mouse.replace_log_frame_hits(
+            agent_tui_kit::state::LogHitMap::default(),
+            Vec::new(),
+            vec![agent_tui_kit::render::log::SubagentCancelButton {
+                child_id: "child-123".to_string(),
+                rect: Rect::new(70, 0, 10, 1),
+            }],
+        );
 
         // Click the live subagent card's [Cancel] button.
         handle_mouse_event(&mut app, mouse_down(71, 0));
@@ -1413,6 +1399,7 @@ mod tests {
 
     fn app_with_selectable_tool_popup() -> App {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Diff);
         app.add_system_message("under the popup".into());
         app.mouse.set_area(SurfaceId::Log, Rect::new(0, 0, 40, 20));
         app.mouse
@@ -1442,6 +1429,7 @@ mod tests {
 
     fn app_with_selectable_thinking_popup() -> App {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Thinking);
         app.mouse.set_area(SurfaceId::Log, Rect::new(0, 0, 40, 20));
         app.mouse
             .set_area(SurfaceId::ThinkingPopup, Rect::new(5, 5, 24, 8));
@@ -1831,6 +1819,7 @@ mod tests {
     #[test]
     fn scroll_in_diff_popup_increments_popup_scroll() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Diff);
         app.tools_mut().popup = Some(DiffPopup {
             tool_name: None,
             title: "t".into(),
@@ -1900,7 +1889,7 @@ mod tests {
     /// that needs to see the members has to open it the way the reader would.
     fn unfold_activity_region(app: &mut App) {
         let regions = agent_tui_kit::state::activity_region::regions(
-            &app.thinking().state().blocks,
+            &app.thinking().blocks,
             &app.tools().blocks,
         );
         let region = regions
@@ -1910,13 +1899,46 @@ mod tests {
         assert!(app.toggle_region(region), "the region must be foldable");
     }
 
+    fn collapsed_hint_rect(app: &App, phys_idx: usize) -> Rect {
+        let block = app
+            .tools()
+            .blocks
+            .iter()
+            .find(|block| block.phys_idx == phys_idx)
+            .expect("finished tool block");
+        let output = &block.output;
+        let theme = &app.theme;
+        let msgs = app.msgs();
+        let cell = ToolCell::from_borrowed(
+            output,
+            None,
+            ' ',
+            false,
+            theme.accent,
+            theme.bg,
+            theme.fg,
+            theme.muted,
+            theme.success,
+            theme.warning,
+            theme.error,
+            theme.block_border_type(),
+            &msgs,
+        );
+        cell.hits(
+            Rect::new(0, 0, app.log_scroll.width.max(80), TOOL_HEADER_ROWS as u16),
+            0,
+        )
+        .collapsed_action
+        .expect("collapsed output action")
+    }
+
     /// Does the legacy double-click path open the collapsed block's popup?
     fn double_click_opens(app: &mut App, column: u16, row: u16) -> bool {
-        app.tools_mut().popup = None;
+        app.close_overlay_popup();
         handle_log_click(app, mouse_down(column, row));
         handle_log_click(app, mouse_down(column, row));
         let opened = app.tools_mut().popup.is_some();
-        app.tools_mut().popup = None;
+        app.close_overlay_popup();
         opened
     }
 
@@ -1955,11 +1977,11 @@ mod tests {
 
     /// Does the legacy double-click path open the Thinking card's popup?
     fn double_click_opens_thinking(app: &mut App, column: u16, row: u16) -> bool {
-        app.thinking_mut().popup = None;
+        app.close_overlay_popup();
         handle_log_click(app, mouse_down(column, row));
         handle_log_click(app, mouse_down(column, row));
         let opened = app.thinking_mut().popup.is_some();
-        app.thinking_mut().popup = None;
+        app.close_overlay_popup();
         opened
     }
 
@@ -2056,7 +2078,7 @@ mod tests {
         let click_first_open = |app: &mut App| {
             let action = app
                 .mouse
-                .open_actions
+                .open_actions()
                 .first()
                 .cloned()
                 .expect("renderer records an Open hitbox");
@@ -2231,9 +2253,8 @@ mod tests {
     /// locale — including blocks built before a `/lang` switch, whose row is
     /// painted in the new language while the block itself is not rebuilt.
     ///
-    /// The other collapsed-hint tests feed `collapsed_action_cols` back into the
-    /// handler, which only proves the arithmetic agrees with itself; this one
-    /// reads the rendered frame, which is what the user clicks on.
+    /// The other collapsed-hint tests ask the cell for hit geometry; this one
+    /// ties that frame-scoped hit to the rendered buffer the user clicks.
     #[test]
     fn collapsed_hint_click_window_matches_the_drawn_glyphs() {
         use crate::i18n::Language;
@@ -2325,26 +2346,17 @@ mod tests {
         let msgs = app.msgs();
         let block = app.tools().blocks.last().unwrap();
         assert_eq!(block.output.visual_rows(false), TOOL_HEADER_ROWS);
-        let hint_cols = block
-            .output
-            .collapsed_action_cols(&msgs)
-            .expect("the hint is the target");
+        let hint = collapsed_hint_rect(&app, phys_idx);
         let meta = block.output.meta_text(&msgs).expect("meta row");
         assert!(meta.ends_with("[󰜼 Open]"), "{meta}");
-        assert!(
-            hint_cols.end as usize - hint_cols.start as usize
-                == unicode_width::UnicodeWidthStr::width("[󰜼 Open]"),
-            "the target is the button's glyphs alone: {hint_cols:?}"
+        assert_eq!(
+            hint.width as usize,
+            unicode_width::UnicodeWidthStr::width("[󰜼 Open]"),
+            "the target is the button's glyphs alone: {hint:?}"
         );
 
         app.mouse.click_count = 1;
-        handle_tool_block_click(
-            &mut app,
-            0,
-            phys_idx,
-            TOOL_META_ROW,
-            hint_cols.start as usize,
-        );
+        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint.x as usize);
         assert!(app.tools_mut().popup.is_none());
 
         app.mouse.click_count = 2;
@@ -2354,7 +2366,7 @@ mod tests {
             0,
             phys_idx,
             TOOL_META_ROW,
-            (hint_cols.end - 1) as usize,
+            hint.right().saturating_sub(1) as usize,
         );
         let popup = app
             .tools_mut()
@@ -2372,13 +2384,13 @@ mod tests {
 
         // Left of the hint — the success mark, the duration, the line count — is
         // part of the same row but not part of the gesture.
-        app.close_diff_popup();
+        app.close_overlay_popup();
         handle_tool_block_click(
             &mut app,
             0,
             phys_idx,
             TOOL_META_ROW,
-            (hint_cols.start - 1) as usize,
+            hint.x.saturating_sub(1) as usize,
         );
         assert!(
             app.tools_mut().popup.is_none(),
@@ -2386,7 +2398,13 @@ mod tests {
         );
 
         // Neither is the parameter row above, at the very columns of the hint.
-        handle_tool_block_click(&mut app, 0, phys_idx, 0, (hint_cols.end - 1) as usize);
+        handle_tool_block_click(
+            &mut app,
+            0,
+            phys_idx,
+            0,
+            hint.right().saturating_sub(1) as usize,
+        );
         assert!(
             app.tools_mut().popup.is_none(),
             "the parameter row must stay inert"
@@ -2414,11 +2432,10 @@ mod tests {
         );
 
         let phys_idx = app.tools_mut().blocks.last().unwrap().phys_idx;
-        let msgs = app.msgs();
         let block = app.tools().blocks.last().unwrap();
-        let hint_cols = block.output.collapsed_action_cols(&msgs).unwrap();
+        let hint = collapsed_hint_rect(&app, phys_idx);
         assert!(
-            block.output.title_raw.len() as u16 > hint_cols.start,
+            block.output.title_raw.len() as u16 > hint.x,
             "the report's case: the command outruns the hint's columns"
         );
 
@@ -2427,7 +2444,7 @@ mod tests {
 
         // The command is long, so the title row still has text at the columns the
         // hint occupies — and clicking there must do nothing.
-        handle_tool_block_click(&mut app, 0, phys_idx, 0, (hint_cols.start + 1) as usize);
+        handle_tool_block_click(&mut app, 0, phys_idx, 0, (hint.x + 1) as usize);
         assert!(
             app.tools_mut().popup.is_none(),
             "the parameter row must not act, however long the command is"
@@ -2440,7 +2457,7 @@ mod tests {
             0,
             phys_idx,
             TOOL_META_ROW,
-            (hint_cols.start - 1) as usize,
+            hint.x.saturating_sub(1) as usize,
         );
         assert!(
             app.tools_mut().popup.is_none(),
@@ -2451,17 +2468,11 @@ mod tests {
             app.tools_mut().popup.is_none(),
             "the indent gutter is inert"
         );
-        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint_cols.end as usize);
+        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint.right() as usize);
         assert!(app.tools_mut().popup.is_none(), "past the hint");
 
         // And the hint itself still opens the output.
-        handle_tool_block_click(
-            &mut app,
-            0,
-            phys_idx,
-            TOOL_META_ROW,
-            hint_cols.start as usize,
-        );
+        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint.x as usize);
         assert!(app.tools_mut().popup.is_some(), "the hint opens the output");
     }
 
@@ -2489,28 +2500,21 @@ mod tests {
         );
 
         let phys_idx = app.tools_mut().blocks.last().unwrap().phys_idx;
-        let msgs = app.msgs();
         let block = app.tools().blocks.last().unwrap();
         assert!(block.output.layout.detail_collapsed);
         assert_eq!(block.output.visual_rows(false), TOOL_HEADER_ROWS);
-        let hint_cols = block.output.collapsed_action_cols(&msgs).unwrap();
+        let hint = collapsed_hint_rect(&app, phys_idx);
 
         app.mouse.click_count = 2;
         app.mouse.last_click_tool = Some(0);
-        handle_tool_block_click(
-            &mut app,
-            0,
-            phys_idx,
-            TOOL_META_ROW,
-            hint_cols.start as usize,
-        );
+        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint.x as usize);
         let popup = app.tools_mut().popup.as_ref().expect("edit diff popup");
         assert!(popup.is_diff, "the edit popup is the git diff");
         assert_eq!(popup.title, "src/lib.rs");
 
         // As for a command, the parameter row stays inert.
-        app.close_diff_popup();
-        handle_tool_block_click(&mut app, 0, phys_idx, 0, hint_cols.start as usize);
+        app.close_overlay_popup();
+        handle_tool_block_click(&mut app, 0, phys_idx, 0, hint.x as usize);
         assert!(app.tools_mut().popup.is_none());
     }
 
@@ -2533,21 +2537,14 @@ mod tests {
         );
 
         let phys_idx = app.tools_mut().blocks.last().unwrap().phys_idx;
-        let msgs = app.msgs();
         let block = app.tools().blocks.last().unwrap();
         assert!(block.output.layout.detail_collapsed);
         assert_eq!(block.output.visual_rows(false), TOOL_HEADER_ROWS);
-        let hint_cols = block.output.collapsed_action_cols(&msgs).unwrap();
+        let hint = collapsed_hint_rect(&app, phys_idx);
 
         app.mouse.click_count = 2;
         app.mouse.last_click_tool = Some(0);
-        handle_tool_block_click(
-            &mut app,
-            0,
-            phys_idx,
-            TOOL_META_ROW,
-            hint_cols.start as usize,
-        );
+        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint.x as usize);
         let popup = app.tools_mut().popup.as_ref().expect("read body popup");
         assert!(!popup.is_diff, "a read body is not a diff");
         assert_eq!(popup.title, "src/lib.rs");
@@ -2557,8 +2554,8 @@ mod tests {
         );
 
         // As for a command, the parameter row stays inert.
-        app.close_diff_popup();
-        handle_tool_block_click(&mut app, 0, phys_idx, 0, hint_cols.start as usize);
+        app.close_overlay_popup();
+        handle_tool_block_click(&mut app, 0, phys_idx, 0, hint.x as usize);
         assert!(app.tools_mut().popup.is_none());
     }
 
@@ -2594,21 +2591,14 @@ mod tests {
         );
 
         let phys_idx = app.tools_mut().blocks.last().unwrap().phys_idx;
-        let msgs = app.msgs();
         let block = app.tools().blocks.last().unwrap();
         assert!(block.output.layout.detail_collapsed);
         assert_eq!(block.output.visual_rows(false), TOOL_HEADER_ROWS);
-        let hint_cols = block.output.collapsed_action_cols(&msgs).unwrap();
+        let hint = collapsed_hint_rect(&app, phys_idx);
 
         app.mouse.click_count = 2;
         app.mouse.last_click_tool = Some(0);
-        handle_tool_block_click(
-            &mut app,
-            0,
-            phys_idx,
-            TOOL_META_ROW,
-            hint_cols.start as usize,
-        );
+        handle_tool_block_click(&mut app, 0, phys_idx, TOOL_META_ROW, hint.x as usize);
         let popup = app.tools_mut().popup.as_ref().expect("result popup");
         assert!(!popup.is_diff);
         assert_eq!(
@@ -2621,8 +2611,8 @@ mod tests {
         );
 
         // The parameter row stays inert, as for every other collapsed block.
-        app.close_diff_popup();
-        handle_tool_block_click(&mut app, 0, phys_idx, 0, hint_cols.start as usize);
+        app.close_overlay_popup();
+        handle_tool_block_click(&mut app, 0, phys_idx, 0, hint.x as usize);
         assert!(app.tools_mut().popup.is_none());
     }
 
@@ -2786,7 +2776,7 @@ mod tests {
     fn double_click_selects_cjk_run() {
         let mut app = app_with_clickable_log();
         app.add_system_message("你好世界 hello".into());
-        app.log_scroll.visual_start = vec![0, 1];
+        app.log_scroll.set_visual_starts(vec![0, 1]);
 
         handle_mouse_event(&mut app, mouse_down(1, 1));
         handle_mouse_event(&mut app, mouse_down(1, 1));
@@ -2829,7 +2819,7 @@ mod tests {
     fn a_pinned_header_shifts_the_rows_a_click_resolves_to() {
         let mut app = app_with_clickable_log();
         app.add_system_message("first body row".into());
-        app.log_scroll.visual_start = vec![0, 1];
+        app.log_scroll.set_visual_starts(vec![0, 1]);
         app.log_scroll.height = 4;
 
         // Without a header: row 1 is the first log row.
@@ -2928,7 +2918,7 @@ mod tests {
     fn click_below_last_message_clears_selection() {
         let mut app = app_with_clickable_log();
         app.add_system_message("only row".into());
-        app.log_scroll.visual_start = vec![0, 1];
+        app.log_scroll.set_visual_starts(vec![0, 1]);
         app.mouse.log_selection = Some(LogSelection::full_message(0, "only row".len()));
 
         // Row 5 is below the only message row.
@@ -2945,7 +2935,7 @@ mod tests {
     fn click_on_markdown_row_arms_without_selecting_it() {
         let mut app = app_with_clickable_log();
         app.append_markdown("# Title\n");
-        app.log_scroll.visual_start = vec![0, 1];
+        app.log_scroll.set_visual_starts(vec![0, 1]);
 
         handle_mouse_event(&mut app, mouse_down(1, 1));
 
@@ -2972,7 +2962,7 @@ mod tests {
     fn double_click_on_markdown_row_selects_the_card() {
         let mut app = app_with_clickable_log();
         app.append_markdown("# Title\n");
-        app.log_scroll.visual_start = vec![0, 1];
+        app.log_scroll.set_visual_starts(vec![0, 1]);
 
         handle_mouse_event(&mut app, mouse_down(1, 1));
         handle_mouse_event(&mut app, mouse_down(1, 1));
@@ -3083,7 +3073,7 @@ mod tests {
         let mut app = app_with_clickable_log();
         app.add_system_message("select me".into());
         app.append_markdown("# Card\n");
-        app.log_scroll.visual_start = vec![0, 1, 2];
+        app.log_scroll.set_visual_starts(vec![0, 1, 2]);
 
         handle_mouse_event(&mut app, mouse_down(1, 1));
         handle_mouse_event(&mut app, mouse_drag(1, 2));
@@ -3099,7 +3089,7 @@ mod tests {
         app.add_system_message("ordinary log line".into());
         app.append_markdown("# Two\n");
         app.append_markdown("# Three\n");
-        app.log_scroll.visual_start = vec![0, 1, 2, 3, 4];
+        app.log_scroll.set_visual_starts(vec![0, 1, 2, 3, 4]);
 
         handle_mouse_event(&mut app, mouse_down(1, 1));
         handle_mouse_event(&mut app, mouse_drag(1, 4));
@@ -3128,7 +3118,7 @@ mod tests {
         app.append_markdown("# One\n");
         app.append_markdown("# Two\n");
         app.append_markdown("# Three\n");
-        app.log_scroll.visual_start = vec![0, 1, 2, 3];
+        app.log_scroll.set_visual_starts(vec![0, 1, 2, 3]);
 
         handle_mouse_event(&mut app, mouse_down(1, 3));
         handle_mouse_event(&mut app, mouse_drag(1, 1));
@@ -3159,7 +3149,7 @@ mod tests {
         app.add_system_message("second answer".into());
         app.last_prompt_elapsed_secs = Some(5);
         app.add_task_stats_block();
-        app.log_scroll.visual_start = vec![0, 1, 2, 3];
+        app.log_scroll.set_visual_starts(vec![0, 1, 2, 3]);
 
         // Stats row is logical 2 (visual row 2 → mouse row 3). Raw row is
         // `⎘  Task stats:⏱ 00:05`, drawn with this kind's 3-column indent plus
@@ -3235,7 +3225,7 @@ mod tests {
         app.add_system_message("second answer".into());
         app.last_prompt_elapsed_secs = Some(5);
         app.add_task_stats_block();
-        app.log_scroll.visual_start = vec![0, 1, 2, 3];
+        app.log_scroll.set_visual_starts(vec![0, 1, 2, 3]);
 
         // Column 15 maps into the "Task stats:" body — outside the button
         // range (bytes 0..3), so no copy notice may be appended.

@@ -324,14 +324,11 @@ impl App {
         }
     }
 
-    /// Append a plain system message with explicit provenance.
-    ///
-    /// System-ness comes from this API's caller, never from indentation or
-    /// arbitrary content. Explicit marker prefixes only choose the visual
-    /// system color for each line.
+    /// Append a formatted system message, keeping a card's status row one
+    /// blank row away.
     pub(crate) fn add_system_message(&mut self, content: String) {
         let theme = self.theme;
-        self.ensure_gap_before_system_message();
+        self.session.ensure_gap_before_system_message(&mut self.log);
         for line in content.split('\n') {
             let style = SystemMsgStyle::from_marker(line).unwrap_or(SystemMsgStyle::Default);
             self.append_msg(
@@ -383,7 +380,7 @@ impl App {
                 // The row count did not change, and the cache's validity token
                 // is the count — so it has to be moved off `items.len()` by
                 // hand or the old text would be reused verbatim.
-                self.log_scroll.visual_cache_ver = usize::MAX;
+                self.log_scroll.invalidate_visual_cache();
             }
             None => self.log.append_bared_msg(line, raw, kind, gutter),
         }
@@ -547,11 +544,8 @@ impl App {
     pub(crate) fn add_task_stats_block(&mut self) {
         let secs = self.last_prompt_elapsed_secs.unwrap_or(0).max(0);
         let msgs = self.msgs();
-        let body = agent_tui_kit::render::stats_line::task_stats_body(
-            &msgs,
-            secs,
-            self.status_bar().state(),
-        );
+        let body =
+            agent_tui_kit::render::stats_line::task_stats_body(&msgs, secs, self.status_bar());
         // The copy affordance is drawn by the shared button component; keep
         // `raw` glyph-for-glyph identical to the line so the byte-based
         // selection and click mapping stay aligned.
@@ -1133,10 +1127,9 @@ mod tests {
             }),
             "and its bar drops to muted with it"
         );
-        assert_ne!(
-            app.log_scroll.visual_cache_ver,
-            app.log.items.len(),
-            "the row count did not change, so the cache token has to be moved by hand"
+        assert!(
+            app.log_scroll.visual_cache_key().is_none(),
+            "the row content changed without changing the generation, so the visual cache was invalidated"
         );
     }
 

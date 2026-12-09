@@ -1,8 +1,9 @@
 //! Rendering primitives shared by the kit's components and cells.
 //!
-//! Phase 3 moves the render layer here from `crates/tui` in dependency order:
-//! leaf utilities first, then cells, then the App-coupled panels (which require
-//! the `Ctx` abstraction).
+//! The kit's render layer is pure: every renderer takes a [`ctx::RenderCtx`]
+//! of disjoint borrows and returns what the host must record. The host owns the
+//! mutable preparation phases (wrap caches, fold tables) and hands the results
+//! in through the same ctx.
 
 pub mod bar;
 pub mod cells;
@@ -12,6 +13,7 @@ pub mod log;
 pub mod log_column;
 pub mod mermaid_sequence;
 pub mod popups;
+pub mod projection;
 pub mod pulldown;
 pub mod render_md;
 pub mod renderable;

@@ -84,6 +84,9 @@ use crate::ui::status::{
 use crate::ui::sticky::GroupStatus;
 use crate::ui::surface;
 use crate::ui::trajectory as trajectory_page;
+use crate::ui::trajectory_pane::{
+    LedgerPalette, TrajectoryPalette, TrajectoryPane, ledger_row_element,
+};
 use crate::ui::transcript_components::{
     StreamedContent, StreamingText, Thinking, ThinkingEvent, ThinkingLabels, ToolCall,
     ToolCallEvent, ToolCallLabels, ToolGroup, ToolGroupEvent,
@@ -1154,25 +1157,16 @@ pub(crate) struct DesktopRoot {
     /// Which page of the run room is showing: the conversation or the
     /// trajectory ledger.
     run_tab: RunTab,
-    /// Cached projection of the current transcript for the Trajectory page.
-    ///
-    /// The projection is pure, so it is rebuilt only when the transcript's
-    /// length or revision changes rather than on every frame.
-    trajectory: RefCell<Option<(u64, Arc<TrajectoryView>)>>,
-    /// The record the Trajectory detail panel is showing.
-    trajectory_selected: Option<TrajectoryRecordId>,
-    /// Which tab the detail panel is on.
-    trajectory_tab: TrajectoryDetailTab,
-    /// Live search over the ledger. Empty means "show everything".
-    trajectory_query: String,
+    /// The Trajectory page's own state: the cached projection, the live
+    /// query, the selection and the detail tab. Only the gpui wiring (search
+    /// input, list scroller, canvas track, detail scroll) stays on the root.
+    trajectory_pane: TrajectoryPane,
+    /// Live search over the ledger.
     trajectory_search: Entity<gpui_component::input::InputState>,
     /// Scroll owner for the ledger list, shared with the capture harness.
     trajectory_scroller: Entity<TranscriptListState>,
     /// Item count the ledger list was last reset to.
     trajectory_row_count: Rc<Cell<usize>>,
-    /// The selected record's list position, so the ledger can paint it without
-    /// re-walking the projection.
-    trajectory_selected_index: Option<usize>,
     /// The overview plot's painted track origin and width, written by the
     /// canvas prepaint so a click maps back to the block it landed on.
     trajectory_track: Rc<Cell<(f32, f32)>>,
@@ -1675,14 +1669,10 @@ impl DesktopRoot {
             ],
             attachments: Vec::new(),
             run_tab: RunTab::Chat,
-            trajectory: RefCell::new(None),
-            trajectory_selected: None,
-            trajectory_tab: TrajectoryDetailTab::Summary,
-            trajectory_query: String::new(),
+            trajectory_pane: TrajectoryPane::default(),
             trajectory_search,
             trajectory_scroller,
             trajectory_row_count: Rc::new(Cell::new(0)),
-            trajectory_selected_index: None,
             trajectory_track: Rc::new(Cell::new((0., 0.))),
             trajectory_detail_scroll: gpui::ScrollHandle::new(),
         };
@@ -1752,61 +1742,32 @@ impl DesktopRoot {
     /// The current transcript projected as a ledger, rebuilt only when the
     /// transcript changed.
     fn trajectory_view(&self) -> Arc<TrajectoryView> {
-        let revision = self.snapshot.revision;
-        if let Some((cached, view)) = self.trajectory.borrow().as_ref()
-            && *cached == revision
-        {
-            return view.clone();
-        }
-        let view = Arc::new(TrajectoryView::from_transcript(&self.snapshot.transcript));
-        *self.trajectory.borrow_mut() = Some((revision, view.clone()));
-        view
+        self.trajectory_pane
+            .view(self.snapshot.revision, &self.snapshot.transcript)
     }
 
     /// Update the ledger's live filter and keep the list in step.
     fn set_trajectory_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trajectory_query == query {
+        if !self.trajectory_pane.set_query(query) {
             return;
         }
-        self.trajectory_query = query;
-        if self.trajectory_selected.is_some() && !self.trajectory_matches_selected() {
-            self.trajectory_selected = None;
+        let view = self.trajectory_view();
+        if !self.trajectory_pane.shows_selected(&view) {
+            self.trajectory_pane.clear_selection();
         }
         self.sync_trajectory_scroller(cx);
         let _ = window;
         cx.notify();
     }
 
-    fn trajectory_matches_selected(&self) -> bool {
-        let view = self.trajectory_view();
-        let visible = self.trajectory_visible_indexes(&view);
-        match (self.trajectory_selected, visible) {
-            (None, _) => true,
-            (Some(id), None) => view.position_of(id).is_some(),
-            (Some(id), Some(indexes)) => view
-                .position_of(id)
-                .is_some_and(|position| indexes.contains(&(position + 1))),
-        }
-    }
-
     /// 1-based record indexes the live query keeps, or `None` for "all".
     fn trajectory_visible_indexes(&self, view: &TrajectoryView) -> Option<Vec<usize>> {
-        if self.trajectory_query.trim().is_empty() {
-            return None;
-        }
-        let matches = view.matches(&self.trajectory_query);
-        Some(
-            matches
-                .into_iter()
-                .map(|position| position + 1)
-                .collect::<Vec<_>>(),
-        )
+        self.trajectory_pane.visible_indexes(view)
     }
 
     /// One list item per ledger row: a turn header or a record.
     fn trajectory_list_rows(&self, view: &TrajectoryView) -> Vec<trajectory_page::LedgerRow> {
-        let visible = self.trajectory_visible_indexes(view);
-        trajectory_page::ledger_rows(view, visible.as_deref())
+        self.trajectory_pane.list_rows(view)
     }
 
     /// Keep the ledger's list item count in step with its projection. A turn
@@ -1824,20 +1785,42 @@ impl DesktopRoot {
     }
 
     /// Select one ledger record and reveal it in the ledger.
-    fn select_trajectory_record(&mut self, id: TrajectoryRecordId, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn select_trajectory_record(
+        &mut self,
+        id: TrajectoryRecordId,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let view = self.trajectory_view();
-        if view.position_of(id).is_none() {
+        if !self.trajectory_pane.select(id, &view) {
             return false;
         }
-        self.trajectory_selected = Some(id);
-        let rows = self.trajectory_list_rows(&view);
-        if let Some(index) = rows.iter().position(|row| row.id == id) {
-            self.trajectory_selected_index = Some(index);
+        // A live query can hide the selected row: the selection is still
+        // valid, there is just nothing to reveal.
+        if let Some(index) = self.trajectory_pane.selected_index() {
             self.trajectory_scroller
                 .update(cx, |state, cx| state.scroll_to_item(index, cx));
         }
         cx.notify();
         true
+    }
+
+    pub(crate) fn clear_trajectory_detail(&mut self, cx: &mut Context<Self>) {
+        self.trajectory_pane.clear_selection();
+        cx.notify();
+    }
+
+    pub(crate) fn set_trajectory_detail_tab(
+        &mut self,
+        tab: TrajectoryDetailTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trajectory_pane.set_tab(tab) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_trajectory_detail_in_chat(&mut self, row: RowId, cx: &mut Context<Self>) {
+        self.open_transcript_row_reader(row, cx);
     }
 
     /// The record the detail panel shows, cloned so the render pass can hold
@@ -1846,9 +1829,7 @@ impl DesktopRoot {
         &self,
         view: &TrajectoryView,
     ) -> Option<tact_desktop_core::TrajectoryRecord> {
-        let id = self.trajectory_selected?;
-        let position = view.position_of(id)?;
-        view.record(position).cloned()
+        self.trajectory_pane.selected_record(view)
     }
 
     fn session_title(&self, session: &tact_desktop_core::SessionSummaryView) -> String {
@@ -2938,7 +2919,7 @@ impl DesktopRoot {
         tab: TrajectoryDetailTab,
         cx: &mut Context<Self>,
     ) {
-        self.trajectory_tab = tab;
+        self.trajectory_pane.set_tab(tab);
         cx.notify();
     }
 
@@ -4748,9 +4729,8 @@ impl DesktopRoot {
             cx.notify();
             return;
         }
-        if self.run_tab == RunTab::Trajectory && self.trajectory_selected.is_some() {
-            self.trajectory_selected = None;
-            self.trajectory_selected_index = None;
+        if self.run_tab == RunTab::Trajectory && self.trajectory_pane.selected().is_some() {
+            self.trajectory_pane.clear_selection();
             cx.notify();
             return;
         }
@@ -6114,212 +6094,53 @@ impl DesktopRoot {
             .into_any_element()
     }
 
-    /// Header figures for the ledger: how many turns, records and calls the
-    /// run produced, and the duration it can actually back with evidence.
+    /// Header figures for the ledger, with search-input wiring kept in the root.
     fn render_trajectory_summary(
         &self,
         view: &TrajectoryView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let line = trajectory_page::SummaryLine::new(view.summary(), self.text(TextKey::Measured));
-        let metric = |label: &'static str, value: String, cx: &mut Context<Self>| {
-            h_flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_family("Lilex")
-                        .text_color(cx.theme().foreground)
-                        .child(value),
-                )
-        };
-        h_flex()
-            .id("trajectory-summary")
-            .debug_selector(|| "trajectory-summary".into())
-            .w_full()
-            .flex_none()
-            .gap(px(18.))
-            .items_center()
-            .child(metric(self.text(TextKey::Duration), line.measured, cx))
-            .child(metric(self.text(TextKey::Turns), line.turns, cx))
-            .child(metric(self.text(TextKey::Calls), line.calls, cx))
-            .child(metric(self.text(TextKey::RecordPrefix), line.records, cx))
-            .child(div().flex_1())
-            .child(
-                surface::quiet_search_input(&self.trajectory_search, window, cx)
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size(px(12.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .xsmall()
-                    .w(px(180.))
-                    .aria_label(self.text(TextKey::SearchTrajectory)),
+        let search = surface::quiet_search_input(&self.trajectory_search, window, cx)
+            .prefix(
+                Icon::new(IconName::Search)
+                    .size(px(12.))
+                    .text_color(cx.theme().muted_foreground),
             )
-            .into_any_element()
+            .xsmall()
+            .w(px(180.))
+            .aria_label(self.text(TextKey::SearchTrajectory))
+            .into_any_element();
+        crate::ui::trajectory_pane::render_summary(
+            view.summary(),
+            crate::ui::trajectory_pane::SummaryLabels {
+                measured: self.text(TextKey::Measured),
+                duration: self.text(TextKey::Duration),
+                turns: self.text(TextKey::Turns),
+                calls: self.text(TextKey::Calls),
+                records: self.text(TextKey::RecordPrefix),
+            },
+            search,
+            cx,
+        )
     }
 
-    /// The network-plot-style overview: every record as one block in the lane
-    /// its kind belongs to, with a rule at each turn boundary.
-    ///
-    /// The plot is one `canvas`: paints are cheap for a ledger of hundreds of
-    /// records. Paint and click both use `TimelineLayout`, so the visible block
-    /// and its hit target cannot drift apart.
+    /// The network-plot overview delegates its GPUI surface to `TrajectoryPane`.
     fn render_trajectory_overview(
         &mut self,
         view: &Arc<TrajectoryView>,
         matches: Option<&[usize]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let match_set: Option<HashSet<usize>> =
-            matches.map(|matches| matches.iter().map(|index| index - 1).collect());
-        let has_filter = match_set.is_some();
-        let selected = self.trajectory_selected.and_then(|id| view.position_of(id));
-        let palette = TrajectoryPalette::new(cx);
-        let layout_view = Arc::clone(view);
-        let track = self.trajectory_track.clone();
-        let plot = canvas(
-            move |bounds, _, _| {
-                track.set((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
-                bounds
-            },
-            move |bounds, _, window, _| {
-                let track_left = bounds.origin.x + px(trajectory_page::LABELS_WIDTH);
-                let track_width = f32::from(bounds.size.width) - trajectory_page::LABELS_WIDTH;
-                if track_width <= 0. || layout_view.is_empty() {
-                    return;
-                }
-                let layout = trajectory_page::TimelineLayout::new(&layout_view, track_width);
-                // Turn rules sit behind the blocks so a boundary reads as a
-                // divider, not as another record.
-                for boundary in &layout.turn_marks {
-                    let left = track_left + px(layout.offset_of(*boundary));
-                    window.paint_quad(paint_rect(
-                        left,
-                        bounds.origin.y,
-                        px(1.),
-                        bounds.size.height,
-                        palette.rule,
-                        px(0.),
-                        None,
-                    ));
-                }
-                for span in &layout.boxes {
-                    let Some(source) = layout_view.spans().get(span.index) else {
-                        continue;
-                    };
-                    let matched = match_set
-                        .as_ref()
-                        .is_some_and(|matches| matches.contains(&source.index));
-                    let color = if source.is_error {
-                        palette.error
-                    } else {
-                        palette.lanes[source.lane.row()]
-                    };
-                    let color = if has_filter && !matched {
-                        palette.dim(color)
-                    } else {
-                        color
-                    };
-                    window.paint_quad(paint_rect(
-                        track_left + px(span.left),
-                        bounds.origin.y + px(span.top),
-                        px(span.width),
-                        px(trajectory_page::BLOCK_HEIGHT),
-                        color,
-                        px(1.),
-                        None,
-                    ));
-                }
-                if let Some(span) = selected.and_then(|index| layout.boxes.get(index)) {
-                    window.paint_quad(paint_rect(
-                        track_left + px(span.left),
-                        bounds.origin.y,
-                        px(span.width),
-                        bounds.size.height,
-                        palette.selection,
-                        px(1.),
-                        Some(palette.accent),
-                    ));
-                }
-            },
+        crate::ui::trajectory_pane::render_overview(
+            view,
+            matches,
+            self.trajectory_pane.selected(),
+            self.trajectory_track.clone(),
+            self.snapshot.language,
+            TrajectoryPalette::new(cx.theme()),
+            cx,
         )
-        .absolute()
-        .inset_0();
-        let labels: Vec<&'static str> =
-            [TextKey::InputLane, TextKey::ModelLane, TextKey::ToolsLane]
-                .into_iter()
-                .map(|key| self.text(key))
-                .collect();
-        let lanes = v_flex()
-            .w(px(trajectory_page::LABELS_WIDTH))
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .children(labels.into_iter().enumerate().map(|(index, label)| {
-                div()
-                    .h(px(trajectory_page::LANE_HEIGHT))
-                    .when(index == 0, |row| row.mt(px(trajectory_page::LANE_TOP)))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pr(px(4.))
-                    .text_size(px(10.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label)
-            }));
-        let track_width = self.trajectory_track.clone();
-        h_flex()
-            .id("trajectory-overview")
-            .debug_selector(|| "trajectory-overview".into())
-            .role(Role::Group)
-            .aria_label(self.text(TextKey::Overview))
-            .w_full()
-            .flex_none()
-            .h(px(trajectory_page::PLOT_HEIGHT))
-            .items_start()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(px(6.))
-            .overflow_hidden()
-            .bg(cx.theme().group_box)
-            .child(lanes)
-            .child(
-                div()
-                    .id("trajectory-overview-plot")
-                    .debug_selector(|| "trajectory-overview-plot".into())
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .cursor_pointer()
-                    .child(plot)
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        let (origin, width) = track_width.get();
-                        if width <= 0. {
-                            return;
-                        }
-                        let local =
-                            f32::from(event.position().x) - origin - trajectory_page::LABELS_WIDTH;
-                        let layout_view = this.trajectory_view();
-                        let layout = trajectory_page::TimelineLayout::new(&layout_view, width);
-                        if let Some(index) = layout.hit(local)
-                            && let Some(id) = layout_view.record(index).map(|record| record.id)
-                        {
-                            this.select_trajectory_record(id, cx);
-                        }
-                    })),
-            )
-            .into_any_element()
     }
 
     /// The Trajectory page: overview, ledger, and the selected record's detail.
@@ -6367,16 +6188,17 @@ impl DesktopRoot {
         let visible = self.trajectory_visible_indexes(&view);
         self.sync_trajectory_scroller(cx);
         let rows = self.trajectory_list_rows(&view);
-        self.trajectory_selected_index = rows
-            .iter()
-            .position(|row| Some(row.id) == self.trajectory_selected);
+        self.trajectory_pane.refresh_selected_index(&rows);
         let visible_count = rows.len();
         let list_state = self.trajectory_scroller.read(cx).list_state.clone();
         let row_lookup = Rc::new(rows);
         let weak = cx.weak_entity();
+        let select_record = move |record_id, cx: &mut gpui::App| {
+            let _ = weak.update(cx, |root, cx| root.select_trajectory_record(record_id, cx));
+        };
         let language = self.snapshot.language;
-        let selected = self.trajectory_selected_index;
-        let palette = LedgerPalette::new(cx);
+        let selected = self.trajectory_pane.selected_index();
+        let palette = LedgerPalette::new(cx.theme());
         let list = list(list_state.clone(), move |index, _, _| {
             let Some(row) = row_lookup.get(index) else {
                 return div().into_any_element();
@@ -6384,7 +6206,7 @@ impl DesktopRoot {
             ledger_row_element(
                 row,
                 selected == Some(index),
-                weak.clone(),
+                select_record.clone(),
                 palette,
                 language,
             )
@@ -6394,13 +6216,11 @@ impl DesktopRoot {
         let summary = self.render_trajectory_summary(&view, window, cx);
         let overview = self.render_trajectory_overview(&view, visible.as_deref(), cx);
         let trajectory_detail = self.render_trajectory_detail(&view, cx);
-        let subtitle = if self.trajectory_query.trim().is_empty() {
-            None
-        } else if visible_count == 0 {
-            Some(self.text(TextKey::NoMatchingRecords).to_string())
-        } else {
-            Some(format!("{visible_count} / {}", view.len()))
-        };
+        let subtitle = self.trajectory_pane.subtitle(
+            visible_count,
+            view.len(),
+            self.text(TextKey::NoMatchingRecords),
+        );
         v_flex()
             .id("trajectory-page")
             .debug_selector(|| "trajectory-page".into())
@@ -6457,12 +6277,9 @@ impl DesktopRoot {
             .into_any_element()
     }
 
-    /// The page footer: session totals the reference shows under the ledger.
-    ///
-    /// Each figure is dropped when its producer reported nothing to base it
-    /// on, so the bar never shows a zero it cannot back.
+    /// The page footer delegates presentation to the Trajectory surface.
     fn render_trajectory_stats(&self, view: &TrajectoryView, cx: &mut Context<Self>) -> AnyElement {
-        let line = trajectory_page::StatsLine::new(
+        crate::ui::trajectory_pane::render_stats(
             view.summary(),
             trajectory_page::StatsLabels {
                 turn: self.text(TextKey::TurnLabel),
@@ -6475,361 +6292,24 @@ impl DesktopRoot {
                 tokens: self.text(TextKey::Tokens),
                 cache_hit: self.text(TextKey::CacheHit),
             },
-        );
-        let muted = cx.theme().muted_foreground;
-        // Collect the figures that exist, then join them with the separator so
-        // a dropped figure never leaves a dangling `·`.
-        let mut figures: Vec<String> = Vec::new();
-        if let Some(turns) = line.turns {
-            figures.push(turns);
-        }
-        if let Some(rate) = line.rate {
-            figures.push(rate);
-        }
-        if let Some(tokens) = line.tokens {
-            figures.push(tokens);
-        }
-        if let Some(cache) = line.cache {
-            figures.push(cache);
-        }
-        if let Some(context) = line.context {
-            figures.push(format!("{} {context}", self.text(TextKey::ContextMeter)));
-        }
-        let mut children: Vec<AnyElement> = Vec::new();
-        for (position, figure) in figures.into_iter().enumerate() {
-            if position > 0 {
-                children.push(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .child("·")
-                        .into_any_element(),
-                );
-            }
-            children.push(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .font_family("Lilex")
-                    .text_color(muted)
-                    .child(figure)
-                    .into_any_element(),
-            );
-        }
-        h_flex()
-            .id("trajectory-stats")
-            .debug_selector(|| "trajectory-stats".into())
-            .w_full()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .pt(px(2.))
-            .children(children)
-            .into_any_element()
+            self.text(TextKey::ContextMeter),
+            cx,
+        )
     }
 
-    /// The selected record's detail panel.
-    ///
-    /// Collapsed until a record is selected, so the ledger keeps the full
-    /// width while the reader is scanning rather than inspecting. Once open it
-    /// is tabbed: each tab answers one question about the record instead of
-    /// stacking every body into a single column.
+    /// The selected record's detail panel, rendered by the Trajectory surface.
     fn render_trajectory_detail(
         &self,
         view: &TrajectoryView,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let record = self.trajectory_selected_record(view)?;
-        let row_id = record.row;
-        let language = self.snapshot.language;
-
-        // A labelled value row: `label        value` on one line, the way the
-        // reference panel reads.
-        let attribute = |label: &'static str, value: Option<String>, cx: &mut Context<Self>| {
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .w(px(88.))
-                        .flex_none()
-                        .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                        .font_family("Lilex")
-                        .child(
-                            value.unwrap_or_else(|| self.text(TextKey::DetailNoValue).to_string()),
-                        ),
-                )
-        };
-        // A monospace body block: payloads, results, schema.
-        let block = |id: &'static str, body: Option<String>, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .w_full()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().group_box)
-                .p(px(8.))
-                // Matches the composer's text rather than shrinking the body:
-                // this panel shows the same bytes the tool card does, and the
-                // two must not disagree about how they read.
-                .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                .font_family("Lilex")
-                .child(body.unwrap_or_else(|| self.text(TextKey::DetailNoValue).to_string()))
-        };
-
-        let timing = record.duration_ms.map(trajectory_page::format_duration);
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .rounded(px(4.))
-                    .bg(cx.theme().accent)
-                    .px(px(6.))
-                    .py(px(1.))
-                    .text_size(px(9.5))
-                    .font_semibold()
-                    .font_family("Lilex")
-                    .text_color(cx.theme().link)
-                    .child(record.kind.label()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(10.))
-                    .font_family("Lilex")
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{} {} · {} {}",
-                        self.text(TextKey::TurnPrefix),
-                        record.turn,
-                        i18n::text(language, TextKey::Steps),
-                        record.step
-                    )),
-            )
-            .child(
-                div()
-                    .id("trajectory-detail-close")
-                    .debug_selector(|| "trajectory-detail-close".into())
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(self.text(TextKey::DetailClose))
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .hover(|style| style.bg(cx.theme().muted))
-                    .child("×")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.trajectory_selected = None;
-                        this.trajectory_selected_index = None;
-                        cx.notify();
-                    })),
-            );
-
-        let active = self.trajectory_tab;
-        let tabs = h_flex()
-            .id("trajectory-detail-tabs")
-            .debug_selector(|| "trajectory-detail-tabs".into())
-            .role(Role::TabList)
-            .w_full()
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .children(TrajectoryDetailTab::ALL.into_iter().map(|tab| {
-                let selected = tab == active;
-                div()
-                    .id(SharedString::from(tab.selector()))
-                    .debug_selector(move || tab.selector().to_string())
-                    .role(Role::Tab)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(self.text(tab.label_key()))
-                    .cursor_pointer()
-                    .border_b_2()
-                    .when(selected, |tab| tab.border_color(cx.theme().link))
-                    .when(!selected, |tab| tab.border_color(gpui::transparent_black()))
-                    .px(px(7.))
-                    .pb(px(4.))
-                    .text_size(px(11.))
-                    .when(selected, |tab| tab.text_color(cx.theme().link))
-                    .when(!selected, |tab| tab.text_color(cx.theme().muted_foreground))
-                    .hover(|style| style.text_color(cx.theme().foreground))
-                    .child(self.text(tab.label_key()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.trajectory_tab = tab;
-                        cx.notify();
-                    }))
-            }));
-
-        let body: AnyElement = match active {
-            TrajectoryDetailTab::Summary => v_flex()
-                .id("trajectory-tab-body-summary")
-                .debug_selector(|| "trajectory-tab-body-summary".into())
-                .w_full()
-                .gap(px(7.))
-                .child(attribute(
-                    self.text(TextKey::DetailHierarchy),
-                    Some(format!(
-                        "{} {} · {} {}",
-                        self.text(TextKey::TurnPrefix),
-                        record.turn,
-                        self.text(TextKey::RecordPrefix),
-                        record.index
-                    )),
-                    cx,
-                ))
-                .child(attribute(
-                    self.text(TextKey::RecordStatus),
-                    Some(record.status_label().to_string()),
-                    cx,
-                ))
-                .child(attribute(
-                    self.text(TextKey::DetailStarted),
-                    record.at.as_ref().map(|at| at.to_string()),
-                    cx,
-                ))
-                .child(attribute(
-                    self.text(TextKey::DetailDuration),
-                    timing.clone(),
-                    cx,
-                ))
-                .into_any_element(),
-            TrajectoryDetailTab::Payload => v_flex()
-                .id("trajectory-tab-body-payload")
-                .debug_selector(|| "trajectory-tab-body-payload".into())
-                .w_full()
-                .gap(px(7.))
-                .child(block(
-                    "trajectory-field-Payload",
-                    record.input.as_ref().map(|body| body.to_string()),
-                    cx,
-                ))
-                .into_any_element(),
-            TrajectoryDetailTab::Result => v_flex()
-                .id("trajectory-tab-body-result")
-                .debug_selector(|| "trajectory-tab-body-result".into())
-                .w_full()
-                .gap(px(7.))
-                .child(block(
-                    "trajectory-field-Result",
-                    record.output.as_ref().map(|body| body.to_string()),
-                    cx,
-                ))
-                .into_any_element(),
-            TrajectoryDetailTab::Schema => v_flex()
-                .id("trajectory-tab-body-schema")
-                .debug_selector(|| "trajectory-tab-body-schema".into())
-                .w_full()
-                .gap(px(7.))
-                .child(attribute(
-                    self.text(TextKey::DetailSchema),
-                    record.tool_name.as_ref().map(|name| name.to_string()),
-                    cx,
-                ))
-                .when_some(
-                    record.tool_id.as_ref().map(|id| id.to_string()),
-                    |body, id| body.child(attribute("ID", Some(id), cx)),
-                )
-                .into_any_element(),
-            TrajectoryDetailTab::Timing => v_flex()
-                .id("trajectory-tab-body-timing")
-                .debug_selector(|| "trajectory-tab-body-timing".into())
-                .w_full()
-                .gap(px(7.))
-                .child(attribute(
-                    self.text(TextKey::DetailDuration),
-                    Some(match timing {
-                        Some(timing) => {
-                            format!("{} · {}", timing, self.text(TextKey::Measured))
-                        }
-                        None => self.text(TextKey::NoRecordedDuration).to_string(),
-                    }),
-                    cx,
-                ))
-                .into_any_element(),
-        };
-
-        v_flex()
-            .id("trajectory-detail")
-            .debug_selector(|| "trajectory-detail".into())
-            .role(Role::Complementary)
-            .aria_label(self.text(TextKey::RecordDetail))
-            .w(px(320.))
-            .flex_none()
-            .h_full()
-            .min_h_0()
-            .gap(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .p(px(14.))
-            .child(header)
-            .child(tabs)
-            .child(
-                v_flex()
-                    .id("trajectory-detail-body")
-                    .debug_selector(|| "trajectory-detail-body".into())
-                    .flex_1()
-                    .min_h_0()
-                    // A tool result can run to hundreds of lines. Without a
-                    // scroll owner the body lets that content set its height,
-                    // and the text paints straight past the column over the
-                    // ledger. Tracking the scroll bounds it to the column.
-                    .overflow_y_scroll()
-                    .track_scroll(&self.trajectory_detail_scroll)
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(12.))
-                            .font_semibold()
-                            .child(record.text.to_string()),
-                    )
-                    .child(body),
-            )
-            .child(
-                div()
-                    .id("trajectory-detail-open")
-                    .debug_selector(|| "trajectory-detail-open".into())
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(self.text(TextKey::OpenReader))
-                    .cursor_pointer()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(11.))
-                    .text_color(cx.theme().link)
-                    .hover(|style| style.bg(cx.theme().muted))
-                    .child(self.text(TextKey::OpenInChat))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_transcript_row_reader(row_id, cx);
-                    })),
-            )
-            .into_any_element()
-            .into()
+        Some(crate::ui::trajectory_pane::render_detail(
+            self.trajectory_selected_record(view)?,
+            self.trajectory_pane.tab(),
+            self.snapshot.language,
+            &self.trajectory_detail_scroll,
+            cx,
+        ))
     }
 
     fn render_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -14516,325 +13996,13 @@ fn tool_call_labels(locale: tact_catalog::CatalogLocale) -> ToolCallLabels {
     }
 }
 
-/// Colours the Trajectory overview needs and the theme does not name.
-///
-/// The lanes borrow the shell's state colours instead of introducing a second
-/// palette, so a tool block reads as the same "activity" colour as a running
-/// tool card.
-struct TrajectoryPalette {
-    lanes: [gpui::Hsla; 3],
-    rule: gpui::Hsla,
-    selection: gpui::Hsla,
-    accent: gpui::Hsla,
-    error: gpui::Hsla,
-}
-
-impl TrajectoryPalette {
-    fn new(cx: &Context<DesktopRoot>) -> Self {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let input = theme.success.opacity(if dark { 0.69 } else { 0.75 });
-        let model = if dark {
-            gpui::rgba(0xbf8bffc4).into()
-        } else {
-            gpui::rgba(0xa06be0c8).into()
-        };
-        let tools = theme.warning.opacity(if dark { 0.88 } else { 0.85 });
-        Self {
-            lanes: [input, model, tools],
-            rule: theme.border,
-            selection: theme.primary.opacity(0.12),
-            accent: theme.primary,
-            error: theme.danger,
-        }
-    }
-
-    /// Fade a block that the live search filtered out.
-    fn dim(&self, color: gpui::Hsla) -> gpui::Hsla {
-        let mut faded = color;
-        faded.a *= 0.22;
-        faded
-    }
-}
-
-/// Paints one rectangle, optionally with a border.
-fn paint_rect(
-    left: gpui::Pixels,
-    top: gpui::Pixels,
-    width: gpui::Pixels,
-    height: gpui::Pixels,
-    background: gpui::Hsla,
-    radius: gpui::Pixels,
-    border: Option<gpui::Hsla>,
-) -> gpui::PaintQuad {
-    gpui::quad(
-        gpui::Bounds {
-            origin: gpui::point(left, top),
-            size: gpui::size(width, height),
-        },
-        radius,
-        background,
-        if border.is_some() { radius } else { px(0.) },
-        border.unwrap_or_else(gpui::transparent_black),
-        gpui::BorderStyle::Solid,
-    )
-}
-
+/// A read-only section label shared by the sticky inspectors.
 fn section_label(label: &'static str, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
     div()
         .text_xs()
         .font_semibold()
         .text_color(cx.theme().muted_foreground)
         .child(label)
-}
-
-/// One Trajectory ledger item: a turn header plus the record beside it.
-///
-/// The row is deliberately monospaced and label-first — the ledger is evidence,
-/// not prose — and every row activates the same selection the overview's block
-/// does, so the two views drive one selection.
-fn ledger_row_element(
-    row: &trajectory_page::LedgerRow,
-    selected: bool,
-    weak: WeakEntity<DesktopRoot>,
-    palette: LedgerPalette,
-    language: tact_catalog::CatalogLocale,
-) -> AnyElement {
-    let id = row.index;
-    let record_id = row.id;
-    let kind = row.kind_label;
-    let (kind_bg, kind_fg) = palette.kind(kind);
-    let click_weak = weak.clone();
-    let text = row.text.clone();
-    let duration = row.duration.clone();
-    let status = row.status;
-    let failed = row.failed;
-    let starts_turn = row.starts_turn;
-    let turn = row.turn;
-    v_flex()
-        .id(SharedString::from(format!("trajectory-row-{id}")))
-        .debug_selector(move || format!("trajectory-row-{id}"))
-        .role(Role::ListItem)
-        .aria_selected(selected)
-        .aria_label(format!("#{id} {kind} {text}"))
-        .w_full()
-        .min_w_0()
-        .when(starts_turn, |item| {
-            item.child(
-                h_flex()
-                    .id(SharedString::from(format!("trajectory-turn-{id}")))
-                    .debug_selector(move || format!("trajectory-turn-{id}"))
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .pt(px(12.))
-                    .pb(px(5.))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_semibold()
-                            .font_family("Lilex")
-                            .text_color(palette.muted)
-                            .child(format!(
-                                "{} {}",
-                                i18n::text(language, TextKey::TurnPrefix),
-                                turn
-                            )),
-                    )
-                    .child(div().flex_1().h(px(1.)).bg(palette.rule)),
-            )
-        })
-        .child(
-            h_flex()
-                .id(SharedString::from(format!("trajectory-record-{id}")))
-                .debug_selector(move || format!("trajectory-record-{id}"))
-                .role(Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|style| style.bg(palette.selected_row))
-                .aria_label(format!("#{id} {kind}"))
-                .cursor_pointer()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap(px(9.))
-                .px(px(10.))
-                .py(px(6.))
-                .when(selected, |line| line.bg(palette.selected_row))
-                .hover(|style| style.bg(palette.hover_row))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(30.))
-                        .text_size(px(10.))
-                        .font_family("Lilex")
-                        .text_color(palette.muted)
-                        .child(format!("{id}")),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(74.))
-                        .rounded(px(4.))
-                        .bg(kind_bg)
-                        .py(px(1.))
-                        .text_size(px(9.5))
-                        .font_semibold()
-                        .font_family("Lilex")
-                        .text_color(kind_fg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(kind),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(if failed { palette.danger } else { palette.ink })
-                        .child(text),
-                )
-                .when_some(duration, |line, duration| {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .font_family("Lilex")
-                            .text_color(palette.muted)
-                            .child(duration),
-                    )
-                })
-                .when(failed, |line| {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .rounded(px(3.))
-                            .bg(palette.danger_chip)
-                            .px(px(4.))
-                            .py(px(1.))
-                            .text_size(px(9.5))
-                            .font_family("Lilex")
-                            .text_color(palette.danger)
-                            .child(status),
-                    )
-                })
-                .on_click(move |_, _, cx: &mut gpui::App| {
-                    let _ = click_weak.update(cx, |root, cx| {
-                        root.select_trajectory_record(record_id, cx);
-                    });
-                }),
-        )
-        .into_any_element()
-}
-
-/// The ledger's colours, resolved from the theme once per frame.
-///
-/// `gpui::rgba` is RRGGBBAA, so every alpha here is written as a trailing
-/// byte rather than OR-ed on: a mistaken `.into()` on `0xrrggbb22` would paint
-/// a fully transparent tint and the chip would read as an empty box.
-#[derive(Clone, Copy)]
-struct LedgerPalette {
-    ink: gpui::Hsla,
-    muted: gpui::Hsla,
-    danger: gpui::Hsla,
-    user: (gpui::Hsla, gpui::Hsla),
-    context: (gpui::Hsla, gpui::Hsla),
-    assistant: (gpui::Hsla, gpui::Hsla),
-    tool: (gpui::Hsla, gpui::Hsla),
-    gate: (gpui::Hsla, gpui::Hsla),
-    error: (gpui::Hsla, gpui::Hsla),
-    other: (gpui::Hsla, gpui::Hsla),
-    rule: gpui::Hsla,
-    selected_row: gpui::Hsla,
-    hover_row: gpui::Hsla,
-    danger_chip: gpui::Hsla,
-}
-
-impl LedgerPalette {
-    fn new(cx: &Context<DesktopRoot>) -> Self {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let ink = theme.foreground;
-        let muted = theme.muted_foreground;
-        // Tints are the state colours at ~13% and the label colours are the
-        // same hue at full strength, so a chip stays legible in both themes.
-        let chip = |tint: u32, label: u32, tint_alpha: u8| {
-            (
-                gpui::Hsla::from(gpui::rgba((tint << 8) | tint_alpha as u32)),
-                gpui::Hsla::from(gpui::rgba((label << 8) | 0xff)),
-            )
-        };
-        let (user, user_label) = (
-            theme.primary.opacity(if dark { 0.22 } else { 0.13 }),
-            theme.primary,
-        );
-        let (context, context_label) = if dark {
-            chip(0x30d158, 0x63e07f, 0x38)
-        } else {
-            chip(0x30d158, 0x1f7a3a, 0x22)
-        };
-        let (assistant, assistant_label) = if dark {
-            chip(0xbf8bff, 0xd0aaff, 0x38)
-        } else {
-            chip(0xa06be0, 0x6b41a8, 0x22)
-        };
-        let (tool, tool_label) = if dark {
-            chip(0xff9f0a, 0xffc061, 0x38)
-        } else {
-            chip(0xf08a1e, 0xa45c06, 0x22)
-        };
-        let (gate, gate_label) = if dark {
-            chip(0xff9f0a, 0xffd08a, 0x38)
-        } else {
-            chip(0xff9f0a, 0xa45c06, 0x26)
-        };
-        let (error, error_label) = if dark {
-            chip(0xff453a, 0xff8a80, 0x38)
-        } else {
-            chip(0xff453a, 0xd70015, 0x22)
-        };
-        let (other, other_label) = if dark {
-            chip(0x98989d, 0xd8d8dc, 0x30)
-        } else {
-            chip(0x8e8e93, 0x545458, 0x22)
-        };
-        Self {
-            ink,
-            muted,
-            danger: theme.danger,
-            user: (user, user_label),
-            context: (context, context_label),
-            assistant: (assistant, assistant_label),
-            tool: (tool, tool_label),
-            gate: (gate, gate_label),
-            error: (error, error_label),
-            other: (other, other_label),
-            rule: theme.border,
-            selected_row: theme.primary.opacity(if dark { 0.20 } else { 0.10 }),
-            hover_row: if dark {
-                gpui::rgba(0xffffff0f).into()
-            } else {
-                gpui::rgba(0x0000000a).into()
-            },
-            danger_chip: theme.danger.opacity(if dark { 0.22 } else { 0.12 }),
-        }
-    }
-
-    /// The kind chip's tint and label colours.
-    fn kind(&self, kind: &str) -> (gpui::Hsla, gpui::Hsla) {
-        match kind {
-            "USER" => self.user,
-            "CONTEXT" => self.context,
-            "ASSISTANT" => self.assistant,
-            "TOOL" => self.tool,
-            "GATE" => self.gate,
-            "ERROR" => self.error,
-            _ => self.other,
-        }
-    }
 }
 
 /// Per-row rendering context that the row's own data cannot answer.
@@ -18177,7 +17345,7 @@ mod tests {
         // Closing collapses the whole panel.
         window.update(|window, cx| {
             root.update(cx, |this, cx| {
-                this.trajectory_selected = None;
+                this.trajectory_pane.clear_selection();
                 cx.notify();
             });
             window.draw(cx).clear(cx);
@@ -18429,7 +17597,7 @@ mod tests {
             let view = root.read(cx).trajectory_view();
             view.record(4).map(|record| record.id)
         });
-        let selected = window.update(|_, cx| root.read(cx).trajectory_selected);
+        let selected = window.update(|_, cx| root.read(cx).trajectory_pane.selected());
         assert_eq!(
             selected, expected,
             "the clicked block is the selected record"
@@ -23041,7 +22209,8 @@ mod tests {
                 this.capture_set_run_tab(RunTab::Trajectory, cx);
                 let id = this.trajectory_view().record(0).map(|record| record.id);
                 if let Some(id) = id {
-                    this.trajectory_selected = Some(id);
+                    let view = this.trajectory_view();
+                    this.trajectory_pane.select(id, &view);
                 }
                 cx.notify();
             });

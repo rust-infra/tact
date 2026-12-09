@@ -21,7 +21,7 @@ This project is a Cargo Workspace containing the following crates:
 | `crates/tact`                 | `tact`                 | `2.0.9` (workspace) | Product composition root and compatibility facade: tool router, MCP client, hooks, permissions, prompt/compaction policy, persistence adapters, and kernel wiring.                                                                                      |
 | `crates/tact_host`            | `tact_host`            | `2.0.9` (workspace) | UI-independent host services: session bootstrap/locking, command loop, Goal runner, account polling, permission mapping, and input normalization.                                                                                                       |
 | `crates/catalog`              | `tact_catalog`         | `2.0.9` (workspace) | Frontend-neutral slash/CLI/setting command catalog, localization, canonical action IDs, and fuzzy matching shared by the TUI and desktop.                                                                                                               |
-| `crates/desktop_core`         | `tact_desktop_core`    | `2.0.9` (workspace) | GPUI-free desktop controller, transcript reducer, typed snapshots, project/session catalog, desktop settings, and host-session orchestration. Also holds the ACP bridge (`acp_bridge`: `session/update` → `AgentUpdate`) and the optional ACP-backed host (`acp_host`, feature `acp-host`). |
+| `crates/desktop_core`         | `tact_desktop_core`    | `2.0.9` (workspace) | GPUI-free desktop controller, transcript reducer, typed snapshots, project/session catalog, desktop settings, and host-session orchestration. Also holds the ACP bridge (`acp_bridge`: `session/update` → `AgentUpdate`) and the optional ACP-backed host (`acp_client`, feature `acp-host`), whose subprocess and in-process backends share one transport-parameterized implementation. |
 | `crates/desktop`              | `tact-desktop`         | `2.0.9` (workspace) | Native GPUI desktop shell for macOS, Windows, and Linux. Thin UI over `tact_desktop_core` and `tact_catalog`, with Tact-owned gpui-component surfaces.                                                                                                  |
 | `crates/tact-ui`              | `tact-ui`              | `2.0.9` (workspace) | TUI adapter and CLI: terminal rendering/input plus headless CLI, consuming `tact_host` for shared orchestration.                                                                                                                                        |
 | `crates/tact-acp`             | `tact-acp`             | `2.0.9` (workspace) | ACP v2 stdio frontend: one `HostSession` per ACP session, streaming Transcript/tool updates and forwarding permission requests. Used by T3 Code's `Local command` provider.                                                                             |
@@ -112,8 +112,8 @@ has three implementations, chosen at runtime by `TACT_DESKTOP_ACP`:
 | Value | Backend | Needs `tact-acp` binary |
 |---|---|---|
 | unset / `0` | In-process `HostSession` (default) | no |
-| `1` | ACP agent on a loopback `Channel` (`acp_inprocess`) | no |
-| `subprocess` | ACP agent in a child process (`acp_host`) | yes |
+| `1` | ACP agent on a loopback `Channel` (`acp_client`, `AcpTransport::InProcess`) | no |
+| `subprocess` | ACP agent in a child process (`acp_client`, `AcpTransport::Subprocess`) | yes |
 
 ACP does not require a subprocess: `agent-client-protocol`'s `Channel` is a
 transport like `Stdio`, and `tact_acp::serve` takes any `ConnectTo` transport.
@@ -121,6 +121,13 @@ The loopback backend therefore runs the identical agent in this process, which
 removes the packaging requirement and keeps crash exposure the same as the
 default backend. The subprocess backend is the only one that buys isolation,
 and the only one that can drive a non-Tact agent.
+
+Both ACP backends live in one module (`acp_client.rs`). They were two files
+that duplicated the transport setup, the update bridge and the pending-request
+bookkeeping — including a request-id allocator that could hand out the same id
+twice. `AcpTransport` names the one difference (where the ACP peer runs), and
+`PendingGateRegistry` is now the single monotonic source of request ids, with
+an answered permission/elicitation dropped when it is taken.
 
 The ACP path exists for compatibility, not for features: an agent crash cannot
 take the window with it, and the same code drives any ACP agent rather than
@@ -227,7 +234,11 @@ flowchart TB
     end
 
     subgraph host["tact_host — frontend-neutral orchestration"]
-        DRV["driver.rs<br/>command routing + TaskComplete"]
+        DRV["driver.rs<br/>event loop + CommandScheduler"]
+        TURN["turn_runner.rs<br/>run_user_turn (shared with headless)"]
+        GOAL["goal_coordinator.rs<br/>snapshots, reconcile, request_goal_stop"]
+        DRV --> TURN
+        DRV --> GOAL
     end
 
     subgraph kernel_contracts["tact_agent_api — neutral contracts"]
@@ -715,8 +726,34 @@ block-beta
     style select fill:#1e1e28,color:#eceff4
     style diff fill:#1e1e28,color:#eceff4
     style code fill:#1e1e28,color:#eceff4
-    style thinking fill:#1e1e28,color:#eceff4
 ```
+
+The TUI stores one `MainSurface` for the main-area owner and one
+`OverlayPopup` for the popup route (`widgets/state/app/surface.rs`). Opening a
+main surface performs keyboard/focus cleanup; opening an overlay clears
+inactive payloads and stale pointer geometry. Overlay identity is deliberately
+separate from payload storage: thinking/tool state keeps the payload beside the
+renderer that owns it, while the route enum alone chooses close, scroll, copy,
+and outside-click behavior. A scroll during the short owner-without-payload
+transition is a no-op rather than a panic.
+
+`agent_tui_kit::state::LogScroll` owns the log's derived caches. `LogGeneration`
+keys logical/reverse indexes and `VisualCacheKey` adds width and theme for the
+wrapped-line cache. The frame captures one `LogProjection` for card spans, turn
+boundaries and folds; the host and renderer share it. A `FrameHitRegistry`
+replaces the logical-row map and screen-space log actions together after frame
+preparation, keeping drawing and pointer dispatch on the same geometry. See
+[`docs/tui_rendering.md`](./docs/tui_rendering.md) for the frame pipeline.
+
+## Desktop Trajectory surface
+
+`crates/desktop/src/ui/trajectory_pane.rs` owns the Trajectory projection cache,
+query/selection state, ledger rows, overview plot, detail pane, summary and
+stats presentation. `DesktopRoot` keeps GPUI entity wiring (search input,
+scroller, track geometry), transcript/session composition, and intent callbacks.
+This seam moves the page's rendering and state decisions together without
+making the pure surface depend on session orchestration; the other desktop
+surfaces remain progressively extracted from the root.
 
 ---
 
@@ -741,10 +778,10 @@ flowchart TD
 
     HandleEvent --> KeyCheck{Key type?}
     KeyCheck -- "Ctrl+C" --> SetQuit["should_quit = true"]
-    KeyCheck -- "Ctrl+H" --> ToggleHist["show_history = !show_history"]
+    KeyCheck -- "Ctrl+H" --> ToggleHist["toggle_page(History)"]
     KeyCheck -- "Ctrl+T" --> ToggleTheme["toggle_theme()"]
     KeyCheck -- "Ctrl+L" --> ToggleLang["toggle_language()"]
-    KeyCheck -- "Ctrl+?" --> ToggleHelp["show_help = !show_help"]
+    KeyCheck -- "Ctrl+?" --> ToggleHelp["toggle_page(Help)"]
     KeyCheck -- "Regular key" --> ModeDispatch["Dispatch by input_mode"]
 
     ModeDispatch --> Normal["handle_normal_mode()"]
@@ -924,6 +961,11 @@ LLM name → ToolRouter::resolve → RegisteredTool(handler + ToolMetadata)
 
 - **External names** remain stable strings used for LLM-facing tool specs and
   `always_allowed_tools` entries. Rust enum variant names are never serialized.
+- **Kernel contract**: `ToolDescriptor` carries a typed `ToolPolicy` (risk,
+  permission prompt, sensitive match, redaction target, argument summary, and
+  presentation). The tool adapter builds it once; the gate and event bridge read
+  fields instead of re-parsing JSON. `metadata` remains an opaque SDK extension
+  bag.
 - **Permission** is derived from `PermissionPolicy` (Read/Write/High/ShellCommand).
 - **Resources** come from `ResourcePolicy` (ReadPath/WritePath/Barrier/SharedState/PatchFiles).
 - **Presentation** converts to protocol `ToolPresentationInfo` via `ToolPresentation::to_protocol()`.

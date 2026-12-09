@@ -16,6 +16,13 @@ tree -p agent_tui_kit` shows no `tact` / `tact_llm`.
 
 Rendering architecture: [`docs/tui_rendering.md`](../../docs/tui_rendering.md).
 
+Everything an update writes lives in one typed
+[`state::TuiSessionLog`](src/state/session_log.rs) — plan, tool cards, stream
+parse state, status-bar stats, sticky panels — applied as
+`session.apply(&update, &mut log)`. It takes the shared log so a tool card
+owns its placeholder rows from the moment it exists; there is no registry, no
+type erasure, and no event outbox between the session and the host.
+
 ## Quick start
 
 Headless end-to-end example (no TTY needed):
@@ -39,7 +46,7 @@ through `TestBackend`, and prints the frame.
 | Host impl | [`bridge::AgentBridge`] | `send_command` + optional `BridgeExtension` |
 | Extension events | [`bridge::ExtensionEvent`] | protocol-level events only (`AccountUpdate`); host-internal events (plugins, voice) stay in the app layer |
 
-## Component inventory
+## Inventory
 
 **Render panels** (`render/`, all pure `&RenderCtx` — the host builds one
 `RenderCtx` per frame from disjoint borrows; the only mutation path is the
@@ -63,7 +70,9 @@ through `TestBackend`, and prints the frame.
 
 **State models** (`state/`, plain data + methods, no `App`):
 
-`LogCoordinator` · `LogScroll` · `ToolState` (`ToolBlock`,
+`TuiSessionLog` (one typed log: plan + tool-card lifecycle + stream parse
+state + status bar + the four sticky panels, applied with `apply(&update,
+&mut log)`) · `LogCoordinator` · `LogScroll` · `ToolState` (`ToolBlock`,
 `ActiveToolBlock`, `DiffPopup`, `SubagentPopup`) · `ThinkingState`
 (`ThinkingBlock`, `ThinkingPopup`, `PopupTextSelection`) · `StreamState` ·
 `StatusBarState` · `PlanPanel` · `TaskPanelState` · `MouseState` ·

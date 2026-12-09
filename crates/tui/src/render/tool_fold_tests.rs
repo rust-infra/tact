@@ -167,10 +167,7 @@ fn rows_hidden_by_a_fold_are_not_clickable() {
     for block in &app.tools().blocks[1..] {
         assert!(
             app.log_scroll
-                .phys_to_logical_cache
-                .get(block.phys_idx)
-                .copied()
-                .flatten()
+                .logical_index_for_phys(block.phys_idx)
                 .is_none(),
             "hidden member {} must not map to a logical row",
             block.tool_id
@@ -178,10 +175,7 @@ fn rows_hidden_by_a_fold_are_not_clickable() {
     }
     assert!(
         app.log_scroll
-            .phys_to_logical_cache
-            .get(app.tools().blocks[0].phys_idx)
-            .copied()
-            .flatten()
+            .logical_index_for_phys(app.tools().blocks[0].phys_idx)
             .is_some(),
         "the summary row itself stays addressable"
     );
@@ -195,14 +189,24 @@ fn the_fold_generation_invalidates_the_layout_cache() {
     app.handle_agent_update(AgentUpdate::StreamChunk("Done.\n".into()));
     let _ = render_log_panel_text(&mut app, 80, 20);
 
-    let before = app.log_scroll.visual_cache_fold_rev;
+    let before = app
+        .log_scroll
+        .visual_cache_key()
+        .expect("visual cache built")
+        .generation
+        .fold_rev;
     let phys = app.tools().blocks[0].phys_idx;
     let run_id = app.tools().run_identity_at(phys).expect("run identity");
     assert!(app.tools_mut().toggle_run_by_id(&run_id));
     let _ = render_log_panel_text(&mut app, 80, 20);
 
     assert_ne!(
-        before, app.log_scroll.visual_cache_fold_rev,
+        before,
+        app.log_scroll
+            .visual_cache_key()
+            .expect("cache rebuilt after fold")
+            .generation
+            .fold_rev,
         "a toggle must be visible to the cache key, or the frame goes stale"
     );
 }
@@ -330,7 +334,7 @@ fn clicking_an_expanded_run_head_folds_it_again() {
 
     let summary = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .find(|action| {
             matches!(
@@ -346,7 +350,7 @@ fn clicking_an_expanded_run_head_folds_it_again() {
 
     let head = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .find(|action| {
             matches!(
@@ -412,7 +416,7 @@ fn only_the_state_that_is_drawn_registers_a_fold_control() {
     let _ = render_app_text(&mut app, 100, 24);
     let folded = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .filter(|action| {
             matches!(
@@ -425,7 +429,7 @@ fn only_the_state_that_is_drawn_registers_a_fold_control() {
 
     let summary = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .find(|action| {
             matches!(
@@ -439,7 +443,7 @@ fn only_the_state_that_is_drawn_registers_a_fold_control() {
     let _ = render_app_text(&mut app, 100, 24);
     let expanded = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .filter(|action| {
             matches!(
@@ -489,7 +493,7 @@ fn folding_the_run_under_the_eye_leaves_the_eye_where_it_was() {
     // the run is what the reader is looking at, with wrapped prose above.
     assert!(app.toggle_fold_by_run_id(&key), "expand the run");
     let _ = render_log_panel_text(&mut app, width, height);
-    let run_start = app.log_scroll.visual_start[run.phys_idx];
+    let run_start = app.log_scroll.visual_starts()[run.phys_idx];
     app.log_scroll.visual_top = run_start;
     app.log_scroll.follow = false;
     let before = render_log_panel_text(&mut app, width, height);
@@ -511,11 +515,7 @@ fn folding_the_run_under_the_eye_leaves_the_eye_where_it_was() {
         .next()
         .expect("the run still exists");
     assert!(
-        agent_tui_kit::state::tool_group::is_folded(
-            &app.tools().blocks,
-            &run_after,
-            app.tools().state()
-        ),
+        agent_tui_kit::state::tool_group::is_folded(&app.tools().blocks, &run_after, app.tools()),
         "fixture: `z` must have folded the run it was pointed at"
     );
 
@@ -749,12 +749,12 @@ fn two_turns_never_fold_into_one_summary() {
     let regions = agent_tui_kit::state::activity_region::regions_bounded(
         &app.thinking().blocks,
         &app.tools().blocks,
-        |phys| app.log_scroll.turn_boundary_rows.contains(&phys),
+        |phys| app.log_scroll.projection().is_turn_boundary(phys),
     );
     assert_eq!(app.thinking().blocks.len(), 2, "two thoughts exist");
     assert_eq!(app.tools().blocks.len(), 4, "four calls exist");
     assert!(
-        !app.log_scroll.turn_boundary_rows.is_empty(),
+        !app.log_scroll.projection().turn_boundary_rows().is_empty(),
         "the prepare pass must fill the boundary set the fold rules read"
     );
     assert_eq!(

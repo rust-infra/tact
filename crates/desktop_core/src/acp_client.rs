@@ -1,37 +1,23 @@
-//! A [`HostBackend`] that speaks ACP to an in-process agent.
+//! Unified ACP v2 client host module parameterized by transport.
 //!
-//! [`crate::acp_host`] reaches `tact-acp` through a child process. This module
-//! does the same over `agent-client-protocol`'s `Channel` transport, which is a
-//! loopback like `Stdio` but runs the agent in this process. The ACP traffic is
-//! identical — same requests, same `session/update` notifications, same reverse
-//! mapping through [`crate::acp_bridge`] — so this is the same frontend boundary
-//! without the subprocess.
-//!
-//! # Why in-process
-//!
-//! A subprocess buys crash isolation and lets the desktop drive *any* ACP agent.
-//! Running in-process gives up the first and keeps the second only as a code
-//! path, but it removes the packaging requirement: a build that ships no
-//! `tact-acp` binary can still drive sessions through the ACP frontend, and one
-//! panic in the agent takes the window with it exactly as the in-process
-//! `HostSession` already does. That is the same exposure the default backend
-//! has, so nothing is regressed — the trade is packaging simplicity instead of
-//! isolation.
-//!
-//! # Configuration
-//!
-//! The agent reads Tact's settings from the process globals, which the desktop
-//! installs once at startup (`DesktopConfig::install_process_config`). An
-//! embedder that has not done that passes the error text in `config_error`
-//! instead, and every session request reports it the way the binary does.
+//! Owns the desktop's entire ACP v2 client protocol — handshake, `HostEvent::Ready`
+//! emission, permission and elicitation registries with prompt cleanup, command
+//! mapping (`HostSendError::Unsupported` for unmapped Tact console commands), and
+//! the [`HostBackend`] adapter — across two concrete transport adapters:
+//! - [`AcpTransport::Subprocess`]: spawns `tact-acp` (or any ACP v2 agent) over stdio
+//! - [`AcpTransport::InProcess`]: runs `tact_acp::serve` over a loopback `Channel`
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use agent_client_protocol::{
-    Channel, Client,
+    AcpAgent, AcpAgentConfig, Channel, Client, ConnectTo,
     schema::IndexMap,
     v2::{ConnectionTo, Responder, schema},
 };
@@ -41,7 +27,9 @@ use tact_host::{
     HostCloseError, HostEvent, HostExit, HostExtensionService, HostSendError, HostStartError,
     SessionLockRegistry, TryHostEvent,
 };
-use tact_protocol::{AgentUpdate, UiRequestOrigin, UiRequestPurpose, UiResponse, UserCommand};
+use tact_protocol::{
+    AgentUpdate, PermissionMode, UiRequestOrigin, UiRequestPurpose, UiResponse, UserCommand,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -50,16 +38,32 @@ use crate::{
     runtime::HostBackend,
 };
 
-/// How many events the bridge may buffer before the desktop has to drain.
+/// How many events the bridge may buffer before the desktop drains.
 const EVENT_CAPACITY: usize = 256;
 
-/// A permission request the in-process agent is waiting on.
+/// Concrete transport adapter for [`AcpClientHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpTransport {
+    /// Out-of-process ACP v2 agent over stdio (`AcpAgent`).
+    Subprocess,
+    /// In-process `tact_acp::serve` over an `agent-client-protocol` loopback `Channel`.
+    InProcess,
+}
+
+impl AcpTransport {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Subprocess => "subprocess ACP",
+            Self::InProcess => "in-process ACP",
+        }
+    }
+}
+
 struct OpenPermission {
     responder: Responder<schema::RequestPermissionResponse>,
     options: Vec<schema::PermissionOption>,
 }
 
-/// An elicitation the in-process agent is waiting on.
 struct OpenElicitation {
     responder: Responder<schema::CreateElicitationResponse>,
     field: String,
@@ -67,42 +71,171 @@ struct OpenElicitation {
     multi: bool,
 }
 
-/// An ACP host whose agent runs in this process.
-pub(crate) struct InProcessAcpHost {
+#[derive(Default)]
+struct PendingGateRegistry {
+    next_id: AtomicU64,
+    permissions: Mutex<HashMap<u64, OpenPermission>>,
+    elicitations: Mutex<HashMap<u64, OpenElicitation>>,
+    prompts: Mutex<HashMap<u64, String>>,
+}
+
+impl PendingGateRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            permissions: Mutex::new(HashMap::new()),
+            elicitations: Mutex::new(HashMap::new()),
+            prompts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn allocate_prompt(&self, prompt: String) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.prompts
+            .lock()
+            .expect("prompts lock")
+            .insert(id, prompt);
+        id
+    }
+
+    fn insert_permission(&self, prompt: String, entry: OpenPermission) -> u64 {
+        let id = self.allocate_prompt(prompt);
+        self.permissions
+            .lock()
+            .expect("permissions lock")
+            .insert(id, entry);
+        id
+    }
+
+    fn insert_elicitation(&self, prompt: String, entry: OpenElicitation) -> u64 {
+        let id = self.allocate_prompt(prompt);
+        self.elicitations
+            .lock()
+            .expect("elicitations lock")
+            .insert(id, entry);
+        id
+    }
+
+    fn take_elicitation(&self, request_id: u64) -> Option<OpenElicitation> {
+        let removed = self
+            .elicitations
+            .lock()
+            .expect("elicitations lock")
+            .remove(&request_id);
+        if removed.is_some() {
+            self.prompts
+                .lock()
+                .expect("prompts lock")
+                .remove(&request_id);
+        }
+        removed
+    }
+
+    fn take_permission(&self, request_id: u64) -> Option<OpenPermission> {
+        let removed = self
+            .permissions
+            .lock()
+            .expect("permissions lock")
+            .remove(&request_id);
+        if removed.is_some() {
+            self.prompts
+                .lock()
+                .expect("prompts lock")
+                .remove(&request_id);
+        }
+        removed
+    }
+
+    fn snapshot(&self) -> Vec<PendingUiRequest> {
+        let permissions = self.permissions.lock().expect("permissions lock");
+        let elicitations = self.elicitations.lock().expect("elicitations lock");
+        let prompts = self.prompts.lock().expect("prompts lock");
+        let mut pending: Vec<PendingUiRequest> = permissions
+            .iter()
+            .map(|(request_id, request)| PendingUiRequest {
+                request_id: *request_id,
+                prompt: prompts.get(request_id).cloned().unwrap_or_default(),
+                options: request
+                    .options
+                    .iter()
+                    .map(|option| option.name.clone())
+                    .collect(),
+                kind: PendingUiRequestKind::Select,
+                log_confirm: false,
+                from_subagent: false,
+                purpose: UiRequestPurpose::Permission,
+                origin: UiRequestOrigin::default(),
+            })
+            .chain(
+                elicitations
+                    .iter()
+                    .map(|(request_id, request)| PendingUiRequest {
+                        request_id: *request_id,
+                        prompt: prompts.get(request_id).cloned().unwrap_or_default(),
+                        options: request.options.clone(),
+                        kind: if request.multi {
+                            PendingUiRequestKind::MultiSelect
+                        } else {
+                            PendingUiRequestKind::Select
+                        },
+                        log_confirm: false,
+                        from_subagent: false,
+                        purpose: UiRequestPurpose::Other,
+                        origin: UiRequestOrigin::default(),
+                    }),
+            )
+            .collect();
+        pending.sort_by_key(|request| request.request_id);
+        pending
+    }
+}
+
+/// Transport-parameterized ACP v2 [`HostBackend`].
+pub(crate) struct AcpClientHost {
     session_id: String,
     connection: ConnectionTo<agent_client_protocol::Agent>,
     events: mpsc::Receiver<HostEvent>,
-    permissions: Arc<Mutex<HashMap<u64, OpenPermission>>>,
-    elicitations: Arc<Mutex<HashMap<u64, OpenElicitation>>>,
-    prompts: Arc<Mutex<HashMap<u64, String>>>,
+    gates: Arc<PendingGateRegistry>,
     extension_host: HostExtensionService,
     closed: bool,
 }
 
-impl InProcessAcpHost {
-    /// Start the agent on a loopback channel and open this project's session.
+impl AcpClientHost {
     pub(crate) async fn start(
+        transport: AcpTransport,
         config: &DesktopConfig,
         project: &ProjectRecord,
         initial: &InitialSession,
         _lock_registry: Arc<SessionLockRegistry>,
     ) -> Result<Self, HostStartError> {
-        let (transport, agent_side) = Channel::duplex();
-        let (event_tx, events) = mpsc::channel(EVENT_CAPACITY);
-        let permissions: Arc<Mutex<HashMap<u64, OpenPermission>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let elicitations: Arc<Mutex<HashMap<u64, OpenElicitation>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let prompts: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
-
-        // The agent half. Its config already lives in the process globals the
-        // desktop installed at startup, so there is no argv to parse here.
-        tokio::spawn(async move {
-            if let Err(error) = tact_acp::serve(agent_side, None).await {
-                tracing::warn!(%error, "in-process ACP agent stopped");
+        match transport {
+            AcpTransport::Subprocess => {
+                let launch = subprocess_launch_config(config);
+                Self::start_with_transport(transport, AcpAgent::new(launch), project, initial).await
             }
-        });
+            AcpTransport::InProcess => {
+                let (client_side, agent_side) = Channel::duplex();
+                tokio::spawn(async move {
+                    if let Err(error) = tact_acp::serve(agent_side, None).await {
+                        tracing::warn!(%error, "in-process ACP agent stopped");
+                    }
+                });
+                Self::start_with_transport(transport, client_side, project, initial).await
+            }
+        }
+    }
 
+    async fn start_with_transport<T>(
+        kind: AcpTransport,
+        transport: T,
+        project: &ProjectRecord,
+        initial: &InitialSession,
+    ) -> Result<Self, HostStartError>
+    where
+        T: ConnectTo<Client> + 'static,
+    {
+        let (event_tx, events) = mpsc::channel(EVENT_CAPACITY);
+        let gates = PendingGateRegistry::new();
         let cwd = project.root.clone();
         let resume_id = match initial {
             InitialSession::Resume(id) => Some(id.clone()),
@@ -112,13 +245,10 @@ impl InProcessAcpHost {
             Result<(ConnectionTo<agent_client_protocol::Agent>, String), String>,
         >();
 
-        let handler_permissions = permissions.clone();
-        let handler_elicitations = elicitations.clone();
-        let handler_prompts = prompts.clone();
+        let handler_gates = gates.clone();
         let handler_events = event_tx.clone();
-        // The spawn below takes its own sender; this one stays here so the
-        // readiness event can be queued once the handshake answers.
         let ready_events = event_tx.clone();
+        let label = kind.label();
 
         tokio::spawn(async move {
             let result = Client
@@ -126,29 +256,27 @@ impl InProcessAcpHost {
                 .name("tact-desktop")
                 .on_receive_request(
                     {
-                        let permissions = handler_permissions.clone();
-                        let prompts = handler_prompts.clone();
+                        let gates = handler_gates.clone();
                         let events = handler_events.clone();
                         async move |request: schema::RequestPermissionRequest,
                                     responder: Responder<schema::RequestPermissionResponse>,
                                     _connection: ConnectionTo<agent_client_protocol::Agent>| {
-                            let request_id = reserve_request_id(&prompts, &request.title);
                             let labels: Vec<String> = request
                                 .options
                                 .iter()
                                 .map(|option| option.name.clone())
                                 .collect();
-                            permissions
-                                .lock()
-                                .expect("permissions lock")
-                                .insert(request_id, OpenPermission {
+                            let request_id = gates.insert_permission(
+                                request.title.clone(),
+                                OpenPermission {
                                     responder,
                                     options: request.options.clone(),
-                                });
+                                },
+                            );
                             let _ = events
                                 .send(HostEvent::agent(AgentUpdate::RequestSelect {
                                     request_id,
-                                    prompt: request.title.clone(),
+                                    prompt: request.title,
                                     options: labels,
                                     log_confirm: false,
                                     from_subagent: false,
@@ -163,30 +291,29 @@ impl InProcessAcpHost {
                 )
                 .on_receive_request(
                     {
-                        let elicitations = handler_elicitations.clone();
-                        let prompts = handler_prompts.clone();
+                        let gates = handler_gates.clone();
                         let events = handler_events.clone();
                         async move |request: schema::CreateElicitationRequest,
                                     responder: Responder<schema::CreateElicitationResponse>,
                                     _connection: ConnectionTo<agent_client_protocol::Agent>| {
-                            let Some((field, options, multi)) = elicitation_options(&request) else {
+                            let Some((field, options, multi)) = elicitation_options(&request)
+                            else {
                                 let _ = responder.respond(declined_elicitation());
                                 return Ok(());
                             };
-                            let request_id = reserve_request_id(&prompts, &request.message);
-                            elicitations
-                                .lock()
-                                .expect("elicitations lock")
-                                .insert(request_id, OpenElicitation {
+                            let request_id = gates.insert_elicitation(
+                                request.message.clone(),
+                                OpenElicitation {
                                     responder,
                                     field,
                                     options: options.clone(),
                                     multi,
-                                });
+                                },
+                            );
                             let update = if multi {
                                 AgentUpdate::RequestMultiSelect {
                                     request_id,
-                                    prompt: request.message.clone(),
+                                    prompt: request.message,
                                     options,
                                     from_subagent: false,
                                     purpose: UiRequestPurpose::Other,
@@ -195,7 +322,7 @@ impl InProcessAcpHost {
                             } else {
                                 AgentUpdate::RequestSelect {
                                     request_id,
-                                    prompt: request.message.clone(),
+                                    prompt: request.message,
                                     options,
                                     log_confirm: false,
                                     from_subagent: false,
@@ -276,14 +403,14 @@ impl InProcessAcpHost {
                 .await;
 
             if let Err(error) = result {
-                tracing::warn!(%error, "in-process ACP connection ended");
+                tracing::warn!(%error, transport = label, "ACP connection ended");
             }
             let _ = event_tx.send(HostEvent::Disconnected).await;
         });
 
         let (connection, session_id) = ready_rx
             .await
-            .map_err(|_| HostStartError::Bootstrap("in-process ACP agent did not start".into()))?
+            .map_err(|_| HostStartError::Bootstrap(format!("{label} agent did not start")))?
             .map_err(HostStartError::Bootstrap)?;
 
         let extension_host = HostExtensionService::new(
@@ -293,22 +420,13 @@ impl InProcessAcpHost {
             tact_host::extensions::default_plugin_home(),
         );
 
-        // The handshake above *is* the readiness boundary: the agent answered
-        // `initialize` and opened the session. The controller treats a missing
-        // `Ready` as "still starting", so without this the session stayed in
-        // `SessionPhase::Starting` forever: the permission mode was never
-        // re-applied, background tasks were never synced, the extensions
-        // snapshot was never published, and the composer never took focus.
         let _ = ready_events.send(HostEvent::Ready).await;
 
-        let _ = config;
         Ok(Self {
             session_id,
             connection,
             events,
-            permissions,
-            elicitations,
-            prompts,
+            gates,
             extension_host,
             closed: false,
         })
@@ -328,12 +446,8 @@ impl InProcessAcpHost {
     }
 
     fn answer(&self, response: UiResponse) {
-        if let Some(request) = self
-            .elicitations
-            .lock()
-            .expect("elicitations lock")
-            .remove(&request_id_of(&response))
-        {
+        let request_id = response.request_id();
+        if let Some(request) = self.gates.take_elicitation(request_id) {
             let selected: Vec<String> = match &response {
                 UiResponse::Select { choice, .. } => choice
                     .and_then(|index| request.options.get(index).cloned())
@@ -367,12 +481,7 @@ impl InProcessAcpHost {
         let UiResponse::Select { choice, .. } = response else {
             return;
         };
-        let Some(request) = self
-            .permissions
-            .lock()
-            .expect("permissions lock")
-            .remove(&request_id_of(&response))
-        else {
+        let Some(request) = self.gates.take_permission(request_id) else {
             return;
         };
         let outcome = match choice.and_then(|index| request.options.get(index)) {
@@ -387,23 +496,41 @@ impl InProcessAcpHost {
     }
 }
 
-fn request_id_of(response: &UiResponse) -> u64 {
-    match response {
-        UiResponse::Select { request_id, .. } | UiResponse::MultiSelect { request_id, .. } => {
-            *request_id
-        }
+fn subprocess_launch_config(config: &DesktopConfig) -> AcpAgentConfig {
+    let mut launch = AcpAgentConfig::new(acp_agent_program());
+    if let Some(path) = &config.host.config_path {
+        launch = launch.arg("--config").arg(path.display().to_string());
     }
+    if let Some(provider) = &config.host.provider {
+        launch = launch.arg("--provider").arg(provider.clone());
+    }
+    if let Some(model) = &config.host.model {
+        launch = launch.arg("--model").arg(model.clone());
+    }
+    if let Some(api_key) = &config.host.api_key {
+        launch = launch.env("TACT_API_KEY", api_key.clone());
+    }
+    launch
 }
 
-/// Allocate a request id that no open request is using.
-///
-/// The registry's own size is not a safe counter: answered requests are
-/// removed, so a later question could reuse a live id.
-fn reserve_request_id(prompts: &Arc<Mutex<HashMap<u64, String>>>, prompt: &str) -> u64 {
-    let mut prompts = prompts.lock().expect("prompts lock");
-    let next = prompts.keys().max().copied().unwrap_or(0) + 1;
-    prompts.insert(next, prompt.to_string());
-    next
+fn acp_agent_program() -> PathBuf {
+    if let Some(program) = std::env::var_os("TACT_ACP_BIN") {
+        return PathBuf::from(program);
+    }
+    let name = if cfg!(windows) {
+        "tact-acp.exe"
+    } else {
+        "tact-acp"
+    };
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        let sibling = directory.join(name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(name)
 }
 
 fn elicitation_options(
@@ -447,8 +574,12 @@ fn declined_elicitation() -> schema::CreateElicitationResponse {
     schema::CreateElicitationResponse::new(schema::ElicitationAction::Decline)
 }
 
+fn permission_mode_value(mode: PermissionMode) -> String {
+    mode.as_str().to_string()
+}
+
 #[async_trait]
-impl HostBackend for InProcessAcpHost {
+impl HostBackend for AcpClientHost {
     fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -488,7 +619,7 @@ impl HostBackend for InProcessAcpHost {
                     schema::SessionId::new(self.session_id.clone()),
                     schema::SessionConfigId::new("permission_mode"),
                     schema::SessionConfigOptionValue::Id {
-                        value: schema::SessionConfigValueId::new(mode.as_str()),
+                        value: schema::SessionConfigValueId::new(permission_mode_value(mode)),
                     },
                 ));
                 Ok(())
@@ -507,8 +638,6 @@ impl HostBackend for InProcessAcpHost {
                 self.answer(response);
                 Ok(())
             }
-            // See the subprocess backend: reporting success for a command
-            // that was never sent makes the UI claim an operation happened.
             other => {
                 tracing::debug!(
                     ?other,
@@ -521,46 +650,7 @@ impl HostBackend for InProcessAcpHost {
     }
 
     fn pending_requests(&self) -> Vec<PendingUiRequest> {
-        let permissions = self.permissions.lock().expect("permissions lock");
-        let elicitations = self.elicitations.lock().expect("elicitations lock");
-        let prompts = self.prompts.lock().expect("prompts lock");
-        let mut pending: Vec<PendingUiRequest> = permissions
-            .iter()
-            .map(|(request_id, request)| PendingUiRequest {
-                request_id: *request_id,
-                prompt: prompts.get(request_id).cloned().unwrap_or_default(),
-                options: request
-                    .options
-                    .iter()
-                    .map(|option| option.name.clone())
-                    .collect(),
-                kind: PendingUiRequestKind::Select,
-                log_confirm: false,
-                from_subagent: false,
-                purpose: UiRequestPurpose::Permission,
-                origin: UiRequestOrigin::default(),
-            })
-            .chain(
-                elicitations
-                    .iter()
-                    .map(|(request_id, request)| PendingUiRequest {
-                        request_id: *request_id,
-                        prompt: prompts.get(request_id).cloned().unwrap_or_default(),
-                        options: request.options.clone(),
-                        kind: if request.multi {
-                            PendingUiRequestKind::MultiSelect
-                        } else {
-                            PendingUiRequestKind::Select
-                        },
-                        log_confirm: false,
-                        from_subagent: false,
-                        purpose: UiRequestPurpose::Other,
-                        origin: UiRequestOrigin::default(),
-                    }),
-            )
-            .collect();
-        pending.sort_by_key(|request| request.request_id);
-        pending
+        self.gates.snapshot()
     }
 
     fn extension_host(&self) -> HostExtensionService {
@@ -583,9 +673,33 @@ impl HostBackend for InProcessAcpHost {
     }
 }
 
-/// Run one prompt through an in-process ACP host and return the transcript text.
-#[cfg(feature = "acp-host")]
+/// Start an ACP-backed host over `transport` and return its session id.
+pub async fn session_id_for_test(
+    transport: AcpTransport,
+    config: &DesktopConfig,
+    project_root: &std::path::Path,
+) -> Result<String, String> {
+    let mut registry = crate::project::ProjectRegistry::open(&config.app_data_dir)
+        .map_err(|error| error.to_string())?;
+    let record = registry
+        .register(project_root)
+        .map_err(|error| error.to_string())?;
+    let host = AcpClientHost::start(
+        transport,
+        config,
+        &record,
+        &InitialSession::New,
+        crate::session_lock::registry(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(host.session_id().to_string())
+}
+
+/// Run one prompt through an ACP-backed host over `transport` and return the
+/// reduced assistant transcript text.
 pub async fn transcript_after_prompt(
+    transport: AcpTransport,
     config: &DesktopConfig,
     project_root: &std::path::Path,
     prompt: &str,
@@ -597,7 +711,8 @@ pub async fn transcript_after_prompt(
     let record = registry
         .register(project_root)
         .map_err(|error| error.to_string())?;
-    let mut host = InProcessAcpHost::start(
+    let mut host = AcpClientHost::start(
+        transport,
         config,
         &record,
         &InitialSession::New,
@@ -624,8 +739,6 @@ pub async fn transcript_after_prompt(
             return Err("the turn did not reach an idle boundary".to_string());
         };
         let update = match event {
-            // The controller keys "session is usable" off this event: without
-            // it the session never leaves `SessionPhase::Starting`.
             HostEvent::Ready => {
                 saw_ready = true;
                 continue;
@@ -633,13 +746,14 @@ pub async fn transcript_after_prompt(
             HostEvent::Agent(update) => update,
             _ => continue,
         };
-        // A run that never activated cannot be finished, so the sequence this
-        // loop accepts is exactly the one the reducer honours.
         saw_idle = matches!(*update, AgentUpdate::RunFinished { .. });
         reducer.apply_batch([*update], &context);
     }
     if !saw_ready {
-        return Err("the in-process ACP host never reported Ready".to_string());
+        return Err(format!(
+            "the {} host never reported Ready",
+            transport.label()
+        ));
     }
 
     let view = reducer.view();
@@ -650,4 +764,22 @@ pub async fn transcript_after_prompt(
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_registry_allocates_monotonic_ids_and_cleans_up_prompts_on_take() {
+        let registry = PendingGateRegistry::new();
+        let first = registry.allocate_prompt("first".into());
+        let second = registry.allocate_prompt("second".into());
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(registry.prompts.lock().unwrap().len(), 2);
+
+        // Removing a non-existent entry leaves prompts untouched.
+        assert!(registry.take_permission(first).is_none());
+        assert_eq!(registry.prompts.lock().unwrap().len(), 2);
+    }
 }

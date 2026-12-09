@@ -21,16 +21,15 @@ use crate::{
     mcp::{MCPToolRouter, McpCatalogHandle},
     permission::{PermissionManager, PermissionMode},
     runtime::compaction_adapter::TactCompactor,
-    runtime::model_adapter::TactModelPort,
     runtime::permission_authority::PermissionAuthority,
     stats::SessionStats,
 };
+use tact_llm::ProviderModel;
 
 struct ScriptedCompactor {
     micro_enabled: AtomicBool,
     outcomes: Mutex<VecDeque<CompactionOutcome>>,
-    session_start_pending: AtomicBool,
-    session_start_source: Mutex<SessionStartSource>,
+    session_start: Arc<SessionStartState>,
 }
 
 impl ScriptedCompactor {
@@ -38,8 +37,10 @@ impl ScriptedCompactor {
         Self {
             micro_enabled: AtomicBool::new(micro_enabled),
             outcomes: Mutex::new(VecDeque::new()),
-            session_start_pending: AtomicBool::new(session_start_pending),
-            session_start_source: Mutex::new(SessionStartSource::Startup),
+            session_start: Arc::new(SessionStartState::new(
+                session_start_pending,
+                SessionStartSource::Startup,
+            )),
         }
     }
 
@@ -72,19 +73,6 @@ impl Compactor for ScriptedCompactor {
         Ok(())
     }
 
-    fn session_start_pending(&self) -> bool {
-        self.session_start_pending.load(AtomicOrdering::Acquire)
-    }
-
-    fn take_session_start_pending(&self) -> bool {
-        self.session_start_pending
-            .swap(false, AtomicOrdering::AcqRel)
-    }
-
-    fn session_start_source(&self) -> SessionStartSource {
-        *self.session_start_source.lock().unwrap()
-    }
-
     fn micro_compaction_enabled(&self) -> bool {
         self.micro_enabled.load(AtomicOrdering::Acquire)
     }
@@ -102,8 +90,8 @@ fn services() -> Arc<TactSharedServices> {
     ))
 }
 
-fn model() -> TactModelPort {
-    TactModelPort::from_provider(
+fn model() -> ProviderModel {
+    ProviderModel::from_provider(
         LlmProvider::Mock(MockClient::new(Vec::new())),
         ModelCapabilities {
             model: "mock".into(),
@@ -127,6 +115,10 @@ fn policy(
     );
     let context = crate::tool::test_support::test_context(&context_name);
     let prompt = Arc::new(SystemPromptAssembler::static_text("system"));
+    let session_start = Arc::new(SessionStartState::new(
+        session_start_pending,
+        SessionStartSource::Startup,
+    ));
     let compactor = Arc::new(TactCompactor::new(
         services.clone(),
         prompt.clone(),
@@ -139,8 +131,7 @@ fn policy(
         Vec::new(),
         tact_llm::ProviderKind::OpenAi,
         false,
-        session_start_pending,
-        SessionStartSource::Startup,
+        session_start.clone(),
         CompactState::default(),
         hooks,
     ));
@@ -149,6 +140,7 @@ fn policy(
         "session",
         prompt,
         compactor,
+        session_start,
         ModelIdentity {
             name: "mock".into(),
         },
@@ -164,11 +156,13 @@ fn policy_with_compactor(
     hooks: &[Hook],
     compactor: Arc<ScriptedCompactor>,
 ) -> TactContextPolicy {
+    let session_start = compactor.session_start.clone();
     TactContextPolicy::new(
         services,
         "session",
         Arc::new(SystemPromptAssembler::static_text("system")),
         compactor,
+        session_start,
         ModelIdentity {
             name: "mock".into(),
         },

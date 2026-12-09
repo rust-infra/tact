@@ -80,6 +80,10 @@ impl TactSharedServices {
         self.updates = updates;
     }
 
+    pub(crate) fn updates(&self) -> &UpdateSink {
+        &self.updates
+    }
+
     pub(crate) fn next_hook_status_id(&self) -> u64 {
         self.hook_status_seq.fetch_add(1, Ordering::Relaxed)
     }

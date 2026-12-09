@@ -7,8 +7,8 @@
 
 use ratatui::{Frame, layout::Rect};
 
-use agent_tui_kit::components::{
-    BackgroundPanelComponent, GoalPanelComponent, SubagentPanelComponent, TaskPanelComponent,
+use agent_tui_kit::state::{
+    BackgroundPanelState, GoalPanelState, SubagentPanelState, TaskPanelState,
 };
 
 use crate::widgets::state::{App, SurfaceId};
@@ -37,10 +37,10 @@ pub(crate) fn active_sticky_tab(app: &App) -> agent_tui_kit::state::StickyTab {
 }
 
 enum StickyDomain<'a> {
-    Goals(&'a GoalPanelComponent),
-    Tasks(&'a TaskPanelComponent),
-    Subagent(&'a SubagentPanelComponent),
-    Background(&'a BackgroundPanelComponent),
+    Goals(&'a GoalPanelState),
+    Tasks(&'a TaskPanelState),
+    Subagent(&'a SubagentPanelState),
+    Background(&'a BackgroundPanelState),
 }
 
 impl StickyDomain<'_> {
@@ -64,10 +64,10 @@ impl StickyDomain<'_> {
 }
 
 enum StickyDomainMut<'a> {
-    Goals(&'a mut GoalPanelComponent),
-    Tasks(&'a mut TaskPanelComponent),
-    Subagent(&'a mut SubagentPanelComponent),
-    Background(&'a mut BackgroundPanelComponent),
+    Goals(&'a mut GoalPanelState),
+    Tasks(&'a mut TaskPanelState),
+    Subagent(&'a mut SubagentPanelState),
+    Background(&'a mut BackgroundPanelState),
 }
 
 impl<'a> StickyDomainMut<'a> {

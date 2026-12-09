@@ -492,28 +492,26 @@ ratatui；它拥有纯渲染函数（<code>render::bar</code> / <code>input</cod
 <code>prepare_*</code> 阶段（skill
 样式、滚动缓存）以及应用层弹窗（palette、file picker、slash
 commands）。</p>
-<p><strong>组件注册表（whole-App 切换，2026-08-23）：</strong> kit
-的组件现在拥有 <code>App</code> 曾以裸字段保存的 UI
-状态。<code>App</code> 持有
-<code>ComponentRegistry</code>（<code>plan</code> /
-<code>thinking</code> / <code>stream</code> / <code>tools</code> /
-<code>status_bar</code> / <code>task_panel</code> /
-<code>subagent_panel</code>
-组件），通过类型化访问器（<code>app.plan()</code> /
-<code>app.plan_mut()</code>，…）读写状态；共享的
-<code>LogCoordinator</code> 仍由 shell
-持有。<code>handle_agent_update</code> 流程为
-<code>coordinator_prepass</code> →
-<code>dispatch_components</code>（注册表分发；stream outbox 携带解析后的
-<code>StreamEvent</code>）→ <code>apply_stream_events</code>（仅
-StreamChunk —— gap 检查会追加行）→ <code>shell_handle</code>（丰富 shell
-行为：status/log 效果、tool 卡片生命周期、select 弹窗、thinking 卡片）→
-<code>refresh_tail_scroll</code>。kit 组件认领
-<code>TokenUsage</code>/<code>TurnStats</code>/<code>ModelInfo</code>（状态栏）、<code>ToolProgress</code>/<code>ToolMeta</code>（tool）、<code>StepAdded</code>（plan）、<code>TasksChanged</code>（task
-panel）、<code>SubagentsChanged</code>（subagent panel）与
-<code>StreamChunk</code>（仅解析）。<code>ThinkingChunk</code> 与
-<code>StepFinished</code>/<code>StepFailed</code> 留在 shell（它们与 log
-锚定的生命周期纠缠）。</p>
+<p><strong>一份类型化会话日志（2026-12-09）：</strong> 组件注册表已被
+<code>TuiSessionLog</code> 取代——它在一个结构体里拥有 plan、tool 卡片生命周期、stream
+解析状态、状态栏和四个 sticky 面板，入口是
+<code>session.apply(&amp;update, &amp;mut log)</code>。两项动机：一是 tool 卡片活在共享 log
+的占位行上，而 <code>Box&lt;dyn Component&gt;</code> 看不到 log，卡片只能先带
+<code>phys_idx: 0</code> 出生、再由 shell 回填——这个哨兵值和真实的第 0 行无法区分，于是逼出了
+<code>App::placement_is_known</code> 这种靠「log 非空」猜的妥协；二是注册表的
+<code>as_any</code> 下转型让两个 <code>&amp;mut</code> 借用无法同时取两个 kit
+状态，渲染路径只能反复借用整个 <code>App</code>。<code>apply</code> 直接拿到 log，卡片创建时即拥有真实行号；返回的
+<code>SessionEffects</code> 只包含必须跨 seam 的四类：解析后的
+<code>StreamEvent</code>、行增删（host 自己的 code 卡片与 loading 行随之移动）、卡片高度变化（跟随尾部时重新贴底）以及无法由 kit 写入的 system 通知。</p>
+<p><strong>折叠投影（同一改动）：</strong> turn 边界、卡片行跨度、旁白 run 与折叠表原本分散在三处、两帧里计算——<code>FoldLayout::capture</code> 读到的是
+<code>prepare_log_frame</code> 之后才重建的 <code>turn_boundary_rows</code>，所以刚结束的一轮在那一帧里仍按「未结束」折叠。它们现在是
+<code>LogProjection::capture</code> 中一个有序 pass，<code>crates/tui/src/render/fold.rs</code> 随之删除。</p>
+<p><strong>表面路由（同一改动）：</strong> 主区域曾由四个互斥布尔量（<code>show_history</code> /
+<code>show_help</code> / <code>show_subagent_view</code> /
+<code>show_trajectory</code>）决定，各 opener 必须记得清掉另外三个——<code>open_subagent_popup_by_id</code> 就漏了
+<code>show_trajectory</code>；六个 overlay 又分散在三个结构体的 <code>Option&lt;_&gt;</code> 字段中，五条各自手写的
+<code>if/else</code> 链决定「谁在最上层」。现在是一个
+<code>MainSurface</code> 值加一个 <code>OverlayPopup</code> 值，关闭/滚动/复制/点击外关闭各只 match 一次。</p>
 <hr />
 <h2 id="2-入口点">2. 入口点</h2>
 <h3 id="交互式tact-ui">交互式（<code>tact-ui</code>）</h3>
@@ -1302,7 +1300,7 @@ renderer 列表。避免跨帧 lifetime 问题。<code>StepAdded</code> 仅更�
 <code>app.plan.steps</code>（无面板）；log block 在
 <code>StepStarted</code> 出现。并发工具用
 <code>tools.active: Vec&lt;_&gt;</code>，经
-<code>find_tool_at_logical()</code> 逐行 hit test。</p>
+<code>LogHitMap</code> 在 prepare 阶段登记 logical range，点击时查表。</p>
 <h3 id="66-状态栏与输入">6.6 状态栏与输入</h3>
 <p><strong>顶栏</strong>（<code>render_status_bar</code>）：输入模式、焦点面板标签（<code>FocusedPanel</code>
 目前只有
@@ -2513,10 +2511,10 @@ selectable popup 时，优先 log 词选，然后拼接选中 logical 行的
   → visual_row = visual_start[offset] + (mouse.y − log_area.y − 1)
   → logical_idx = binary_search visual_start
   → phys_idx = visible_message_index(logical_idx)
-  → card/tool/code lookup on logical_idx</code></pre>
-<p><code>find_tool_at_logical</code> 先查 <code>tools.active</code> 再
-<code>tools.blocks</code>，用 <code>phys_to_logical_cache</code> O(1)
-范围测试 — 多 tool 并发时重要。</p>
+  → LogHitMap.lookup(logical_idx)</code></pre>
+<p><code>LogHitMap</code> 由 log prepare 阶段一次登记 thinking、tool、code、
+mermaid 的 logical range；点击路径按 <code>LogTarget</code> 分派，不再分别扫描
+四组集合。</p>
 <p><strong>键盘 scroll</strong>（normal 模式，log
 焦点）：<code>j</code>/<code>k</code> ±1 logical
 行；<code>G</code>/<code>g</code> 底/顶。无 popup 时滚轮事件调整

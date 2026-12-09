@@ -4,7 +4,7 @@ use ratatui::{
     widgets::Borders,
 };
 
-use crate::widgets::state::{App, SurfaceId};
+use crate::widgets::state::{App, MainSurface, SurfaceId};
 
 /// Main content area layout, switching between history, help, or the Log panel
 /// based on current display state. The Log panel is always single-column and
@@ -12,22 +12,20 @@ use crate::widgets::state::{App, SurfaceId};
 ///
 /// When persistent tasks are visible, the main area is split: scrollable Log on
 /// top, sticky task strip below (outer split — Log internals unchanged).
+/// Render the main area for whichever surface owns it (including the Log).
 pub(crate) fn render_main_area(frame: &mut Frame, area: Rect, app: &mut App) {
-    if app.show_history {
-        super::popups::history::render_history_panel(frame, area, app);
-        return;
-    }
-    if app.show_help {
-        super::popups::help::render_help_panel(frame, area, app);
-        return;
-    }
-    if app.show_subagent_view {
-        super::popups::subagent_popup::render_subagent_view(frame, area, app);
-        return;
-    }
-    if app.show_trajectory {
-        super::popups::trajectory_page::render_trajectory_view(frame, area, app);
-        return;
+    match app.main_surface() {
+        // Two surfaces: the page and the log under it, so only the top one
+        // paints. One match, not four early returns that each had to clear
+        // the other flags.
+        MainSurface::History
+        | MainSurface::Help
+        | MainSurface::Subagent
+        | MainSurface::Trajectory => {
+            super::overlays::render_main_surface(frame, area, app);
+            return;
+        }
+        MainSurface::Log => {}
     }
 
     let sticky_h = if super::task_panel::sticky_host_visible(app) {
@@ -70,24 +68,7 @@ pub(crate) fn render_main_area(frame: &mut Frame, area: Rect, app: &mut App) {
     let pill_hit = agent_tui_kit::render::scroll_pill::render_scroll_pill(frame, pill_area, &ctx);
     app.set_scroll_back_area(pill_hit);
 
-    if app.thinking_mut().popup.is_some() {
-        super::popups::thinking_popup::render_thinking_popup(frame, area, app);
-    }
-    if app.tools_mut().popup.is_some() {
-        super::popups::diff_popup::render_diff_popup(frame, area, app);
-    }
-    if app.system_prompt_popup.is_some() {
-        super::popups::system_prompt_popup::render_system_prompt_popup(frame, area, app);
-    }
-    if app.code_popup.is_some() {
-        super::popups::code_popup::render_code_popup(frame, area, app);
-    }
-    if app.mermaid_popup.is_some() {
-        super::popups::mermaid_popup::render_mermaid_popup(frame, area, app);
-    }
-    if app.task_dag_popup.is_some() {
-        super::popups::task_dag_popup::render_task_dag_popup(frame, area, app);
-    }
+    super::overlays::render_overlays(frame, area, app);
 }
 
 #[cfg(test)]

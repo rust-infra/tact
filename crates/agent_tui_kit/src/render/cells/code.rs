@@ -48,23 +48,14 @@ pub fn render_code_cards(
     visual_scroll: usize,
     visible_height: usize,
 ) {
-    let vs_cache = &ctx.log_scroll.visual_start_cache;
+    let vs_cache = ctx.log_scroll.visual_starts();
     for block in ctx.code_blocks {
-        let Some(start_logical) = ctx
-            .log_scroll
-            .phys_to_logical_cache
-            .get(block.start_idx)
-            .copied()
-            .flatten()
-        else {
+        let Some(start_logical) = ctx.log_scroll.logical_index_for_phys(block.start_idx) else {
             continue;
         };
         let Some(end_logical) = ctx
             .log_scroll
-            .phys_to_logical_cache
-            .get(block.end_idx.saturating_sub(1))
-            .copied()
-            .flatten()
+            .logical_index_for_phys(block.end_idx.saturating_sub(1))
         else {
             continue;
         };

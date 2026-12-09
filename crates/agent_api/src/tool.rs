@@ -42,7 +42,188 @@ pub struct ToolCall {
 pub struct ToolDescriptor {
     pub name: String,
     pub description: String,
+    /// Typed policy the host uses for permission, redaction, and presentation.
+    ///
+    /// `metadata` stays as the SDK's opaque extension bag; this field is the
+    /// closed contract every built-in adapter can read without re-parsing it.
+    #[serde(default)]
+    pub policy: ToolPolicy,
     pub metadata: serde_json::Value,
+}
+
+/// Risk class assigned to one resolved tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRisk {
+    Read,
+    Write,
+    High,
+}
+
+/// How an "always allow" prompt derives its rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ToolPermissionPrompt {
+    #[default]
+    Json,
+    Question {
+        field: String,
+    },
+    Command {
+        field: String,
+    },
+    Path {
+        field: String,
+    },
+    PatchTarget {
+        patch_field: String,
+    },
+}
+
+/// Sensitivity tier attached to a resolved call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSensitiveTier {
+    Credential,
+    Secret,
+}
+
+/// Why a target was classified as sensitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolSensitiveKind {
+    PrivateKey,
+    CredentialStore,
+    AgentConfig,
+    EnvFile,
+    ShellHistory,
+    KeyMaterial,
+}
+
+impl ToolSensitiveKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrivateKey => "private-key",
+            Self::CredentialStore => "credential-store",
+            Self::AgentConfig => "agent-config",
+            Self::EnvFile => "env-file",
+            Self::ShellHistory => "shell-history",
+            Self::KeyMaterial => "key-material",
+        }
+    }
+}
+
+/// One sensitive-target match carried with the resolved policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSensitive {
+    pub tier: ToolSensitiveTier,
+    pub kind: ToolSensitiveKind,
+    pub matched: String,
+}
+
+/// Closed presentation vocabulary the host can render without string tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolVisualKind {
+    #[default]
+    Generic,
+    FileWrite,
+    FileRead,
+    FileEdit,
+    Command,
+    Task,
+    Subagent,
+    Sleep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ToolDetail {
+    #[default]
+    None,
+    Result,
+    InputField {
+        field: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPopup {
+    #[default]
+    None,
+    SubagentTranscript,
+}
+
+/// Presentation policy for one resolved tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPresentation {
+    pub visual_kind: ToolVisualKind,
+    pub display_name: String,
+    pub keep_full_live_output: bool,
+    pub detail: ToolDetail,
+    pub popup: ToolPopup,
+    pub compact_result_to_meta: bool,
+    pub keep_live: bool,
+}
+
+impl ToolPresentation {
+    pub fn generic(name: impl Into<String>) -> Self {
+        Self {
+            visual_kind: ToolVisualKind::Generic,
+            display_name: name.into(),
+            keep_full_live_output: false,
+            detail: ToolDetail::Result,
+            popup: ToolPopup::None,
+            compact_result_to_meta: false,
+            keep_live: false,
+        }
+    }
+}
+
+impl Default for ToolPresentation {
+    fn default() -> Self {
+        Self::generic("")
+    }
+}
+
+/// One resolved tool call's policy, built once by the host adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPolicy {
+    /// Name rules and prompts are keyed on. Empty means the descriptor name.
+    pub stable_name: String,
+    pub risk: ToolRisk,
+    pub permission_prompt: ToolPermissionPrompt,
+    pub sensitive: Option<ToolSensitive>,
+    pub redaction_target: Option<String>,
+    pub auto_approved: bool,
+    pub arg_full: String,
+    pub arg_summary: String,
+    pub presentation: ToolPresentation,
+}
+
+impl ToolPolicy {
+    /// Generic policy for a tool the host has no product metadata for.
+    pub fn generic(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            stable_name: name.clone(),
+            risk: ToolRisk::Write,
+            permission_prompt: ToolPermissionPrompt::Json,
+            sensitive: None,
+            redaction_target: None,
+            auto_approved: false,
+            arg_full: String::new(),
+            arg_summary: String::new(),
+            presentation: ToolPresentation::generic(name),
+        }
+    }
+}
+
+impl Default for ToolPolicy {
+    fn default() -> Self {
+        Self::generic("")
+    }
 }
 
 /// Opaque resource namespace used for scheduling.
@@ -360,5 +541,57 @@ mod tests {
             serde_json::from_str::<ToolOutputChunk>(&json).unwrap(),
             chunk
         );
+    }
+
+    #[test]
+    fn tool_policy_round_trips_with_stable_tags() {
+        let policy = ToolPolicy {
+            stable_name: "read_file".into(),
+            risk: ToolRisk::Read,
+            permission_prompt: ToolPermissionPrompt::Path {
+                field: "path".into(),
+            },
+            sensitive: Some(ToolSensitive {
+                tier: ToolSensitiveTier::Credential,
+                kind: ToolSensitiveKind::PrivateKey,
+                matched: "~/.ssh/id_ed25519".into(),
+            }),
+            redaction_target: Some("README.md".into()),
+            auto_approved: false,
+            arg_full: "README.md".into(),
+            arg_summary: "README.md".into(),
+            presentation: ToolPresentation {
+                visual_kind: ToolVisualKind::FileRead,
+                display_name: "Read".into(),
+                keep_full_live_output: false,
+                detail: ToolDetail::InputField {
+                    field: "path".into(),
+                },
+                popup: ToolPopup::None,
+                compact_result_to_meta: false,
+                keep_live: false,
+            },
+        };
+
+        let value = serde_json::to_value(&policy).unwrap();
+        assert_eq!(value["risk"], "read");
+        assert_eq!(value["permission_prompt"]["kind"], "path");
+        assert_eq!(value["presentation"]["visual_kind"], "file_read");
+        assert_eq!(value["presentation"]["detail"]["kind"], "input_field");
+        assert_eq!(value["sensitive"]["kind"], "private-key");
+
+        assert_eq!(serde_json::from_value::<ToolPolicy>(value).unwrap(), policy);
+    }
+
+    #[test]
+    fn a_descriptor_without_policy_uses_the_generic_default() {
+        let descriptor: ToolDescriptor = serde_json::from_value(serde_json::json!({
+            "name": "sdk_tool",
+            "description": "SDK-provided",
+            "metadata": null
+        }))
+        .unwrap();
+
+        assert_eq!(descriptor.policy, ToolPolicy::default());
     }
 }

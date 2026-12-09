@@ -1,7 +1,6 @@
 //! Read-only projection supplied to lifecycle hooks.
 
-use tact_agent_api::{AgentMessage, MessagePhase};
-use tact_llm::{Message, Role};
+use tact_agent_api::{AgentMessage, AgentRole, MessagePhase};
 
 use super::services::TactSharedServices;
 use crate::hook::SessionStartSource;
@@ -21,15 +20,9 @@ pub struct ModelIdentity {
 /// It deliberately has no path to `Agent`, `AgentState`, a writable
 /// transcript, `TranscriptStore`, `UsageSink`, or the model tool port.
 #[derive(Clone)]
-enum TranscriptView<'a> {
-    Llm(&'a [Message]),
-    Agent(&'a [AgentMessage]),
-}
-
-#[derive(Clone)]
 pub struct TactActivationView<'a> {
     services: &'a TactSharedServices,
-    transcript: Option<TranscriptView<'a>>,
+    transcript: Option<&'a [AgentMessage]>,
     session: SessionIdentity,
     model: ModelIdentity,
     turns_taken: u32,
@@ -40,26 +33,6 @@ pub struct TactActivationView<'a> {
 impl<'a> TactActivationView<'a> {
     pub(crate) fn new(
         services: &'a TactSharedServices,
-        transcript: Option<&'a [Message]>,
-        session: SessionIdentity,
-        model: ModelIdentity,
-        turns_taken: u32,
-        remaining_turns: Option<u32>,
-        session_start_source: SessionStartSource,
-    ) -> Self {
-        Self {
-            services,
-            transcript: transcript.map(TranscriptView::Llm),
-            session,
-            model,
-            turns_taken,
-            remaining_turns,
-            session_start_source,
-        }
-    }
-
-    pub(crate) fn new_with_agent_messages(
-        services: &'a TactSharedServices,
         transcript: Option<&'a [AgentMessage]>,
         session: SessionIdentity,
         model: ModelIdentity,
@@ -69,7 +42,7 @@ impl<'a> TactActivationView<'a> {
     ) -> Self {
         Self {
             services,
-            transcript: transcript.map(TranscriptView::Agent),
+            transcript,
             session,
             model,
             turns_taken,
@@ -135,20 +108,12 @@ impl<'a> TactActivationView<'a> {
     }
 
     pub fn last_assistant_message(&self) -> Option<String> {
-        match self.transcript.as_ref()? {
-            TranscriptView::Llm(messages) => messages
-                .iter()
-                .rev()
-                .find(|message| matches!(message.role, Role::Assistant))
-                .map(|message| crate::extract_text(&message.content))
-                .filter(|text| !text.is_empty()),
-            TranscriptView::Agent(messages) => messages
-                .iter()
-                .rev()
-                .find(|message| message.role == tact_agent_api::AgentRole::Assistant)
-                .map(AgentMessage::text_content)
-                .filter(|text| !text.is_empty()),
-        }
+        self.transcript?
+            .iter()
+            .rev()
+            .find(|message| message.role == AgentRole::Assistant)
+            .map(AgentMessage::text_content)
+            .filter(|text| !text.is_empty())
     }
 
     /// The latest turn's final answer, when the provider labelled one.
@@ -156,22 +121,13 @@ impl<'a> TactActivationView<'a> {
     /// Unlabelled history falls back to the last assistant text; a message
     /// labelled commentary returns `None`.
     pub fn last_final_message(&self) -> Option<String> {
-        match self.transcript.as_ref()? {
-            TranscriptView::Llm(messages) => messages
-                .iter()
-                .rev()
-                .find(|message| matches!(message.role, Role::Assistant))
-                .filter(|message| message.phase != Some(MessagePhase::Commentary))
-                .map(|message| crate::extract_text(&message.content))
-                .filter(|text| !text.is_empty()),
-            TranscriptView::Agent(messages) => messages
-                .iter()
-                .rev()
-                .find(|message| message.role == tact_agent_api::AgentRole::Assistant)
-                .filter(|message| message.phase != Some(MessagePhase::Commentary))
-                .map(AgentMessage::text_content)
-                .filter(|text| !text.is_empty()),
-        }
+        self.transcript?
+            .iter()
+            .rev()
+            .find(|message| message.role == AgentRole::Assistant)
+            .filter(|message| message.phase != Some(MessagePhase::Commentary))
+            .map(AgentMessage::text_content)
+            .filter(|text| !text.is_empty())
     }
 
     /// The text a lifecycle hook should report: the final answer when labelled,
@@ -187,7 +143,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use tact_llm::{Message, Role};
+    use tact_agent_api::MessageOrigin;
 
     use super::*;
     use crate::{
@@ -219,8 +175,8 @@ mod tests {
             name: "model".to_string(),
         };
         let transcript = vec![
-            Message::new_text(Role::User, "user"),
-            Message::new_text(Role::Assistant, "assistant"),
+            AgentMessage::text(AgentRole::User, MessageOrigin::User, "user"),
+            AgentMessage::text(AgentRole::Assistant, MessageOrigin::Assistant, "assistant"),
         ];
         let view = TactActivationView::new(
             &services,
@@ -246,10 +202,11 @@ mod tests {
         let model = ModelIdentity {
             name: "model".to_string(),
         };
-        let mut commentary = Message::new_text(Role::Assistant, "checking");
-        commentary.phase = Some(MessagePhase::Commentary);
-        let mut answer = Message::new_text(Role::Assistant, "answer");
-        answer.phase = Some(MessagePhase::FinalAnswer);
+        let commentary =
+            AgentMessage::text(AgentRole::Assistant, MessageOrigin::Assistant, "checking")
+                .with_phase(Some(MessagePhase::Commentary));
+        let answer = AgentMessage::text(AgentRole::Assistant, MessageOrigin::Assistant, "answer")
+            .with_phase(Some(MessagePhase::FinalAnswer));
 
         let transcript = vec![commentary.clone(), answer];
         let view = TactActivationView::new(

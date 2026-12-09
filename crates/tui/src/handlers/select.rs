@@ -3,18 +3,7 @@ use tact_protocol::{PermissionMode, UiResponse, UserCommand};
 
 use crate::i18n::Language;
 use crate::widgets::state::app::config::theme_label;
-use crate::widgets::state::{App, InputMode, ModelTarget, SelectKind};
-
-const THINKING_BUDGETS: [usize; 5] = [0, 8_000, 32_000, 64_000, 128_000];
-
-/// Default effort tiers per provider (no model mapping).
-///
-/// openai: minimal..max (official enum, default medium);
-/// deepseek: low/high/max (minimal/medium illegal, xhigh not offered in UI);
-/// kimi k3 family: low/high/max (default high).
-fn default_effort_tiers(info: &tact_llm::ProviderInfo) -> Vec<tact_llm::OpenAiReasoningEffort> {
-    tact_llm::default_effort_tiers(info)
-}
+use crate::widgets::state::{App, InputMode, ModelTarget, OverlayPopup, SelectKind};
 
 fn nearest_budget_index(budgets: &[usize], current: usize) -> usize {
     budgets
@@ -44,7 +33,11 @@ fn thinking_budget_options(msgs: &crate::i18n::Messages) -> Vec<String> {
 }
 
 fn budget_option_labels(msgs: &crate::i18n::Messages, budgets: &[usize]) -> Vec<String> {
-    if budgets == THINKING_BUDGETS {
+    let defaults = tact::thought::DEFAULT_THINKING_BUDGETS
+        .iter()
+        .map(|budget| *budget as usize)
+        .collect::<Vec<_>>();
+    if budgets == defaults.as_slice() {
         thinking_budget_options(msgs)
     } else {
         budgets.iter().map(|b| format_thinking_budget(*b)).collect()
@@ -211,6 +204,7 @@ pub(crate) fn handle_select_mode(app: &mut App, key: KeyEvent) {
                         "Assembled current system prompt",
                         "## Unavailable\n\nNo persisted LLM request with a system prompt is available for this session.".to_string(),
                     ));
+                    app.activate_overlay(OverlayPopup::ReadOut);
                     app.system_prompt_popup = Some(crate::widgets::state::SystemPromptPopup::new(
                         title.to_string(),
                         content,
@@ -399,19 +393,52 @@ fn open_second_step(app: &mut App, model: String, target: ModelTarget) {
         app.input_mode = InputMode::Normal;
         return;
     };
-    let profile =
-        tact::config::try_settings().and_then(|s| s.llm.model_profiles.get(&model).cloned());
+    let settings = tact::config::try_settings();
+    let profile = settings
+        .as_ref()
+        .and_then(|settings| settings.llm.model_profiles.get(&model));
+    let (reasoning_effort, thinking_budget) = current_thought(target);
+    let tiers = tact::thought::thought_tiers_for(
+        &model,
+        &provider,
+        profile,
+        reasoning_effort,
+        thinking_budget,
+    );
+    match tiers.kind {
+        tact::thought::ThoughtKind::Effort => {
+            let efforts = tiers
+                .candidates
+                .iter()
+                .filter_map(|candidate| candidate.parse().ok())
+                .collect();
+            open_effort_picker(app, target, model, efforts, &tiers.applied);
+        }
+        tact::thought::ThoughtKind::Budget => {
+            let budgets = tiers
+                .candidates
+                .iter()
+                .filter_map(|candidate| candidate.parse().ok())
+                .collect();
+            open_budget_picker(app, target, model, budgets, &tiers.applied);
+        }
+    }
+}
 
-    if tact_llm::model_uses_effort(&model, &provider) {
-        let efforts = profile
-            .and_then(|p| (!p.reasoning_efforts.is_empty()).then_some(p.reasoning_efforts))
-            .unwrap_or_else(|| default_effort_tiers(&provider));
-        open_effort_picker(app, target, model, efforts);
-    } else {
-        let budgets = profile
-            .and_then(|p| (!p.thinking_budgets.is_empty()).then_some(p.thinking_budgets))
-            .unwrap_or_else(|| THINKING_BUDGETS.to_vec());
-        open_budget_picker(app, target, model, budgets);
+fn current_thought(target: ModelTarget) -> (Option<tact_llm::OpenAiReasoningEffort>, usize) {
+    match target {
+        ModelTarget::Subagent => tact::config::try_settings()
+            .and_then(|settings| settings.agent.subagent)
+            .map(|subagent| (subagent.reasoning_effort, subagent.thinking_budget))
+            .unwrap_or_default(),
+        ModelTarget::Main => tact::config::try_settings()
+            .map(|settings| {
+                (
+                    settings.agent.reasoning_effort,
+                    settings.agent.thinking_budget,
+                )
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -430,17 +457,12 @@ fn open_effort_picker(
     target: ModelTarget,
     model: String,
     efforts: Vec<tact_llm::OpenAiReasoningEffort>,
+    applied: &str,
 ) {
     let msgs = app.msgs();
-    // Default highlight: current session effort if listed, else first tier.
-    let current = match target {
-        ModelTarget::Subagent => tact::config::try_settings()
-            .and_then(|s| s.agent.subagent)
-            .and_then(|sa| sa.reasoning_effort),
-        ModelTarget::Main => tact::config::try_settings().and_then(|s| s.agent.reasoning_effort),
-    };
-    let selected = current
-        .and_then(|effort| efforts.iter().position(|e| *e == effort))
+    let selected = efforts
+        .iter()
+        .position(|effort| effort.as_str() == applied)
         .unwrap_or(0);
     let options: Vec<String> = efforts
         .iter()
@@ -460,17 +482,15 @@ fn open_effort_picker(
     app.input_mode = InputMode::Select;
 }
 
-fn open_budget_picker(app: &mut App, target: ModelTarget, model: String, budgets: Vec<usize>) {
+fn open_budget_picker(
+    app: &mut App,
+    target: ModelTarget,
+    model: String,
+    budgets: Vec<usize>,
+    applied: &str,
+) {
     let msgs = app.msgs();
-    // Current value differs per target: subagent budget vs main agent budget.
-    let thinking_budget = match target {
-        ModelTarget::Subagent => tact::config::try_settings()
-            .and_then(|s| s.agent.subagent.as_ref().map(|sa| sa.thinking_budget))
-            .unwrap_or_default(),
-        ModelTarget::Main => tact::config::try_settings()
-            .map(|settings| settings.agent.thinking_budget)
-            .unwrap_or_default(),
-    };
+    let thinking_budget = applied.parse().unwrap_or_default();
     let selected = nearest_budget_index(&budgets, thinking_budget);
     let options = budget_option_labels(&msgs, &budgets);
     app.select_kind = SelectKind::ThinkBudgetPick {
@@ -1602,7 +1622,11 @@ thinking_budget = {thinking_budget}
 
     #[test]
     fn nearest_thinking_budget_ties_choose_the_lower_index() {
-        assert_eq!(nearest_budget_index(&THINKING_BUDGETS, 48_000), 2);
+        let budgets = tact::thought::DEFAULT_THINKING_BUDGETS
+            .iter()
+            .map(|budget| *budget as usize)
+            .collect::<Vec<_>>();
+        assert_eq!(nearest_budget_index(&budgets, 48_000), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]

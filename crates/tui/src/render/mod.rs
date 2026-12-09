@@ -6,6 +6,7 @@ mod input;
 mod layout;
 mod log;
 mod log_style;
+pub(crate) mod overlays;
 pub(crate) mod popups;
 pub(crate) mod render_md {
     pub(crate) use agent_tui_kit::render::render_md::*;
@@ -27,8 +28,6 @@ pub(super) use popups::{
     command_palette::render_command_palette, file_picker::render_file_picker,
     select::render_select_popup, slash_command::render_slash_command_popup,
 };
-
-pub(crate) mod fold;
 
 #[cfg(test)]
 mod log_render_tests;

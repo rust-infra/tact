@@ -62,6 +62,10 @@ impl PermissionAuthority {
         self.manager.lock_recover().security_config()
     }
 
+    pub(crate) fn scanner(&self) -> crate::security::sensitive::Scanner {
+        self.manager.lock_recover().scanner()
+    }
+
     pub(crate) fn check_with_auto(
         &self,
         tool_name: &str,

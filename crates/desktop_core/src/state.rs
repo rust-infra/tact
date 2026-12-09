@@ -48,12 +48,6 @@ pub struct DesktopState {
     pub revision: Revision,
     next_epoch: u64,
     settings: crate::SettingsView,
-    /// A kernel activation that has not produced a turn yet. Compaction and
-    /// Goal activations emit `RunStarted`; only a following `TurnStats`
-    /// promotes it into a visible run.
-    pending_run: Option<String>,
-    /// The activation that owns the current `RuntimeView` timer.
-    active_run: Option<String>,
 }
 
 /// The part of the published state that belongs to one session.
@@ -76,8 +70,6 @@ pub(crate) struct SessionUiState {
     pub failure: Option<FailureView>,
     pub tail_following: bool,
     pub surface: Option<tact_protocol::SurfaceSnapshot>,
-    pub pending_run: Option<String>,
-    pub active_run: Option<String>,
 }
 
 /// A model list plus every discovered id it does not already hold.
@@ -215,8 +207,6 @@ impl DesktopState {
             revision: 0,
             next_epoch: 0,
             settings: crate::snapshot::settings_from(config),
-            pending_run: None,
-            active_run: None,
         }
     }
 
@@ -304,8 +294,6 @@ impl DesktopState {
             ..SessionView::default()
         };
         self.runtime = RuntimeView::default();
-        self.pending_run = None;
-        self.active_run = None;
         self.reducer.reset_for_session();
         // The session catalog belongs to the project, not to the session that
         // owns the window. A switch keeps the rail's rows mounted; the new
@@ -349,8 +337,6 @@ impl DesktopState {
             failure: self.failure.take(),
             tail_following: std::mem::take(&mut self.tail_following),
             surface: self.surface.take(),
-            pending_run: self.pending_run.take(),
-            active_run: self.active_run.take(),
         }
     }
 
@@ -368,8 +354,23 @@ impl DesktopState {
         self.failure = ui.failure;
         self.tail_following = ui.tail_following;
         self.surface = ui.surface;
-        self.pending_run = ui.pending_run;
-        self.active_run = ui.active_run;
+    }
+
+    pub(crate) fn mark_disconnected(&mut self, reason: &str) {
+        let retry_label = match self.language {
+            CatalogLocale::En => "Retry",
+            CatalogLocale::Zh => "重试",
+        };
+        self.session.phase = SessionPhase::Disconnected {
+            reason: Arc::from(reason),
+        };
+        self.runtime.current_phase = RunPhase::Failed;
+        self.failure = Some(FailureView {
+            kind: crate::FailureKind::RuntimeDisconnected,
+            message: Arc::from(reason),
+            retryable: true,
+            retry_label: Some(Arc::from(retry_label)),
+        });
     }
 
     pub fn refresh_settings(&mut self, config: &crate::DesktopConfig) {
@@ -382,43 +383,44 @@ impl DesktopState {
         self.sessions.error = None;
     }
 
-    pub fn apply_agent_update(&mut self, mut update: AgentUpdate) -> Vec<RowId> {
-        self.localize_agent_update(&mut update);
-        self.observe_agent_update(&update);
-        let context = crate::ReduceContext {
-            session_epoch: self.session.epoch,
-            show_hook_output: self.show_hook_output,
-        };
-        let delta = self.reducer.apply_agent_update(update, &context);
-        delta.dirty_rows
+    pub fn apply_agent_update(&mut self, update: AgentUpdate) -> Vec<RowId> {
+        self.apply_agent_batch(vec![update]).dirty_rows
     }
 
+    /// Single-pass reduction of an `AgentUpdate` batch across runtime views and
+    /// `TranscriptReducer`, reading `TranscriptReducer::active_run_id()` as the
+    /// sole run-activation authority.
     pub(crate) fn apply_agent_batch(&mut self, mut updates: Vec<AgentUpdate>) -> AgentBatchOutcome {
         for update in &mut updates {
             self.localize_agent_update(update);
         }
-        let mut outcome = AgentBatchOutcome::default();
-        for update in &updates {
-            match update {
-                AgentUpdate::RunFinished { run_id }
-                    if self.active_run.as_deref() == Some(run_id.as_str()) =>
-                {
-                    outcome.matched_finished = true;
-                }
-                AgentUpdate::RunFailed { run_id, .. }
-                    if self.active_run.as_deref() == Some(run_id.as_str()) =>
-                {
-                    outcome.matched_failed = true;
-                }
-                _ => {}
-            }
-            self.observe_agent_update(update);
-        }
         let context = crate::ReduceContext {
             session_epoch: self.session.epoch,
             show_hook_output: self.show_hook_output,
         };
-        outcome.dirty_rows = self.reducer.apply_batch(updates, &context).dirty_rows;
+        let mut outcome = AgentBatchOutcome::default();
+        for update in crate::session_machine::coalesce_agent_updates(updates) {
+            let was_active_run = match &update {
+                AgentUpdate::RunFinished { run_id } => {
+                    let matched = self.reducer.active_run_id() == Some(run_id.as_str());
+                    outcome.matched_finished |= matched;
+                    matched
+                }
+                AgentUpdate::RunFailed { run_id, .. } => {
+                    let matched = self.reducer.active_run_id() == Some(run_id.as_str());
+                    outcome.matched_failed |= matched;
+                    matched
+                }
+                _ => false,
+            };
+            self.observe_agent_update(&update, was_active_run);
+            let delta = self.reducer.apply_agent_update(update, &context);
+            for row in delta.dirty_rows {
+                if !outcome.dirty_rows.contains(&row) {
+                    outcome.dirty_rows.push(row);
+                }
+            }
+        }
         outcome
     }
 
@@ -470,14 +472,8 @@ impl DesktopState {
         }
     }
 
-    fn observe_agent_update(&mut self, update: &AgentUpdate) {
+    fn observe_agent_update(&mut self, update: &AgentUpdate, was_active_run: bool) {
         match update {
-            AgentUpdate::RunStarted { run_id } => {
-                // Pending boundary: compaction and Goal activations emit this
-                // too. Do not start the visible run or its timer until a turn
-                // follows.
-                self.pending_run = Some(run_id.clone());
-            }
             AgentUpdate::MessageStarted { .. } | AgentUpdate::StreamChunk(_) => {
                 self.runtime.current_phase = RunPhase::Streaming;
             }
@@ -485,11 +481,7 @@ impl DesktopState {
             | AgentUpdate::ThinkingChunk(tact_protocol::ThinkingChunk::Delta(_)) => {
                 self.runtime.current_phase = RunPhase::Thinking;
             }
-            AgentUpdate::TurnStats {
-                run_id,
-                turns_taken,
-                ..
-            } => {
+            AgentUpdate::TurnStats { turns_taken, .. } => {
                 if self.runtime.run_started_at.is_none() {
                     self.runtime.run_started_at = Some(Utc::now());
                 }
@@ -498,21 +490,10 @@ impl DesktopState {
                 {
                     self.runtime.turn_started_at = Some(Utc::now());
                 }
-                let run_id = run_id
-                    .clone()
-                    .or_else(|| self.pending_run.take())
-                    .or_else(|| self.active_run.clone());
-                if let Some(run_id) = run_id {
-                    self.pending_run = None;
-                    self.active_run = Some(run_id);
-                }
                 self.runtime.turns_taken = *turns_taken;
                 self.runtime.current_phase = RunPhase::RunningTools;
             }
             AgentUpdate::StepQueued { .. } | AgentUpdate::StepStarted { .. } => {
-                // The chip itself lives on the reducer, which owns the
-                // transcript row and therefore its lifecycle status; the
-                // snapshot reads it back below.
                 self.runtime.current_phase = RunPhase::RunningTools;
             }
             AgentUpdate::TokenUsage(usage) => self.apply_token_usage(usage),
@@ -528,33 +509,13 @@ impl DesktopState {
             AgentUpdate::TaskCancelled => {
                 self.runtime.current_phase = RunPhase::Cancelling;
             }
-            AgentUpdate::RunFinished { run_id } => {
-                let finished_pending = self.pending_run.as_deref() == Some(run_id.as_str());
-                let finished_active = self.active_run.as_deref() == Some(run_id.as_str());
-                if finished_pending {
-                    self.pending_run = None;
+            AgentUpdate::RunFinished { .. } => {
+                if was_active_run && self.runtime.current_phase != RunPhase::Cancelling {
+                    self.runtime.current_phase = RunPhase::Complete;
                 }
-                if finished_active {
-                    self.active_run = None;
-                    if self.runtime.current_phase != RunPhase::Cancelling {
-                        self.runtime.current_phase = RunPhase::Complete;
-                    }
-                }
-                // A compaction activation that never saw `TurnStats` leaves the
-                // previous phase and timer untouched.
             }
-            AgentUpdate::RunFailed {
-                run_id,
-                retryable: _,
-                message: _,
-            } => {
-                let failed_pending = self.pending_run.as_deref() == Some(run_id.as_str());
-                let failed_active = self.active_run.as_deref() == Some(run_id.as_str());
-                if failed_pending {
-                    self.pending_run = None;
-                }
-                if failed_active {
-                    self.active_run = None;
+            AgentUpdate::RunFailed { .. } => {
+                if was_active_run {
                     self.runtime.current_phase = RunPhase::Failed;
                 }
             }
@@ -978,7 +939,7 @@ mod tests {
         ]);
         assert!(!outcome.matched_finished);
         assert!(!outcome.matched_failed);
-        assert_eq!(state.active_run.as_deref(), Some("run-active"));
+        assert_eq!(state.reducer.active_run_id(), Some("run-active"));
         assert_eq!(state.runtime.current_phase, RunPhase::RunningTools);
     }
 

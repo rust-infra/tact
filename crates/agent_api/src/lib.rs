@@ -45,10 +45,12 @@ pub use store::{
 };
 pub use tool::{
     GateDecision, ResolvedToolCall, ResourceAccess, ResourceKey, ResourceScope, ToolCall,
-    ToolDescriptor, ToolDirective, ToolError, ToolErrorKind, ToolExecutionContext,
+    ToolDescriptor, ToolDetail, ToolDirective, ToolError, ToolErrorKind, ToolExecutionContext,
     ToolExecutionError, ToolExecutionErrorKind, ToolExecutionResult, ToolExecutionStatus, ToolGate,
-    ToolGateContext, ToolGateError, ToolOutcome, ToolOutputChunk, ToolOutputStream, ToolPort,
-    ToolProgressSink, ToolResolver, ToolSnapshot, ToolSpec,
+    ToolGateContext, ToolGateError, ToolOutcome, ToolOutputChunk, ToolOutputStream,
+    ToolPermissionPrompt, ToolPolicy, ToolPopup, ToolPort, ToolPresentation, ToolProgressSink,
+    ToolResolver, ToolRisk, ToolSensitive, ToolSensitiveKind, ToolSensitiveTier, ToolSnapshot,
+    ToolSpec, ToolVisualKind,
 };
 pub use usage::{UsageError, UsageRecord, UsageSink};
 

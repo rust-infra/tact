@@ -127,7 +127,7 @@ fn clicking_an_open_narration_headed_region_head_folds_it_back() {
     let _ = render_app_text(&mut app, 100, 32);
     let summary = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .find(|action| {
             matches!(
@@ -146,7 +146,7 @@ fn clicking_an_open_narration_headed_region_head_folds_it_back() {
 
     let head = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .find(|action| {
             matches!(
@@ -350,7 +350,7 @@ fn clicking_an_open_card_headed_region_folds_it_back() {
 
     let head = app
         .mouse
-        .open_actions
+        .open_actions()
         .iter()
         .find(|action| {
             matches!(
@@ -454,7 +454,7 @@ fn big_z_never_opens_a_folded_region() {
     narration_headed_region(&mut app);
     let folded = render_log_panel_text(&mut app, 100, 32);
     assert!(folded.contains("1 note"), "starts folded: {folded}");
-    let before = app.tools().state().unfolded_regions.clone();
+    let before = app.tools().unfolded_regions.clone();
 
     big_z(&mut app);
 
@@ -462,7 +462,7 @@ fn big_z_never_opens_a_folded_region() {
     assert!(after.contains("1 note"), "still folded: {after}");
     assert_eq!(
         before,
-        app.tools().state().unfolded_regions,
+        app.tools().unfolded_regions,
         "a sweep must not record an explicit unfold"
     );
 }

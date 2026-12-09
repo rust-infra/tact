@@ -193,11 +193,7 @@ pub fn find_thinking_at_logical(
     line_idx: usize,
 ) -> Option<(usize, usize, usize)> {
     let find = |phys_idx: usize, rows: usize| {
-        let logical_start = log_scroll
-            .phys_to_logical_cache
-            .get(phys_idx)
-            .copied()
-            .flatten()?;
+        let logical_start = log_scroll.logical_index_for_phys(phys_idx)?;
         (line_idx >= logical_start && line_idx < logical_start + rows).then_some((
             phys_idx,
             logical_start,

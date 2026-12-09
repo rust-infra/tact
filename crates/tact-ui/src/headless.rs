@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use tact::{config::CliArgs, consts::TactPath, extract_text, store::DynSessionStore};
+use tact::{config::CliArgs, consts::TactPath, store::DynSessionStore};
+use tact_host::{TurnOutcome, run_user_turn};
 use tact_protocol::{UpdateReceiver, update_channel};
 
 use crate::{
     headless_log,
     session_bootstrap::{Frontend, Notices, SessionBuild, bootstrap_session, open_session},
     session_lock::SessionLockRegistry,
-    user_message::build_user_message,
 };
 
 pub async fn run_headless(
@@ -139,8 +139,7 @@ async fn run_headless_locked(
     // Restore any prior messages for resumed sessions.
     agent.ensure_session().await?;
 
-    let prompt_message = build_user_message(&prompt, &work_dir).await;
-    let loop_result = agent.agent_loop(Some(prompt_message)).await;
+    let turn_outcome = run_user_turn(&mut agent, &prompt, &work_dir, true).await;
 
     // Stop the pump explicitly. Detaching the observers only drops the agent's
     // own sender; a `background_run` task holds another one for as long as its
@@ -149,13 +148,6 @@ async fn run_headless_locked(
     agent.detach_event_observers();
     let _ = pump_shutdown_tx.send(());
     let _ = pump.await;
-
-    // Report a failed turn as a log line, then still print what the run did.
-    // The stats below are how a caller tells "it never started" from "it spent
-    // twenty minutes and then failed", so they must not be skipped by the `?`.
-    if let Err(error) = &loop_result {
-        eprintln!("[error] {error:#}");
-    }
 
     eprintln!("[session id: {session_id}]");
     eprintln!(
@@ -167,15 +159,15 @@ async fn run_headless_locked(
             .summary()
     );
 
-    loop_result?;
+    let final_text = match turn_outcome {
+        TurnOutcome::Completed(text) => text,
+        TurnOutcome::Cancelled => anyhow::bail!("headless turn cancelled"),
+        TurnOutcome::Failed(kind) => anyhow::bail!("{kind}"),
+    };
 
-    match agent.context().last() {
-        Some(final_content) => {
-            let text = extract_text(&final_content.content);
+    match final_text {
+        Some(text) => {
             if text.trim().is_empty() {
-                // The answer is what a caller (CI, a script) consumes. Saying
-                // so here is the difference between an empty stdout that looks
-                // like a bug and one that names its cause.
                 eprintln!("[warn] the final message carried no text; stdout is empty");
             }
             println!("{text}");

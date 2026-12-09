@@ -16,20 +16,19 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures_util::FutureExt;
 use tact_agent_api::{
-    AgentState, CompactionOutcome, MessageOrigin, ModelCallOptions, ModelCapabilities,
-    ReasoningEffort, RunId, RunInput, RunStop, SessionRef,
+    AgentMessage, AgentRole, AgentState, CompactionOutcome, ContextView, MessageOrigin,
+    ModelCallOptions, ModelCapabilities, ReasoningEffort, RunId, RunInput, RunStop, SessionRef,
 };
 use tact_agent_core::KernelError;
 use tact_llm::{
-    LlmProvider, Message, MessageKind, OpenAiReasoningEffort, ProviderConversationState,
-    ProviderInfo, ProviderKind, Role,
+    LlmProvider, Message, MessageKind, ProviderConversationState, ProviderInfo, ProviderKind,
 };
 use tact_protocol::{AgentUpdate, UpdateSender, UpdateSink};
 
 use crate::{
     ToolSpec,
     cancel::CancelController,
-    compact::{CompactState, CompactTrigger, approx_text_tokens},
+    compact::{CompactState, CompactTrigger},
     config::{self, AgentSettings},
     hook::{
         Hook, HookContextChunk, HookControl, HookTypes, InterruptFn, NotificationFn,
@@ -45,9 +44,8 @@ use crate::{
         activation_view::{ModelIdentity, SessionIdentity, TactActivationView},
         compaction_adapter::TactCompactor,
         composition::{TactKernelComposition, TactKernelConfig},
-        facade_state::{
-            FacadeActivationState, FacadeReceiptTracker, FacadeReceipts, FacadeSidecar,
-        },
+        context_adapter::SessionStartState,
+        facade_state::{FacadeReceiptTracker, FacadeReceipts},
         model_adapter::ActiveModelSnapshot,
         permission_authority::PermissionAuthority,
         prompt_adapter::{PromptCaches, SystemPromptAssembler},
@@ -59,225 +57,19 @@ use crate::{
     tool::{GoalYieldReason, ToolContext, ToolRouter},
 };
 
-use crate::compact::estimate_context_tokens;
-#[cfg(test)]
-use crate::compact::should_auto_compact;
-use crate::{
-    memory::MEMORY_GUIDANCE,
-    prompt::{SystemPrompt, responses_prompt_template},
-};
-
-pub(crate) const COMPACT_SUMMARY_MAX_TOKENS: u32 = 2_000;
-pub(crate) const COMPACT_SUMMARY_OUTPUT_PERCENT: usize = 20;
-pub(crate) const COMPACT_SUMMARY_HEADROOM_PERCENT: usize = 10;
-#[cfg(test)]
-const RESPONSES_AUTO_COMPACT_THRESHOLD_PERCENT: usize = 80;
-pub(crate) const COMPACT_SUMMARY_INSTRUCTIONS: &str = "Summarize this coding-agent conversation so another agent can continue the work.\n\
-The conversation appears below as a JSON array of messages; tool results and attachments may be elided or truncated. Ground the summary only in that content and do not invent details.\n\
-Preserve:\n\
-1. The current goal and what has been accomplished\n\
-2. Important findings, decisions, and architectural insights\n\
-3. Files read or changed, with key code structures (types, signatures, APIs)\n\
-4. Remaining work and next steps\n\
-5. User constraints and preferences\n\
-6. Any errors encountered and their causes\n\
-Output a compact, structured handoff. Keep exact file paths, function names, type signatures, commands, and error text when they matter for continuing; never paraphrase identifiers.";
-
-/// The effort a provider reasons at **by server default** when the request
-/// omits `reasoning_effort`.
-///
-/// DeepSeek and Kimi K3 default thinking ON + effort high server-side and count
-/// reasoning tokens inside the same `max_tokens` envelope as the text, so a
-/// summary request that omits effort still needs the high bucket as headroom.
-/// Every other provider defaults to no thinking at the level this client
-/// models, so it needs none.
-pub(crate) fn compact_summary_server_default_effort(
-    provider_kind: &ProviderKind,
-) -> Option<OpenAiReasoningEffort> {
-    match provider_kind {
-        ProviderKind::DeepSeek | ProviderKind::Kimi => Some(OpenAiReasoningEffort::High),
-        _ => None,
-    }
-}
-
-/// Ceiling for the summarizer's wire `max_tokens` on a given window.
-///
-/// The envelope may never eat the room the fixed instructions need, so a small
-/// window still yields a constructible summary request instead of a hard
-/// "window too small" bail.
-pub(crate) fn compact_summary_envelope_ceiling(model_context_window: usize) -> u32 {
-    if model_context_window == 0 {
-        return u32::MAX;
-    }
-    let headroom = model_context_window
-        .saturating_mul(COMPACT_SUMMARY_HEADROOM_PERCENT)
-        .div_ceil(100);
-    u32::try_from(
-        model_context_window
-            .saturating_sub(headroom)
-            .saturating_sub(approx_text_tokens(COMPACT_SUMMARY_INSTRUCTIONS)),
-    )
-    .unwrap_or(u32::MAX)
-}
-
-/// The effort a provider really runs at when it is handed `effort`.
-///
-/// Only DeepSeek documents a compatibility fold
-/// (`api-docs.deepseek.com/guides/thinking_mode`): `minimal`→`low`,
-/// `medium`/`xhigh`→`high`, `max`→`max`, and `none` disables thinking. Tact
-/// forwards the configured value verbatim — the provider accepts it — so every
-/// *derived* budget has to be sized from what the provider will actually do:
-/// otherwise `reasoning_effort = "medium"` on DeepSeek reserves the medium
-/// bucket while the model reasons at high, and the envelope starves. Kimi's
-/// table (`low`/`high`/`max`) needs no fold; no other kind documents one.
-pub(crate) fn effort_after_provider_fold(
-    provider_kind: &ProviderKind,
-    effort: OpenAiReasoningEffort,
-) -> OpenAiReasoningEffort {
-    match provider_kind {
-        ProviderKind::DeepSeek => match effort {
-            OpenAiReasoningEffort::Minimal => OpenAiReasoningEffort::Low,
-            OpenAiReasoningEffort::Medium | OpenAiReasoningEffort::Xhigh => {
-                OpenAiReasoningEffort::High
-            }
-            other => other,
-        },
-        _ => effort,
-    }
-}
-
-/// Initial reasoning reserve, in tokens, for an explicit effort tier.
-///
-/// Compaction uses a fixed token bucket per effort rather than a percentage of
-/// the summary text budget: the text budget is capped at 2,000 tokens, so a
-/// percentage would scale the reasoning headroom down with it even though an
-/// effort tier names an absolute thinking allowance, not a fraction of the
-/// output.
-pub(crate) fn compact_effort_reserve_tokens(effort: OpenAiReasoningEffort) -> u32 {
-    match effort {
-        OpenAiReasoningEffort::None => 0,
-        OpenAiReasoningEffort::Minimal | OpenAiReasoningEffort::Low => 2_000,
-        OpenAiReasoningEffort::Medium => 4_000,
-        OpenAiReasoningEffort::High => 8_000,
-        OpenAiReasoningEffort::Xhigh | OpenAiReasoningEffort::Max => 16_000,
-    }
-}
-
-/// Reasoning effort for a compaction-summary ladder stage.
-///
-/// Stage 0 inherits the session's live effort (the summary request never
-/// enables Claude-style thinking). From stage 1 on, thinking is minimized where
-/// the provider allows it: DeepSeek and Kimi K3 forward `low`, while an OpenAI
-/// reasoning model — one with a configured effort — sends `none`. Providers
-/// whose thinking is already off (Anthropic, unknown) keep omitting the field.
-///
-/// DeepSeek *can* be switched off outright (`reasoning.effort = "none"` on the
-/// Responses format, `thinking.type = "disabled"` on chat), but the summarizer
-/// deliberately stops at `low`: the identifier-level detail in a handoff is
-/// produced inside that thinking, and the continuation stage only has to finish
-/// a draft (measured: 649 reasoning + ~465 text tokens of a 2,000-token
-/// envelope).
-pub(crate) fn compact_summary_effort(
-    provider_kind: &ProviderKind,
-    session_effort: Option<OpenAiReasoningEffort>,
-    stage: u32,
-) -> Option<OpenAiReasoningEffort> {
-    if stage == 0 {
-        return session_effort;
-    }
-    match provider_kind {
-        ProviderKind::DeepSeek | ProviderKind::Kimi => Some(OpenAiReasoningEffort::Low),
-        ProviderKind::OpenAi => session_effort.map(|_| OpenAiReasoningEffort::None),
-        ProviderKind::Anthropic | ProviderKind::Custom(_) => None,
-    }
-}
-
-/// Next reasoning reserve for an adaptive compaction attempt.
-///
-/// The three signals are used as floor / target / cap rather than a plain
-/// minimum — a minimum can shrink the envelope or leave the text starved:
-/// - floor: the largest of the previous reserve, the effort-implied reserve and
-///   a minimum headroom (a quarter of the text budget), so the reserve never
-///   shrinks after a truncation and never collapses to zero;
-/// - target: the reasoning the model actually spent plus 25% headroom; when no
-///   reasoning tokens are reported the summary text itself overran, so the
-///   current room is doubled instead;
-/// - cap: at most double the current room (the caller additionally caps by the
-///   context window).
-pub(crate) fn next_compaction_reserve(
-    effort_implied: u32,
-    text_budget: u32,
-    prev_reserve: u32,
-    observed_think: usize,
-) -> u32 {
-    let floor = prev_reserve.max(effort_implied).max(text_budget / 4);
-    let cap = floor.saturating_mul(2);
-    let observed = u32::try_from(observed_think).unwrap_or(u32::MAX);
-    let target = if observed == 0 {
-        floor.saturating_mul(2)
-    } else {
-        observed.saturating_add(observed / 4)
+fn agent_message_to_llm(message: &AgentMessage) -> Message {
+    let mut restored = tact_llm::neutral::llm_message(message);
+    restored.kind = match &message.origin {
+        MessageOrigin::CompactionSummary => MessageKind::Summary,
+        MessageOrigin::InjectedContext { .. } => MessageKind::HookContext,
+        MessageOrigin::GoalContext => MessageKind::GoalContext,
+        MessageOrigin::User
+        | MessageOrigin::Assistant
+        | MessageOrigin::ToolResult
+        | MessageOrigin::SubagentResult
+        | MessageOrigin::Continuation => MessageKind::Normal,
     };
-    target.clamp(floor, cap)
-}
-
-struct FacadeStateGuard<'a> {
-    agent: &'a mut Agent,
-    activation: Option<FacadeActivationState>,
-    receipts: Arc<FacadeReceiptTracker>,
-}
-
-impl<'a> FacadeStateGuard<'a> {
-    fn take(agent: &'a mut Agent, receipts: Arc<FacadeReceiptTracker>) -> Self {
-        let activation = agent.take_facade_state();
-        Self {
-            agent,
-            activation: Some(activation),
-            receipts,
-        }
-    }
-
-    fn state_mut(&mut self) -> &mut AgentState {
-        &mut self
-            .activation
-            .as_mut()
-            .expect("facade activation state is present until restore")
-            .state
-    }
-
-    fn finish_activation(
-        &mut self,
-        session_start_pending: bool,
-        session_start_source: SessionStartSource,
-        pending_session_context: Vec<HookContextChunk>,
-        compact_state: crate::compact::CompactState,
-        prompt_caches: PromptCaches,
-    ) {
-        let activation = self
-            .activation
-            .as_mut()
-            .expect("facade activation state is present until restore");
-        activation.sidecar.session_start_hooks_pending = session_start_pending;
-        activation.sidecar.session_start_source = session_start_source;
-        activation.sidecar.pending_session_context = pending_session_context;
-        activation.sidecar.compact_state = compact_state;
-        activation.sidecar.cached_dir_snapshot = prompt_caches.directory_snapshot;
-        activation.sidecar.cached_agents_md = prompt_caches.agents_md;
-        activation.sidecar.apply_receipts(self.receipts.snapshot());
-    }
-
-    fn restore(&mut self) {
-        if let Some(mut activation) = self.activation.take() {
-            activation.sidecar.apply_receipts(self.receipts.snapshot());
-            self.agent.restore_facade_state(activation);
-        }
-    }
-}
-
-impl Drop for FacadeStateGuard<'_> {
-    fn drop(&mut self) {
-        self.restore();
-    }
+    restored
 }
 
 /// Prompt text appended (to the system prompt, for this request only) on the
@@ -309,23 +101,13 @@ fn new_run_id() -> RunId {
 /// state, the permission manager, and an optional TUI update channel.
 pub struct AgentRuntime {
     pub client: LlmProvider,
-    pub(crate) context: Vec<Message>,
+    /// Canonical provider-neutral kernel state (transcript, provider cursor,
+    /// session ref, total turns, and last token total).
+    pub(crate) state: AgentState,
     pub compact_state: CompactState,
     pub recovery_state: RecoveryState,
-    pub(crate) permission_manager: PermissionAuthority,
-    /// The sensitive-path guard, derived from the permission settings at
-    /// construction and inherited by subagents through the same snapshot that
-    /// carries the permission context. Evaluated **before** modes, hooks and
-    /// rules, so nothing can reach a credential file.
-    pub security: crate::security::sensitive::Scanner,
-    pub(crate) stats: Arc<RwLock<SessionStats>>,
-    /// Where this agent's updates go: the answering frontend, if any, plus
-    /// any read-only observers.
-    pub(crate) events: UpdateSink,
     pub(crate) cancel_flag: Arc<CancelController>,
     pub session_store: Option<DynSessionStore>,
-    /// Set together with [`Self::session_store`] via [`Agent::with_session`] at startup.
-    pub(crate) session_id: Option<String>,
     /// DB row id of the first message persisted for the current LLM-call window.
     pub first_message_db_id: i64,
     /// DB row id of the last message persisted for the current LLM-call window.
@@ -338,63 +120,20 @@ pub struct AgentRuntime {
     pub cached_dir_snapshot: Option<String>,
     /// Cached `AGENTS.md` assembly (once per session) for a stable prompt prefix.
     pub cached_agents_md: Option<String>,
-    /// Total tokens from the most recent LLM usage report (`0` = none yet).
-    pub last_token_total: u32,
-    /// Provider-specific conversation state (currently only the OpenAI
-    /// Responses protocol baseline). Loaded in [`Agent::ensure_session`],
-    /// committed after every LLM response, and passed into every LLM call.
-    pub provider_state: Option<ProviderConversationState>,
     /// Goal-yield reason returned by the most recent tool dispatch, if this
     /// activation must return control to the Runner for user input.
     pub goal_yield_reason: Option<GoalYieldReason>,
-    /// Results from background subagents that finished while the parent was
-    /// mid-turn. Drained before the next LLM call and re-injected as a
-    /// synthetic `<subagent-finished>` user message. `Arc<Mutex<VecDeque>>`
-    /// so detached child tasks can push into it via the stamped
-    /// `ToolContext.subagent_results` handle.
-    pub(crate) pending_subagent_results: Arc<Mutex<VecDeque<SubagentResult>>>,
-    /// Context collected by `SessionStart` hooks (plugin `additionalContext`),
-    /// drained once by `Agent::inject_pending_session_context` before the
-    /// first turn and recorded as synthetic `<hook-context>` user messages.
-    ///
-    /// Held here rather than pushed at dispatch time because
-    /// [`Agent::ensure_session`] loads history only into an *empty* context —
-    /// injecting during `dispatch_session_start_hooks` (which runs before the
-    /// session is ensured) would suppress the history restore entirely.
     /// Context collected by [`Self::dispatch_session_start_hooks`], drained
     /// once by `Agent::inject_pending_session_context` before the first turn.
     pub pending_session_context: Vec<HookContextChunk>,
     /// Whether the `Interrupt` hooks have run for this turn.
-    ///
-    /// Cancellation is observed at several points in the loop; the hooks are
-    /// observational, so running them once per turn is what a plugin expects.
     pub interrupt_hooks_fired: bool,
     /// Whether the `SessionStart` hooks still have to run.
-    ///
-    /// Startup no longer calls them: a plugin hook can take seconds (the
-    /// reference `basic-memory` one takes ~8s warm) and would otherwise delay
-    /// the first frame. [`Agent::agent_loop`] dispatches them on the first turn
-    /// instead, which is still early enough — the context it collects is
-    /// recorded before that turn's user message.
     pub session_start_hooks_pending: bool,
     /// What the `SessionStart` hooks are told they are running for; see
     /// [`SessionStartSource`]. Set to `Resume` when history is restored and to
     /// `Compact` after a compaction re-queues the hooks.
     pub session_start_source: SessionStartSource,
-    /// Context collected by `PreToolUse` / `PostToolUse` hooks during a turn.
-    ///
-    /// `Arc<Mutex<…>>` because those hooks receive only `&Agent`; the agent loop
-    /// drains it before building the next request, so the model reads the
-    /// context alongside the tool call it annotates. Same shape as
-    /// [`Self::pending_subagent_results`].
-    pub pending_hook_context: Arc<Mutex<VecDeque<HookContextChunk>>>,
-    /// Hands out the ids that tie a hook's progress line to its completion.
-    ///
-    /// Atomic because the `SessionStart` hooks run concurrently and each only
-    /// ever sees `&Agent`; a plain counter would need a lock to be shared, and
-    /// the ids have to be unique across those parallel runs or one hook's
-    /// "finished" would rewrite another's line.
-    pub hook_status_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// How the agent builds its system prompt.
@@ -421,8 +160,6 @@ pub struct Agent {
     /// Optional cap on nested agent-loop turns (set by `spawn_subagent`'s
     /// `max_turns` input to prevent runaway subagents). `None` = unbounded.
     pub max_turns: Option<u32>,
-    /// Number of LLM turns completed in the current agent loop.
-    pub turns_taken: u32,
     /// Set when the loop stopped because it hit [`Self::max_turns`].
     ///
     /// Recorded where it happens instead of being re-derived as
@@ -453,7 +190,7 @@ impl Agent {
     /// context, so an empty queue means a previous turn already delivered the
     /// summary and the extra turn would have nothing to review.
     pub fn has_pending_subagent_results(&self) -> bool {
-        self.runtime
+        self.shared_services
             .pending_subagent_results
             .lock()
             .map(|queue| !queue.is_empty())
@@ -490,10 +227,6 @@ impl Agent {
         let provider_kind = None;
         let cancel_flag = Arc::new(CancelController::new());
         tool_context.cancel_flag = cancel_flag.clone();
-        // Derived here rather than passed in, so every construction site — the
-        // TUI, headless, and a subagent built from a permission snapshot —
-        // inherits the same guard without a second parameter to thread.
-        let security = permission_manager.scanner();
         let permission_manager = PermissionAuthority::new(permission_manager);
         let stats = Arc::new(RwLock::new(SessionStats::default()));
         let events = UpdateSink::default();
@@ -522,30 +255,23 @@ impl Agent {
             runtime: AgentRuntime {
                 interrupt_hooks_fired: false,
                 client,
-                context: Vec::new(),
+                state: AgentState {
+                    initialized: true,
+                    ..AgentState::default()
+                },
                 compact_state: CompactState::default(),
                 recovery_state: RecoveryState::default(),
-                permission_manager,
-                security,
-                stats,
-                events,
                 cancel_flag,
                 session_store: None,
-                session_id: None,
                 first_message_db_id: 0,
                 last_message_db_id: 0,
                 llm_call_last_message_id: 0,
                 cached_dir_snapshot: None,
                 cached_agents_md: None,
-                last_token_total: 0,
-                provider_state: None,
                 goal_yield_reason: None,
-                pending_subagent_results,
                 pending_session_context: Vec::new(),
                 session_start_hooks_pending: true,
                 session_start_source: SessionStartSource::Startup,
-                pending_hook_context,
-                hook_status_seq,
             },
             tool_context,
             tools,
@@ -554,7 +280,6 @@ impl Agent {
             system_prompt,
             tool_use_counter: 0,
             max_turns: None,
-            turns_taken: 0,
             max_turns_reached: false,
             shared_services,
             #[cfg(any(test, feature = "test-support"))]
@@ -697,85 +422,8 @@ impl Agent {
         self.agent_settings.model_context_window
     }
 
-    /// The best available estimate of what the context window currently holds.
-    ///
-    /// Prefers the provider-reported total — it is the real wire figure and the
-    /// only one that survives native compaction — and falls back to the
-    /// serialized-context estimate before the first response of a session.
-    /// Returns 0 when neither is available, which callers must read as
-    /// "unknown" rather than "empty".
-    fn current_context_tokens(&self) -> usize {
-        if self.runtime.last_token_total > 0 {
-            return self.runtime.last_token_total as usize;
-        }
-        estimate_context_tokens(&self.runtime.context)
-    }
-
-    /// The subagent advisory for this task, when the window is filling up.
-    ///
-    /// Computed once per task, at the moment the system prompt is built: the
-    /// prompt is intentionally a per-task snapshot so the prefix KV-cache holds
-    /// across turns, so this cannot track the window mid-task. That is
-    /// acceptable because it is the *start* of a task that decides how the work
-    /// gets split, and because auto-compaction resets the pressure inside a
-    /// long task anyway.
-    ///
-    /// Requires `spawn_subagent` to actually be offered: the text tells the
-    /// model to reach for that tool, so without it the line would be advice the
-    /// model cannot take — and a prompt that names a nonexistent tool teaches
-    /// the model to distrust the prompt. Today the main toolset always registers
-    /// it; the guard is here so a future gate (a restricted toolset, a config
-    /// switch) cannot leave the two out of step.
-    fn context_advisory(&self) -> Option<String> {
-        if !self.has_tool("spawn_subagent") {
-            return None;
-        }
-        crate::compact::context_pressure_advisory(
-            self.current_context_tokens(),
-            self.model_context_window(),
-        )
-        .then(crate::compact::subagent_advisory)
-    }
-
     fn max_tokens(&self) -> u32 {
         self.agent_settings.max_tokens
-    }
-
-    /// Whether the auto-compact trigger should fire before the next LLM call.
-    ///
-    /// For OpenAI Responses the provider-reported usage reflects the actual
-    /// wire input size (the compacted protocol baseline), so it is the only
-    /// authoritative trigger: native compaction resets the wire baseline
-    /// without shrinking the logical context, so the logical-context estimate
-    /// must never drive client-side auto compaction (it would re-fire on an
-    /// already-compacted context forever). Other providers keep the existing
-    /// estimate-based trigger.
-    #[cfg(test)]
-    fn auto_compact_due(&self, incoming_tokens: usize) -> bool {
-        if self.is_openai_responses() {
-            // Usage-only trigger: no usage yet means there is nothing to
-            // compact; a max_tokens-dominated fallback must not fire, because
-            // it would loop on small windows where max_tokens alone crosses
-            // the threshold.
-            if self.model_context_window() == 0 || self.runtime.last_token_total == 0 {
-                return false;
-            }
-            let threshold = self
-                .model_context_window()
-                .saturating_mul(RESPONSES_AUTO_COMPACT_THRESHOLD_PERCENT)
-                .div_ceil(100);
-            let projected = (self.runtime.last_token_total as usize)
-                .saturating_add(incoming_tokens)
-                .saturating_add(self.max_tokens() as usize);
-            return projected >= threshold;
-        }
-        should_auto_compact(
-            self.runtime.last_token_total,
-            self.model_context_window(),
-            estimate_context_tokens(&self.runtime.context),
-            incoming_tokens,
-            self.max_tokens() as usize,
-        )
     }
 
     /// If thinking budget is active (>0) and `max_tokens` is not strictly larger,
@@ -877,7 +525,7 @@ impl Agent {
 
     /// The sink for this agent's UI and observer updates.
     pub fn events(&self) -> &UpdateSink {
-        &self.runtime.events
+        self.shared_services.updates()
     }
 
     /// Facts about the provider this agent calls, when the stable provider is
@@ -895,31 +543,75 @@ impl Agent {
 
     /// The current persisted session id, when this agent has a session store.
     pub fn session_id(&self) -> Option<&str> {
-        self.runtime.session_id.as_deref()
+        self.runtime.state.session.as_ref().map(SessionRef::as_str)
     }
 
-    /// Read-only access to the current transcript.
-    pub fn context(&self) -> &[Message] {
-        &self.runtime.context
+    /// Number of model turns completed across activations on this session.
+    pub fn turns_taken(&self) -> u32 {
+        self.runtime.state.total_turns
+    }
+
+    /// Override `turns_taken` for integration-test setup.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_turns_taken_for_test(&mut self, turns: u32) {
+        self.runtime.state.total_turns = turns;
+    }
+
+    /// Canonical provider-neutral transcript owned by the session state.
+    pub fn transcript(&self) -> &[AgentMessage] {
+        &self.runtime.state.transcript
+    }
+
+    /// Read-only projection of the current transcript in provider message shape.
+    pub fn context(&self) -> Vec<Message> {
+        self.runtime
+            .state
+            .transcript
+            .iter()
+            .map(agent_message_to_llm)
+            .collect()
+    }
+
+    /// Decoded provider conversation cursor, when present.
+    pub fn provider_state(&self) -> Option<ProviderConversationState> {
+        self.runtime.state.cursor.as_ref().map(|cursor| {
+            tact_llm::neutral::provider_state(cursor).unwrap_or_else(|error| {
+                panic!("kernel holds a provider cursor Tact cannot decode: {error}")
+            })
+        })
+    }
+
+    /// Replace the provider conversation cursor for integration-test setup.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_provider_state_for_test(&mut self, state: Option<ProviderConversationState>) {
+        self.runtime.state.cursor = state.as_ref().map(tact_llm::neutral::model_cursor);
     }
 
     /// Replace the transcript for integration-test setup.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn replace_context_for_test(&mut self, context: Vec<Message>) {
-        self.runtime.context = context;
+        self.runtime.state.transcript = context
+            .iter()
+            .map(tact_llm::neutral::agent_message)
+            .collect();
     }
 
     /// Append one transcript message for integration-test setup.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn push_context_for_test(&mut self, message: Message) {
-        self.runtime.context.push(message);
+        self.runtime
+            .state
+            .transcript
+            .push(tact_llm::neutral::agent_message(&message));
     }
 
     /// Shared session statistics for read-only frontends.
     pub fn stats(&self) -> Arc<RwLock<SessionStats>> {
-        self.runtime.stats.clone()
+        self.shared_services.stats.clone()
     }
 
     /// Read-only access to the session cancellation authority.
@@ -942,7 +634,7 @@ impl Agent {
 
     /// Change the live permission policy without exposing the manager itself.
     pub fn set_permission_mode(&mut self, mode: crate::permission::PermissionMode) {
-        self.runtime.permission_manager.set_mode(mode);
+        self.shared_services.permissions.set_mode(mode);
     }
 
     /// A cloneable handle to the live permission authority.
@@ -951,12 +643,17 @@ impl Agent {
     /// the mode must still change mid-turn: the gate reads it on every call, so
     /// a mode set here applies to the next tool the running turn dispatches.
     pub fn permission_handle(&self) -> PermissionAuthority {
-        self.runtime.permission_manager.clone()
+        self.shared_services.permissions.clone()
     }
 
     /// Shared background-subagent result queue for detached child tasks.
     pub fn pending_subagent_results(&self) -> Arc<Mutex<VecDeque<SubagentResult>>> {
-        self.runtime.pending_subagent_results.clone()
+        self.shared_services.pending_subagent_results.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_hook_context(&self) -> &Arc<Mutex<VecDeque<HookContextChunk>>> {
+        &self.shared_services.pending_hook_context
     }
 
     /// Starts a fresh user-committed activation.
@@ -1011,12 +708,11 @@ impl Agent {
     /// [`Self::with_event_observer`] instead.
     pub fn with_ui_channel(mut self, tx: impl Into<UpdateSender>) -> Self {
         let tx = tx.into();
-        self.runtime.events = UpdateSink::for_ui(tx.clone());
-        self.shared_services
-            .set_updates(self.runtime.events.clone());
+        let events = UpdateSink::for_ui(tx);
+        self.shared_services.set_updates(events.clone());
         // Keep tool_context in sync so ToolProgress / tool helpers use the same
         // sink (critical for tagged subagent traffic).
-        self.tool_context.events = self.runtime.events.clone();
+        self.tool_context.events = events;
         self
     }
 
@@ -1028,10 +724,9 @@ impl Agent {
     /// permission path is therefore untouched: the sink carries no `ui`
     /// channel, so every check takes the non-interactive branch.
     pub fn with_event_observer(mut self, tx: impl Into<UpdateSender>) -> Self {
-        self.runtime.events = UpdateSink::observing(tx.into());
-        self.shared_services
-            .set_updates(self.runtime.events.clone());
-        self.tool_context.events = self.runtime.events.clone();
+        let events = UpdateSink::observing(tx.into());
+        self.shared_services.set_updates(events.clone());
+        self.tool_context.events = events;
         self
     }
 
@@ -1040,10 +735,9 @@ impl Agent {
     /// The subagent path uses this to give a child the parent's destinations
     /// without handing it the parent's permission-prompt claim.
     pub fn with_observed_events(mut self, events: UpdateSink) -> Self {
-        self.runtime.events = events.observers_only();
-        self.shared_services
-            .set_updates(self.runtime.events.clone());
-        self.tool_context.events = self.runtime.events.clone();
+        let events = events.observers_only();
+        self.shared_services.set_updates(events.clone());
+        self.tool_context.events = events;
         self
     }
 
@@ -1053,14 +747,13 @@ impl Agent {
     /// drain and return: the pump waits on the channel closing, and the agent
     /// itself would otherwise keep the sender alive until it is dropped.
     pub fn detach_event_observers(&mut self) {
-        let ui = self.runtime.events.ui().cloned();
-        self.runtime.events = match ui {
+        let ui = self.shared_services.updates().ui().cloned();
+        let events = match ui {
             Some(tx) => UpdateSink::for_ui(tx),
             None => UpdateSink::default(),
         };
-        self.shared_services
-            .set_updates(self.runtime.events.clone());
-        self.tool_context.events = self.runtime.events.clone();
+        self.shared_services.set_updates(events.clone());
+        self.tool_context.events = events;
     }
 
     /// Attach a session store with a fully initialized session id.
@@ -1072,7 +765,7 @@ impl Agent {
         self.tool_context.session_id = Some(session_id.clone());
         self.tool_context.session_store = Some(store.clone());
         self.runtime.session_store = Some(store);
-        self.runtime.session_id = Some(session_id);
+        self.runtime.state.session = Some(SessionRef::new(session_id));
         self
     }
 
@@ -1087,20 +780,19 @@ impl Agent {
 
     pub(crate) fn activation_view(&self) -> TactActivationView<'_> {
         let session = SessionIdentity {
-            id: self.runtime.session_id.clone(),
+            id: self.session_id().map(str::to_string),
         };
         let model = ModelIdentity {
             name: self.agent_settings.model.clone(),
         };
-        let remaining_turns = self
-            .max_turns
-            .map(|max| max.saturating_sub(self.turns_taken));
+        let turns_taken = self.turns_taken();
+        let remaining_turns = self.max_turns.map(|max| max.saturating_sub(turns_taken));
         TactActivationView::new(
             &self.shared_services,
-            Some(&self.runtime.context),
+            Some(&self.runtime.state.transcript),
             session,
             model,
-            self.turns_taken,
+            turns_taken,
             remaining_turns,
             self.runtime.session_start_source,
         )
@@ -1112,36 +804,35 @@ impl Agent {
     /// this does not allocate a new id.
     pub async fn ensure_session(&mut self) -> Result<String> {
         let Some(store) = self.runtime.session_store.as_ref() else {
-            return Ok(self.runtime.session_id.clone().unwrap_or_default());
+            return Ok(self.session_id().unwrap_or_default().to_string());
         };
 
         let session_id = self
-            .runtime
-            .session_id
-            .clone()
+            .session_id()
+            .map(str::to_string)
             .context("session_id must be set via with_session before ensure_session")?;
 
         // Idempotent: startup normally created the row already.
         let root_dir = self.tool_context.work_dir.display().to_string();
         store.ensure_session_row(&session_id, &root_dir, "").await?;
 
-        if self.runtime.context.is_empty() {
-            let history = store.load_session(&session_id).await?;
+        if self.runtime.state.transcript.is_empty() {
+            let history = store.load_agent_session(&session_id).await?;
             if !history.is_empty() {
                 // Restoring history makes this a resume, not a fresh start —
                 // the distinction a plugin's `startup|resume` matcher is for.
                 self.runtime.session_start_source = SessionStartSource::Resume;
             }
-            self.runtime.context = history;
+            self.runtime.state.transcript = history;
         }
 
-        if self.runtime.provider_state.is_none() {
+        if self.runtime.state.cursor.is_none() {
             let state = store.load_provider_state(&session_id).await?;
             if let Some(state) = state {
                 // Reject a persisted state bound to another provider, base
                 // URL, or model before any LLM call is allowed.
                 self.validate_provider_state_binding(&state)?;
-                self.runtime.provider_state = Some(state);
+                self.runtime.state.cursor = Some(tact_llm::neutral::model_cursor(&state));
             }
         }
 
@@ -1223,130 +914,22 @@ impl Agent {
         }
     }
 
-    fn take_facade_state(&mut self) -> FacadeActivationState {
-        let original_context = self.runtime.context.clone();
-        let state = AgentState {
-            session: self.runtime.session_id.clone().map(SessionRef::new),
-            transcript: self
-                .runtime
-                .context
-                .drain(..)
-                .map(|message| tact_llm::neutral::agent_message(&message))
-                .collect(),
-            cursor: self
-                .runtime
-                .provider_state
-                .take()
-                .as_ref()
-                .map(tact_llm::neutral::model_cursor),
-            total_turns: std::mem::take(&mut self.turns_taken),
-            last_token_total: Some(std::mem::take(&mut self.runtime.last_token_total)),
-            initialized: true,
-        };
-        let sidecar = FacadeSidecar {
-            first_message_db_id: std::mem::take(&mut self.runtime.first_message_db_id),
-            last_message_db_id: std::mem::take(&mut self.runtime.last_message_db_id),
-            llm_call_last_message_id: std::mem::take(&mut self.runtime.llm_call_last_message_id),
-            compact_state: std::mem::take(&mut self.runtime.compact_state),
-            recovery_state: std::mem::take(&mut self.runtime.recovery_state),
-            goal_yield_reason: self.runtime.goal_yield_reason.take(),
-            max_turns_reached: std::mem::take(&mut self.max_turns_reached),
-            tool_use_counter: std::mem::take(&mut self.tool_use_counter),
-            interrupt_hooks_fired: std::mem::take(&mut self.runtime.interrupt_hooks_fired),
-            session_start_hooks_pending: std::mem::take(
-                &mut self.runtime.session_start_hooks_pending,
-            ),
-            session_start_source: self.runtime.session_start_source,
-            pending_session_context: std::mem::take(&mut self.runtime.pending_session_context),
-            cached_dir_snapshot: self.runtime.cached_dir_snapshot.take(),
-            cached_agents_md: self.runtime.cached_agents_md.take(),
-        };
-        FacadeActivationState {
-            state,
-            sidecar,
-            original_context,
-        }
-    }
-
-    fn restore_facade_state(&mut self, activation: FacadeActivationState) {
-        let FacadeActivationState {
-            state,
-            sidecar,
-            original_context,
-        } = activation;
-        let transcript_unchanged = state.transcript.len() == original_context.len()
-            && state
-                .transcript
-                .iter()
-                .zip(&original_context)
-                .all(|(current, original)| current == &tact_llm::neutral::agent_message(original));
-        let context = if transcript_unchanged {
-            original_context
-        } else {
-            let mut context = Vec::with_capacity(state.transcript.len());
-            for message in &state.transcript {
-                let mut restored = tact_llm::neutral::llm_message(message);
-                restored.kind = match &message.origin {
-                    MessageOrigin::CompactionSummary => MessageKind::Summary,
-                    MessageOrigin::InjectedContext { .. } => MessageKind::HookContext,
-                    MessageOrigin::GoalContext => MessageKind::GoalContext,
-                    MessageOrigin::User
-                    | MessageOrigin::Assistant
-                    | MessageOrigin::ToolResult
-                    | MessageOrigin::SubagentResult
-                    | MessageOrigin::Continuation => MessageKind::Normal,
-                };
-                context.push(restored);
-            }
-            context
-        };
-        let provider_state = state
-            .cursor
-            .as_ref()
-            .map(tact_llm::neutral::provider_state)
-            .transpose()
-            .unwrap_or_else(|error| {
-                panic!("kernel returned a provider cursor Tact cannot restore: {error}")
-            });
-
-        self.runtime.context = context;
-        self.runtime.provider_state = provider_state;
-        self.turns_taken = state.total_turns;
-        self.runtime.last_token_total = state.last_token_total.unwrap_or(0);
-        self.runtime.first_message_db_id = sidecar.first_message_db_id;
-        self.runtime.last_message_db_id = sidecar.last_message_db_id;
-        self.runtime.llm_call_last_message_id = sidecar.llm_call_last_message_id;
-        self.runtime.compact_state = sidecar.compact_state;
-        self.runtime.recovery_state = sidecar.recovery_state;
-        self.runtime.goal_yield_reason = sidecar.goal_yield_reason;
-        self.max_turns_reached = sidecar.max_turns_reached;
-        self.tool_use_counter = sidecar.tool_use_counter;
-        self.runtime.interrupt_hooks_fired = sidecar.interrupt_hooks_fired;
-        self.runtime.session_start_hooks_pending = sidecar.session_start_hooks_pending;
-        self.runtime.session_start_source = sidecar.session_start_source;
-        self.runtime.pending_session_context = sidecar.pending_session_context;
-        self.runtime.cached_dir_snapshot = sidecar.cached_dir_snapshot;
-        self.runtime.cached_agents_md = sidecar.cached_agents_md;
-    }
-
-    /// Preserve the caller's message shorthand across the neutral kernel round-trip.
-    ///
-    /// `AgentMessage` intentionally has no `Text`/`Blocks` shape flag, so a
-    /// newly appended input comes back canonically as one text block. Restore
-    /// the exact input shape after reconciliation; persisted user turns and
-    /// injected context otherwise change wire/JSON shape just by being run.
-    fn restore_input_shape(&mut self, input: &Message) {
-        let neutral_input = tact_llm::neutral::agent_message(input);
-        if let Some(restored) = self
-            .runtime
-            .context
-            .iter_mut()
-            .rev()
-            .find(|message| tact_llm::neutral::agent_message(message) == neutral_input)
-        {
-            restored.content = input.content.clone();
-            restored.kind = input.kind;
-        }
+    fn sync_activation_outputs(
+        &mut self,
+        composition: &TactKernelComposition,
+        receipts: &FacadeReceiptTracker,
+    ) {
+        let receipts = receipts.snapshot();
+        self.runtime.first_message_db_id = receipts.first_message_db_id;
+        self.runtime.last_message_db_id = receipts.last_message_db_id;
+        self.runtime.llm_call_last_message_id = receipts.llm_call_last_message_id;
+        self.runtime.session_start_hooks_pending = composition.session_start_pending();
+        self.runtime.session_start_source = composition.session_start_source();
+        self.runtime.pending_session_context = composition.pending_session_context();
+        self.runtime.compact_state = composition.compact_state();
+        let caches = composition.prompt_caches();
+        self.runtime.cached_dir_snapshot = caches.directory_snapshot;
+        self.runtime.cached_agents_md = caches.agents_md;
     }
 
     fn kernel_prompt_assembler(&self) -> SystemPromptAssembler {
@@ -1374,13 +957,14 @@ impl Agent {
         &self,
         services: Arc<TactSharedServices>,
         prompt: Arc<SystemPromptAssembler>,
+        session_start: Arc<SessionStartState>,
     ) -> TactCompactor {
         let native_compaction =
             self.is_openai_responses() && self.provider_kind() != ProviderKind::DeepSeek;
         TactCompactor::new(
             services,
             prompt,
-            self.runtime.session_id.clone().unwrap_or_default(),
+            self.session_id().unwrap_or_default(),
             ModelIdentity {
                 name: self.agent_settings.model.clone(),
             },
@@ -1389,8 +973,7 @@ impl Agent {
             self.cached_tool_specs.clone(),
             self.provider_kind(),
             native_compaction,
-            self.runtime.session_start_hooks_pending,
-            self.runtime.session_start_source,
+            session_start,
             self.runtime.compact_state.clone(),
             &self.hooks,
         )
@@ -1463,7 +1046,7 @@ impl Agent {
         if let Some(threshold) = info.responses_compact_threshold {
             builder = builder.responses_compact_threshold(threshold);
         }
-        if let Some(session_id) = self.runtime.session_id.as_deref() {
+        if let Some(session_id) = self.session_id() {
             builder = builder.session_id(tact_llm::SessionId::new(session_id).ok()?);
         }
         let provider = builder.build_product().ok()?;
@@ -1474,35 +1057,49 @@ impl Agent {
         })
     }
 
-    fn kernel_composition(&self) -> (TactKernelComposition, String, Arc<FacadeReceiptTracker>) {
-        let model_name = self.agent_settings.model.clone();
-        let session_id = self.runtime.session_id.clone().unwrap_or_default();
-        let updates = self.runtime.events.clone();
-        let services = Arc::new(self.shared_services.clone());
-        let prompt = Arc::new(self.kernel_prompt_assembler());
-        let compactor = Arc::new(self.kernel_compactor(services.clone(), prompt.clone()));
-        let mut tool_context = self.tool_context.clone();
-        tool_context.events = updates.clone();
-        tool_context.cancel_flag = self.runtime.cancel_flag.clone();
-        tool_context.session_id = self.runtime.session_id.clone();
-        tool_context.session_store = self.runtime.session_store.clone();
-        tool_context.permission_snapshot = Some(self.runtime.permission_manager.snapshot());
-        let receipts = FacadeReceiptTracker::new(self.facade_receipts());
-        let model_snapshot = self.active_model_snapshot();
-        if let Some(snapshot) = &model_snapshot {
-            tool_context.vision = snapshot.metadata.supports_vision();
-        }
-        let capabilities = model_snapshot
-            .as_ref()
+    fn model_capabilities(
+        &self,
+        model_snapshot: Option<&ActiveModelSnapshot>,
+    ) -> ModelCapabilities {
+        model_snapshot
             .map(|snapshot| snapshot.metadata.capabilities().clone())
             .unwrap_or_else(|| ModelCapabilities {
-                model: model_name.clone(),
+                model: self.agent_settings.model.clone(),
                 context_window: (self.model_context_window() != 0)
                     .then_some(self.model_context_window()),
                 max_output_tokens: self.max_tokens(),
                 supports_streaming: true,
                 supports_native_compaction: self.native_compaction_available(),
-            });
+            })
+    }
+
+    fn kernel_composition(&self) -> (TactKernelComposition, String, Arc<FacadeReceiptTracker>) {
+        let model_name = self.agent_settings.model.clone();
+        let session_id = self.session_id().unwrap_or_default().to_string();
+        let updates = self.shared_services.updates().clone();
+        let services = Arc::new(self.shared_services.clone());
+        let prompt = Arc::new(self.kernel_prompt_assembler());
+        let session_start = Arc::new(SessionStartState::new(
+            self.runtime.session_start_hooks_pending,
+            self.runtime.session_start_source,
+        ));
+        let compactor = Arc::new(self.kernel_compactor(
+            services.clone(),
+            prompt.clone(),
+            session_start.clone(),
+        ));
+        let mut tool_context = self.tool_context.clone();
+        tool_context.events = updates.clone();
+        tool_context.cancel_flag = self.runtime.cancel_flag.clone();
+        tool_context.session_id = self.session_id().map(str::to_string);
+        tool_context.session_store = self.runtime.session_store.clone();
+        tool_context.permission_snapshot = Some(self.shared_services.permissions.snapshot());
+        let receipts = FacadeReceiptTracker::new(self.facade_receipts());
+        let model_snapshot = self.active_model_snapshot();
+        if let Some(snapshot) = &model_snapshot {
+            tool_context.vision = snapshot.metadata.supports_vision();
+        }
+        let capabilities = self.model_capabilities(model_snapshot.as_ref());
 
         let composition = TactKernelComposition::new(TactKernelConfig {
             provider: self.runtime.client.clone(),
@@ -1510,6 +1107,7 @@ impl Agent {
             model_snapshot,
             prompt,
             compactor,
+            session_start,
             model_options: self.kernel_model_options(),
             model: ModelIdentity { name: model_name },
             session_id: session_id.clone(),
@@ -1521,8 +1119,8 @@ impl Agent {
             tools: self.tools.clone(),
             mcp: self.mcp_router.clone(),
             tool_context,
-            security: self.runtime.permission_manager.security_config(),
-            scanner: self.runtime.security.clone(),
+            security: self.shared_services.permissions.security_config(),
+            scanner: self.shared_services.permissions.scanner(),
             hide_compact: self.is_openai_responses(),
             store: self.runtime.session_store.clone(),
             receipts: receipts.clone(),
@@ -1541,30 +1139,16 @@ impl Agent {
         let activation = self.runtime.cancel_flag.begin_activation();
         let cancel = activation.token();
         let run_id = new_run_id();
-        let mut guard = FacadeStateGuard::take(self, receipts);
-        let unwound = AssertUnwindSafe(async {
-            composition
-                .kernel()
-                .compact(
-                    guard.state_mut(),
-                    &SessionRef::new(session_id),
-                    run_id,
-                    request,
-                    cancel,
-                )
-                .await
-        })
+        let unwound = AssertUnwindSafe(composition.kernel().compact(
+            &mut self.runtime.state,
+            &SessionRef::new(session_id),
+            run_id,
+            request,
+            cancel,
+        ))
         .catch_unwind()
         .await;
-        guard.finish_activation(
-            composition.session_start_pending(),
-            composition.session_start_source(),
-            composition.pending_session_context(),
-            composition.compact_state(),
-            composition.prompt_caches(),
-        );
-        guard.restore();
-        drop(guard);
+        self.sync_activation_outputs(&composition, &receipts);
 
         match unwound {
             Ok(result) => result.map_err(|error| match error {
@@ -1596,27 +1180,14 @@ impl Agent {
             inputs,
             max_total_turns: self.max_turns,
         };
-        let mut guard = FacadeStateGuard::take(self, receipts);
-        let unwound = AssertUnwindSafe(async {
-            composition
-                .kernel()
-                .run(guard.state_mut(), input, cancel)
-                .await
-        })
+        let unwound = AssertUnwindSafe(composition.kernel().run(
+            &mut self.runtime.state,
+            input,
+            cancel,
+        ))
         .catch_unwind()
         .await;
-        guard.finish_activation(
-            composition.session_start_pending(),
-            composition.session_start_source(),
-            composition.pending_session_context(),
-            composition.compact_state(),
-            composition.prompt_caches(),
-        );
-        guard.restore();
-        drop(guard);
-        if let Some(input) = user_turn_message.as_ref() {
-            self.restore_input_shape(input);
-        }
+        self.sync_activation_outputs(&composition, &receipts);
 
         let kernel_result = match unwound {
             Ok(result) => result,
@@ -1938,11 +1509,12 @@ impl Agent {
     #[must_use]
     pub fn last_assistant_message(&self) -> Option<String> {
         self.runtime
-            .context
+            .state
+            .transcript
             .iter()
             .rev()
-            .find(|message| matches!(message.role, Role::Assistant))
-            .map(|message| crate::extract_text(&message.content))
+            .find(|message| message.role == AgentRole::Assistant)
+            .map(AgentMessage::text_content)
             .filter(|text| !text.is_empty())
     }
     /// Returns hooks registered for the given [`HookTypes`] variant.
@@ -1959,14 +1531,6 @@ impl Agent {
             .iter()
             .map(crate::tool::copy_tool_spec)
             .collect()
-    }
-
-    /// Whether a tool by this name is actually offered to the model.
-    ///
-    /// Reads the same cache the request is built from, so guidance that names a
-    /// tool cannot outlive the tool itself.
-    fn has_tool(&self, name: &str) -> bool {
-        self.cached_tool_specs.iter().any(|spec| spec.name == name)
     }
 
     // TODO(compact): summarization input is a crude tail-truncation to 80k
@@ -2001,127 +1565,33 @@ impl Agent {
 
     #[cfg(test)]
     fn build_system_prompt(&mut self) -> Result<String> {
-        self.build_system_prompt_for_preview(true)
+        self.preview_system_prompt(true)
     }
 
-    fn build_system_prompt_for_preview(&mut self, assembled: bool) -> Result<String> {
-        if let AgentSystemPrompt::Static(system_prompt) = &self.system_prompt {
-            return Ok(system_prompt.clone());
-        }
-
-        let workdir = &self.tool_context.work_dir;
-        let mut prompt_builder = SystemPrompt::builder();
-        if matches!(&self.runtime.client, LlmProvider::OpenAiResponses(_)) {
-            prompt_builder.template(responses_prompt_template());
-        }
-        if !assembled {
-            return prompt_builder
-                .role(format!(
-                    "You are a coding agent operating in {}.",
-                    workdir.display()
-                ))
-                .guidelines([
-                    "Try to understand how to complete the task well before completing it.",
-                ])
-                .constraints([
-                    "Think step by step",
-                    "Think before you act; respond with your thoughts before calling tools",
-                    "Do not make up any assumptions, use tools to get the information you need",
-                    "Use the provided tools to interact with the system and accomplish the task",
-                    "If you are stuck, or otherwise cannot complete the task, respond with your thoughts and stop",
-                    "If the task is completed, or otherwise cannot continue, like requiring user feedback, stop.",
-                    "Always end your response with a visible text conclusion; never exit after thinking alone without a text block — even a single-sentence summary of your reasoning result is enough.",
-                    "When editing files, always re-read the file first if its content may have changed since you last read it",
-                    "If a tool result was truncated and you need the details, re-run the relevant tool (e.g., read_file)",
-                    "For small edits to existing files, prefer edit_file over write_file; use write_file only for new files or complete rewrites",
-                ])
-                .build()?
-                .to_prompt()
-                .render()
-                .context("failed to render system prompt");
-        }
-        let memory_enabled = self.agent_settings.memory_enabled;
-        let memory = if memory_enabled {
-            self.load_memory_prompt()?
-        } else {
-            String::new()
-        };
-        let memory_guidance = if memory_enabled {
-            MEMORY_GUIDANCE.trim()
-        } else {
-            ""
-        };
-        // Resolved before the builder chain: the chain holds
-        // `cached_dir_snapshot` mutably, so `&self` is not available inside it.
-        let advisory = self.context_advisory();
-        let prompt = prompt_builder
-            .role(format!(
-                "You are a coding agent operating in {}.",
-                workdir.display()
-            ))
-            .guidelines([
-                "Try to understand how to complete the task well before completing it.",
-            ])
-            .constraints([
-                "Think step by step",
-                "Think before you act; respond with your thoughts before calling tools",
-                "Do not make up any assumptions, use tools to get the information you need",
-                "Use the provided tools to interact with the system and accomplish the task",
-                "If you are stuck, or otherwise cannot complete the task, respond with your thoughts and stop",
-                "If the task is completed, or otherwise cannot continue, like requiring user feedback, stop.",
-                "Always end your response with a visible text conclusion; never exit after thinking alone without a text block — even a single-sentence summary of your reasoning result is enough.",
-                "When editing files, always re-read the file first if its content may have changed since you last read it",
-                "If a tool result was truncated and you need the details, re-run the relevant tool (e.g., read_file)",
-                "For small edits to existing files, prefer edit_file over write_file; use write_file only for new files or complete rewrites",
-            ])
-            .skills_available({
-                let reg = crate::skill::lock_skills(&self.tool_context.skill_registry);
-                if self.agent_settings.skill_body_auto_inject {
-                    reg.describe_available_with_body()
-                } else {
-                    reg.describe_available_bounded(
-                        crate::skill::catalog_budget_chars(self.model_context_window()),
-                        self.agent_settings.skill_description_cap,
-                    )
-                }
-            })
-            .memory(memory)
-            .additional(cached_md_section(&mut self.runtime.cached_agents_md, || {
-                assemble_agents_md_prompt(workdir, &self.agent_settings.instruction_sources)
-            }))
-            .mcp_instructions(self.mcp_router.instructions_block())
-            .dynamic_context(load_dynamic_context(
-                workdir,
-                &mut self.runtime.cached_dir_snapshot,
-                self.agent_settings.snapshot_max_items,
-                &self.agent_settings.model,
-                advisory,
-            ))
-            .memory_guidance(memory_guidance)
-            .build()?;
-
-        prompt
-            .to_prompt()
-            .render()
-            .context("failed to render system prompt")
-    }
-
-    /// Typed read-only preview for desktop readers. `assembled = false` shows
-    /// the static/dynamic source before project context is injected.
+    /// Typed read-only preview for desktop readers and `/view-system-prompt`.
+    /// `assembled = false` shows the base template before project context is injected.
     pub fn preview_system_prompt(&mut self, assembled: bool) -> Result<String> {
-        self.build_system_prompt_for_preview(assembled)
-    }
-
-    /// The injected memory block: the repository's `MEMORY.md` index.
-    ///
-    /// Only the index is injected; topic bodies are fetched on demand with the
-    /// `load_memory` tool. See `crate::memory` for why.
-    fn load_memory_prompt(&self) -> Result<String> {
-        self.tool_context
-            .memory_manager
-            .lock()
-            .map_err(|_| anyhow::anyhow!("memory manager lock poisoned"))
-            .map(|manager| manager.load_memory_index_prompt())
+        let assembler = self.kernel_prompt_assembler();
+        let session = SessionRef::new(self.session_id().unwrap_or_default());
+        let model_snapshot = self.active_model_snapshot();
+        let capabilities = self.model_capabilities(model_snapshot.as_ref());
+        let turns_taken = self.turns_taken();
+        let view = ContextView {
+            session: &session,
+            transcript: &self.runtime.state.transcript,
+            cursor: self.runtime.state.cursor.as_ref(),
+            total_turns: turns_taken,
+            max_total_turns: self.max_turns,
+            last_token_total: self.runtime.state.last_token_total,
+            pending_inputs: &[],
+            capabilities: &capabilities,
+            remaining_turns: self.max_turns.map(|max| max.saturating_sub(turns_taken)),
+        };
+        let rendered = assembler.build_with_mode(&view, assembled)?;
+        let caches = assembler.caches();
+        self.runtime.cached_dir_snapshot = caches.directory_snapshot;
+        self.runtime.cached_agents_md = caches.agents_md;
+        Ok(rendered)
     }
 }
 

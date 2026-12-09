@@ -1,12 +1,11 @@
-use std::{ops::Range, time::Instant};
+use std::time::Instant;
 
 use tact_protocol::{
     StepResult, StepStatus, TokenUsageInfo, ToolOutputBuffer, ToolOutputLine, ToolOutputSpan,
     ToolOutputStream, ToolPresentationInfo,
 };
-use unicode_width::UnicodeWidthStr;
 
-use crate::render::{bar::format_tokens_compact, util::LOG_TOOL_BLOCK_INDENT};
+use crate::render::bar::format_tokens_compact;
 
 use crate::i18n::Messages;
 use crate::widgets::button::ButtonChrome;
@@ -277,23 +276,6 @@ pub fn collapsed_output_hint(msgs: &Messages, total_lines: usize) -> String {
         .replacen("{}", &collapsed_action_text(msgs), 1)
 }
 
-/// Columns of the clickable action hint at the end of a collapsed command's
-/// meta row, measured from the block's own left edge (block indent included).
-///
-/// The action is [`collapsed_action_text`], which is the tail of
-/// [`collapsed_output_hint`], which is itself the tail of the row the cell draws
-/// — so measuring backwards from the row's end lands on the drawn glyphs and
-/// cannot drift from them.
-pub fn collapsed_action_cols(msgs: &Messages, row_text: &str) -> Option<Range<u16>> {
-    let action_width = UnicodeWidthStr::width(collapsed_action_text(msgs).as_str());
-    let end = LOG_TOOL_BLOCK_INDENT as usize + UnicodeWidthStr::width(row_text);
-    if action_width == 0 || end > u16::MAX as usize {
-        return None;
-    }
-    let start = end.checked_sub(action_width)?;
-    Some(start as u16..end as u16)
-}
-
 /// Context-usage segment for a subagent card: `"ctx 9% 45K/500K"`, the same
 /// shape as the main bar's `format_context_meter` (`render::bar`). `None` when
 /// there is no window to measure against (unknown model, or `0` = disabled), so
@@ -440,17 +422,14 @@ pub fn tool_visual_rows(
 
 /// Render-ready output produced by [`ToolWidget`].
 ///
-/// **Nothing here is language-derived.** Every string in this spec is a fact
-/// about the call (tool name, arguments, phase, counts, durations); the locale
-/// is applied where the block is drawn ([`crate::render::cells::tool::ToolCell`])
-/// and where it is hit-tested ([`ToolRenderOutput::hits_collapsed_action`]),
-/// both of which read the *current* [`Messages`].
+/// **Nothing here is language-derived.** Every string is a fact about the call
+/// (tool name, arguments, phase, counts, durations); locale and hit geometry
+/// belong to [`crate::render::cells::tool::ToolCell`], which draws and measures
+/// the same live row.
 ///
-/// Storing a rendered row here instead would freeze the locale of the moment the
+/// Storing a rendered row here would freeze the locale of the moment the
 /// output was built: `/lang` flips the language the cell draws with, so a stored
-/// row would stop describing what is on screen — and the click target measured
-/// from it would drift off the drawn hint (see `book/26_chapter_issue_zh.html`,
-/// 2026-09-14).
+/// row would stop describing what is on screen.
 #[derive(Debug, Clone)]
 pub struct ToolRenderOutput {
     /// Title row text (tool name + arguments); the cell styles it with the live theme.
@@ -569,9 +548,8 @@ impl ToolRenderOutput {
     /// `None` while a tool runs, where the row carries a ticking elapsed time
     /// that only the cell can produce.
     ///
-    /// This is the row the cell draws (both sides go through
-    /// [`build_meta_text`] + [`meta_suffixes`]), so the hit test measures the
-    /// text that is actually on screen — see [`Self::collapsed_action_cols`].
+    /// This is the row the cell draws; collapsed-action geometry is measured by
+    /// `ToolCell::hits` from that same painted row.
     pub fn meta_text(&self, msgs: &Messages) -> Option<String> {
         if matches!(self.phase, ToolPhase::Running) {
             return None;
@@ -611,30 +589,6 @@ impl ToolRenderOutput {
         ));
         Some(text)
     }
-
-    /// Columns of the clickable action hint at the end of a collapsed command's
-    /// meta row ([`TOOL_META_ROW`]), measured from the block's own left edge
-    /// (indent included). `None` for every other block.
-    ///
-    /// Measured from the row the *current* locale produces, because that is the
-    /// row the cell draws: those glyphs are the whole affordance of a card-less
-    /// command, so they have to be the ones on screen.
-    pub fn collapsed_action_cols(&self, msgs: &Messages) -> Option<Range<u16>> {
-        if !self.layout.detail_collapsed {
-            return None;
-        }
-        let text = self.meta_text(msgs)?;
-        collapsed_action_cols(msgs, &text)
-    }
-
-    /// Whether a click at (`row`, `col`) — `col` from the block's own left edge —
-    /// lands on the collapsed command's expand hint.
-    pub fn hits_collapsed_action(&self, row: usize, col: usize, msgs: &Messages) -> bool {
-        row == TOOL_META_ROW
-            && self
-                .collapsed_action_cols(msgs)
-                .is_some_and(|cols| cols.contains(&(col as u16)))
-    }
 }
 
 /// Unified tool invocation renderer.
@@ -643,8 +597,7 @@ impl ToolRenderOutput {
 /// picture: it holds no rendered text, no colors, and no locale, which is why it
 /// takes neither a [`Theme`] nor [`Messages`]. Both are applied where they belong:
 /// [`crate::render::cells::tool::ToolCell`] draws with the live theme and locale,
-/// and the log hit test measures the same live row
-/// ([`ToolRenderOutput::hits_collapsed_action`]).
+/// and its frame-scoped hits are measured from the same layout.
 pub struct ToolWidget {
     tool_name: String,
     arg_summary: String,
@@ -1263,6 +1216,47 @@ fn is_written_argument(arg: &str) -> bool {
 mod tests {
     use super::*;
     use crate::i18n::Language;
+    use crate::render::cells::tool::ToolCell;
+    use crate::render::util::LOG_TOOL_BLOCK_INDENT;
+    use unicode_width::UnicodeWidthStr;
+
+    fn collapsed_action_rect(
+        output: &ToolRenderOutput,
+        msgs: &Messages,
+        width: u16,
+    ) -> Option<ratatui::layout::Rect> {
+        let theme = crate::theme::Theme::from(crate::theme::ThemeName::Retro);
+        let cell = ToolCell::from_borrowed(
+            output,
+            None,
+            ' ',
+            false,
+            theme.accent,
+            theme.bg,
+            theme.fg,
+            theme.muted,
+            theme.success,
+            theme.warning,
+            theme.error,
+            theme.block_border_type(),
+            msgs,
+        );
+        cell.hits(ratatui::layout::Rect::new(0, 0, width, 4), 0)
+            .collapsed_action
+    }
+
+    fn collapsed_action_hit(
+        output: &ToolRenderOutput,
+        msgs: &Messages,
+        row: usize,
+        col: usize,
+    ) -> bool {
+        collapsed_action_rect(output, msgs, 120).is_some_and(|rect| {
+            row == rect.y as usize
+                && col >= rect.x as usize
+                && col < rect.x.saturating_add(rect.width) as usize
+        })
+    }
 
     /// The English string set — what the render path uses while the app is in
     /// its default locale. The widget itself is locale-free, so only the
@@ -1889,12 +1883,8 @@ mod tests {
             output.meta_text(&msgs)
         );
         assert!(
-            output.hits_collapsed_action(
-                TOOL_META_ROW,
-                output.collapsed_action_cols(&msgs).as_ref().unwrap().start as usize,
-                &msgs
-            ),
-            "the hint opens the written content"
+            collapsed_action_rect(&output, &msgs, 120).is_some(),
+            "the cell should expose the hint as a hit"
         );
     }
 
@@ -1939,26 +1929,45 @@ mod tests {
         assert!(meta.contains("Success"), "{meta}");
         assert!(meta.contains("3 lines · [󰜼 Open]"), "{meta}");
 
-        // The target is the button's own glyphs, measured back from the row's end.
+        // The frame cell owns both the draw and hit geometry; pin the button
+        // to the measured tail of this finished meta row.
+        let hit = collapsed_action_rect(&output, &msgs, 120).expect("open hit");
         let action = UnicodeWidthStr::width(collapsed_action_text(&msgs).as_str());
-        let end = LOG_TOOL_BLOCK_INDENT + UnicodeWidthStr::width(meta.as_str()) as u16;
+        let end = hit.x + hit.width;
+        assert_eq!(hit.y as usize, TOOL_META_ROW);
+        assert_eq!(hit.width as usize, action);
         assert_eq!(
-            output.collapsed_action_cols(&msgs),
-            Some(end - action as u16..end)
+            end as usize,
+            LOG_TOOL_BLOCK_INDENT as usize + UnicodeWidthStr::width(meta.as_str())
         );
-        assert!(output.hits_collapsed_action(TOOL_META_ROW, (end - 1) as usize, &msgs));
-        assert!(!output.hits_collapsed_action(TOOL_META_ROW, end as usize, &msgs));
-
-        // The parameter row is inert, and so is the rest of the meta row: the
-        // success mark, the duration and the line count are not the gesture.
-        assert_eq!(output.title_raw, "$ Bash  echo hi");
-        assert!(!output.hits_collapsed_action(0, LOG_TOOL_BLOCK_INDENT as usize, &msgs));
-        assert!(!output.hits_collapsed_action(
+        assert!(collapsed_action_hit(
+            &output,
+            &msgs,
             TOOL_META_ROW,
-            LOG_TOOL_BLOCK_INDENT as usize,
-            &msgs
+            (end - 1) as usize
         ));
-        assert!(!output.hits_collapsed_action(2, (end - 1) as usize, &msgs));
+        assert!(!collapsed_action_hit(
+            &output,
+            &msgs,
+            TOOL_META_ROW,
+            end as usize
+        ));
+
+        // The parameter row is inert, and so is the rest of the meta row.
+        assert_eq!(output.title_raw, "$ Bash  echo hi");
+        assert!(!collapsed_action_hit(
+            &output,
+            &msgs,
+            0,
+            LOG_TOOL_BLOCK_INDENT as usize
+        ));
+        assert!(!collapsed_action_hit(
+            &output,
+            &msgs,
+            TOOL_META_ROW,
+            LOG_TOOL_BLOCK_INDENT as usize
+        ));
+        assert!(!collapsed_action_hit(&output, &msgs, 2, (end - 1) as usize));
     }
 
     /// A collapsed hint is only measurable because the action's glyphs are its
@@ -2000,12 +2009,7 @@ mod tests {
             .build();
 
         assert!(output.meta_text(&msgs).is_none());
-        assert!(output.collapsed_action_cols(&msgs).is_none());
-        assert!(!output.hits_collapsed_action(
-            TOOL_META_ROW,
-            LOG_TOOL_BLOCK_INDENT as usize,
-            &msgs
-        ));
+        assert!(collapsed_action_rect(&output, &msgs, 120).is_none());
     }
 
     #[test]
@@ -2106,11 +2110,7 @@ mod tests {
             "{:?}",
             output.meta_text(&msgs)
         );
-        assert!(output.hits_collapsed_action(
-            TOOL_META_ROW,
-            output.collapsed_action_cols(&msgs).as_ref().unwrap().start as usize,
-            &msgs
-        ));
+        assert!(collapsed_action_rect(&output, &msgs, 120).is_some());
     }
 
     /// An MCP / plugin tool arrives as `Generic`, so its output was invisible
@@ -2319,11 +2319,7 @@ mod tests {
             output.meta_text(&msgs)
         );
         assert!(
-            output.hits_collapsed_action(
-                TOOL_META_ROW,
-                output.collapsed_action_cols(&msgs).as_ref().unwrap().start as usize,
-                &msgs
-            ),
+            collapsed_action_rect(&output, &msgs, 120).is_some(),
             "the hint opens the diff popup"
         );
     }
@@ -2358,11 +2354,7 @@ mod tests {
             output.meta_text(&msgs)
         );
         assert!(
-            output.hits_collapsed_action(
-                TOOL_META_ROW,
-                output.collapsed_action_cols(&msgs).as_ref().unwrap().start as usize,
-                &msgs
-            ),
+            collapsed_action_rect(&output, &msgs, 120).is_some(),
             "the hint opens the body popup"
         );
     }

@@ -70,7 +70,7 @@ mod tests {
     use super::*;
     use crate::{
         render::test_harness::make_app,
-        widgets::state::{CodePopup, DiffPopup, ThinkingPopup},
+        widgets::state::{CodePopup, DiffPopup, OverlayPopup, ThinkingPopup},
     };
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -87,6 +87,7 @@ mod tests {
     fn yields_to_select_mode_even_with_overlay() {
         use crate::widgets::state::InputMode;
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Thinking);
         app.thinking_mut().popup = Some(ThinkingPopup {
             block_id: "test-thinking".into(),
             phys_idx: 0,
@@ -105,6 +106,7 @@ mod tests {
     #[test]
     fn esc_closes_diff_popup() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Diff);
         app.tools_mut().popup = Some(DiffPopup {
             tool_name: None,
             title: "t".into(),
@@ -127,6 +129,7 @@ mod tests {
     #[test]
     fn j_scrolls_thinking_popup() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Thinking);
         app.thinking_mut().popup = Some(ThinkingPopup {
             block_id: "test-thinking".into(),
             phys_idx: 0,
@@ -142,6 +145,7 @@ mod tests {
     #[test]
     fn g_jumps_code_popup_to_top() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Code);
         app.code_popup = Some(CodePopup {
             block_id: "test-code".into(),
             lang: "rs".into(),
@@ -157,7 +161,7 @@ mod mermaid_view_tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::render::test_harness::make_app;
+    use crate::{render::test_harness::make_app, widgets::state::OverlayPopup};
     use agent_tui_kit::state::MermaidPopupView;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -199,6 +203,7 @@ mod mermaid_view_tests {
     #[test]
     fn tab_is_ignored_when_no_mermaid_popup_is_open() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Thinking);
         app.thinking_mut().popup = Some(crate::widgets::state::ThinkingPopup {
             block_id: "test-thinking".into(),
             phys_idx: 0,

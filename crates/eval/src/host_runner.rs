@@ -202,7 +202,7 @@ impl Runner for HostRunner {
                 break;
             };
             let prompt = tact_host::user_message::build_user_message(turn, &work_dir).await;
-            let context_before = agent.context().len();
+            let context_before = agent.transcript().len();
 
             let result = {
                 let mut run = Box::pin(agent.agent_loop_detailed(Some(prompt)));
@@ -227,7 +227,7 @@ impl Runner for HostRunner {
                     // The answer is this turn's text, not the last text in the
                     // whole session: a silent final turn must not be graded on
                     // a previous turn's answer.
-                    final_answer = last_assistant_text_since(agent.context(), context_before);
+                    final_answer = last_assistant_text_since(&agent.context(), context_before);
                     // A turn that produced no answer ends the conversation:
                     // sending the next prompt into a session whose last turn was
                     // empty would grade the wrong failure.

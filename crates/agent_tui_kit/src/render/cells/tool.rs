@@ -1,11 +1,10 @@
 //! Renderable cell for tool invocation results.
 //!
-//! `ToolCell` is the owned render half of the tool pipeline:
-//! `ToolWidget::build()` → `ToolRenderOutput` → `ToolCell::from_output()` →
-//! `LogColumnRenderer`. `ToolWidget` borrows theme/i18n for building;
-//! `ToolCell` owns everything so it can live across frames.
+//! `ToolCell` borrows the render spec on the log path, applying the current
+//! theme/i18n while it lives inside `LogColumnRenderer`. Standalone callers can
+//! still choose the owned constructor when the spec itself is short-lived.
 
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -16,7 +15,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph, Widget},
 };
-use tact_protocol::{TokenUsageInfo, ToolOutputLine, ToolOutputStream};
+use tact_protocol::ToolOutputStream;
 
 use crate::{
     i18n::Messages,
@@ -29,26 +28,35 @@ use crate::{
     },
 };
 
-pub struct ToolCell {
-    /// Title row text (tool name + arguments); styled here with the live theme.
-    title_raw: String,
-    phase: ToolPhase,
-    /// Background task id, drawn right after the phase label.
-    task_id: Option<String>,
-    permission_label: Option<String>,
-    error_message: Option<String>,
-    duration_us: Option<u64>,
-    size_bytes: Option<usize>,
+/// Every clickable part of one tool card, measured inside a clipped slice.
+///
+/// Produced by [`ToolCell::hits`] after the same slice is painted, so the two
+/// cannot disagree about where a row or a glyph landed. Every field is
+/// `Option<Rect>`: `None` means "not drawn here", which is why a click never
+/// lands on a button the clip removed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ToolCardHits {
+    /// The gutter glyph that folds an expanded run / region back.
+    pub run_toggle: Option<Rect>,
+    /// A collapsed card's meta-row `[Open]` affordance.
+    pub collapsed_open: Option<Rect>,
+    /// The same affordance, asked by the popup path's hit test.
+    pub collapsed_action: Option<Rect>,
+    /// A subagent card's footer `[Open]` label.
+    pub subagent_open: Option<Rect>,
+    /// A live async subagent's meta-row `[Cancel]`.
+    pub cancel: Option<Rect>,
+}
+
+pub struct ToolCell<'a> {
+    /// Borrowed from the owning tool state in the log path; tests and standalone
+    /// callers can still use the owned constructor.
+    output: Cow<'a, ToolRenderOutput>,
     started_at: Option<Instant>,
     spinner_char: char,
     card_only: bool,
-    has_detail_card: bool,
-    use_diff_gutter: bool,
     detail_title: Option<String>,
-    detail_preview: Vec<ToolOutputLine>,
-    detail_total_lines: usize,
     card_bottom: String,
-    is_subagent: bool,
     /// Template for the card-bottom line-count prefix (`" {}/{} lines | {} "`).
     card_progress_tmpl: &'static str,
     /// Meta-row hint for a collapsed command card (line count + how to open it).
@@ -73,11 +81,6 @@ pub struct ToolCell {
     warning: Color,
     error: Color,
     card_border_type: BorderType,
-    /// Child session id of the spawned subagent, shown (short) on the meta row.
-    subagent_id: Option<String>,
-    subagent_model: Option<String>,
-    subagent_tokens: Option<TokenUsageInfo>,
-    subagent_context_window: Option<usize>,
     /// The cancel button's own label, taken from the frame's messages so a
     /// `/lang` switch repaints a live card in the new language.
     subagent_cancel_label: &'static str,
@@ -86,16 +89,10 @@ pub struct ToolCell {
     subagent_cancel: bool,
     /// This block is the head of a run that is drawn expanded, so its title row
     /// carries the collapse affordance.
-    ///
-    /// Expanding a run replaces its one summary row (which carried `⏵`) with its
-    /// members. Without a marker on the head that took the summary's row, the
-    /// way back would be invisible: the reader would have to know that the
-    /// title row is a control. `⏷` is the widening counterpart of the summary's
-    /// `⏵`, on the row the summary occupied.
     run_expanded_head: bool,
 }
 
-impl ToolCell {
+impl<'a> ToolCell<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn from_output(
         output: ToolRenderOutput,
@@ -112,48 +109,93 @@ impl ToolCell {
         card_border_type: BorderType,
         msgs: &Messages,
     ) -> Self {
+        Self::from_output_spec(
+            Cow::Owned(output),
+            started_at,
+            spinner_char,
+            card_only,
+            accent,
+            bg,
+            fg,
+            muted,
+            success,
+            warning,
+            error,
+            card_border_type,
+            msgs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_borrowed(
+        output: &'a ToolRenderOutput,
+        started_at: Option<Instant>,
+        spinner_char: char,
+        card_only: bool,
+        accent: Color,
+        bg: Color,
+        fg: Color,
+        muted: Color,
+        success: Color,
+        warning: Color,
+        error: Color,
+        card_border_type: BorderType,
+        msgs: &Messages,
+    ) -> Self {
+        Self::from_output_spec(
+            Cow::Borrowed(output),
+            started_at,
+            spinner_char,
+            card_only,
+            accent,
+            bg,
+            fg,
+            muted,
+            success,
+            warning,
+            error,
+            card_border_type,
+            msgs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_output_spec(
+        output: Cow<'a, ToolRenderOutput>,
+        started_at: Option<Instant>,
+        spinner_char: char,
+        card_only: bool,
+        accent: Color,
+        bg: Color,
+        fg: Color,
+        muted: Color,
+        success: Color,
+        warning: Color,
+        error: Color,
+        card_border_type: BorderType,
+        msgs: &Messages,
+    ) -> Self {
         // Collapsed output (command / read / edit) draws no card, so the meta
         // row is the only place left to say that output exists and how to open
-        // it. A subagent card is the same shape whenever it has no body: just
-        // spawned, folded shut by the reader, or finished with nothing to show.
-        // Those are the states where a reader most wants to look inside, and the
-        // meta row was the only thing left clickable, so it gets the same
-        // affordance as a collapsed command.
+        // it. A body-less subagent gets the same affordance for its transcript.
         let subagent_without_body =
-            matches!(output.visual_kind, tact_protocol::ToolVisualKind::Subagent)
+            matches!(&output.visual_kind, tact_protocol::ToolVisualKind::Subagent)
                 && !output.layout.has_detail_card;
         let wants_collapsed_affordance = output.layout.detail_collapsed || subagent_without_body;
         let collapsed_output_hint = wants_collapsed_affordance
             .then(|| collapsed_output_hint(msgs, output.detail_total_lines));
-        // The button's own halves: the label it is built from, and the glyphs
-        // it draws, which are the tail the meta row splits off to style.
         let collapsed_action_label =
             wants_collapsed_affordance.then_some(msgs.tool_collapsed_output_action);
         let collapsed_action = wants_collapsed_affordance.then(|| collapsed_action_text(msgs));
-        // Card chrome is localized too, and the cell is built once per frame
-        // with the *current* messages: deriving it here (instead of reading it
-        // off the output) is what keeps the card in the language the rest of the
-        // frame is drawn in after a `/lang` switch.
         let detail_title = output.card_title(msgs);
         let card_bottom = output.card_bottom(msgs);
         Self {
-            title_raw: output.title_raw,
-            phase: output.phase,
-            task_id: output.task_id,
-            permission_label: output.permission_label,
-            error_message: output.error_message,
-            duration_us: output.duration_us,
-            size_bytes: output.size_bytes,
+            output,
             started_at,
             spinner_char,
             card_only,
-            has_detail_card: output.layout.has_detail_card,
-            use_diff_gutter: output.use_diff_gutter,
             detail_title,
-            detail_preview: output.detail_preview,
-            detail_total_lines: output.detail_total_lines,
             card_bottom,
-            is_subagent: matches!(output.visual_kind, tact_protocol::ToolVisualKind::Subagent),
             card_progress_tmpl: msgs.tool_card_progress_tmpl,
             collapsed_output_hint,
             collapsed_action_label,
@@ -174,10 +216,6 @@ impl ToolCell {
             warning,
             error,
             card_border_type,
-            subagent_id: output.subagent_id,
-            subagent_model: output.subagent_model,
-            subagent_tokens: output.subagent_tokens,
-            subagent_context_window: output.subagent_context_window,
             subagent_cancel_label: msgs.subagent_cancel_btn,
             subagent_cancel: false,
             run_expanded_head: false,
@@ -194,7 +232,7 @@ impl ToolCell {
 
     /// Mark this card as the live async subagent it belongs to, so it draws the
     /// meta-row `[Cancel]` button. The host routes the click back to the child
-    /// id through [`Self::subagent_cancel_button_rect`].
+    /// id through [`Self::cancel_hit`].
     #[must_use]
     pub fn with_subagent_cancel(mut self, cancel: bool) -> Self {
         self.subagent_cancel = cancel;
@@ -204,7 +242,7 @@ impl ToolCell {
     /// Title row, styled with this frame's theme colors.
     fn title_line(&self) -> Line<'static> {
         Line::from(Span::styled(
-            self.title_raw.clone(),
+            self.output.title_raw.clone(),
             Style::default().fg(self.fg).add_modifier(Modifier::BOLD),
         ))
     }
@@ -247,21 +285,23 @@ impl ToolCell {
     }
 
     fn meta_line(&self) -> Line<'static> {
-        let duration_us = if self.phase == ToolPhase::Running {
-            self.started_at.map(running_elapsed_us).or(self.duration_us)
+        let duration_us = if self.output.phase == ToolPhase::Running {
+            self.started_at
+                .map(running_elapsed_us)
+                .or(self.output.duration_us)
         } else {
-            self.duration_us
+            self.output.duration_us
         };
         let mut text = build_meta_text(
-            self.phase,
-            self.task_id.as_deref(),
-            self.permission_label.as_deref(),
-            self.size_bytes,
+            self.output.phase,
+            self.output.task_id.as_deref(),
+            self.output.permission_label.as_deref(),
+            self.output.size_bytes,
             duration_us,
             meta_error(
-                self.phase,
-                self.has_detail_card,
-                self.error_message.as_deref(),
+                self.output.phase,
+                self.output.layout.has_detail_card,
+                self.output.error_message.as_deref(),
             ),
             self.spinner_char,
             self.tool_phase_running,
@@ -277,13 +317,13 @@ impl ToolCell {
         // with the widget, which needs the finished row's exact text.
         text.push_str(&meta_suffixes(
             self.tool_meta_sep,
-            self.subagent_id.as_deref(),
-            self.subagent_model.as_deref(),
-            self.subagent_tokens.as_ref(),
-            self.subagent_context_window,
+            self.output.subagent_id.as_deref(),
+            self.output.subagent_model.as_deref(),
+            self.output.subagent_tokens.as_ref(),
+            self.output.subagent_context_window,
             self.collapsed_output_hint.as_deref(),
         ));
-        let style = match self.phase {
+        let style = match self.output.phase {
             ToolPhase::Queued => Style::default().fg(self.muted),
             ToolPhase::Running => Style::default().fg(self.warning),
             ToolPhase::Success => Style::default().fg(self.success),
@@ -294,7 +334,7 @@ impl ToolCell {
         // draws no body, so it is drawn by the shared button widget rather than
         // as more phase-colored prose. The row text carries the same glyphs
         // (both come from `collapsed_action_text`), which is what keeps the
-        // drawn button and `hits_collapsed_action` on the same columns.
+        // drawn button and the cell's hit geometry on the same columns.
         let button = self
             .collapsed_action
             .as_deref()
@@ -357,7 +397,7 @@ impl ToolCell {
     /// from the same geometry [`Renderable::render_partial`] draws with, so the
     /// host's hit area is exactly the glyphs on screen. `None` when the card is
     /// not cancellable or the meta row is clipped by the viewport.
-    pub fn subagent_cancel_button_rect(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
+    fn cancel_hit(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
         if self.card_only || !self.subagent_cancel || skip_lines > TOOL_META_ROW {
             return None;
         }
@@ -369,6 +409,25 @@ impl ToolCell {
         }
         let row_area = Rect::new(area.x, area.y + vis_off as u16, area.width, 1);
         self.cancel_button_area(row_area)
+    }
+
+    /// Every clickable part of this card inside one clipped slice.
+    ///
+    /// The renderer asks this **after** painting with the same `(area,
+    /// skip_lines)`, and every rect is derived by the same helpers the paint
+    /// path uses (`meta_text_area`, `card_bottom_text`, `indent_rect`). That is
+    /// the point: four separate `*_rect` methods each re-derived the row
+    /// arithmetic, and the copies drifted — a rect for a glyph the clip removed
+    /// is worse than no rect, because the click then runs whatever owns those
+    /// columns instead.
+    pub fn hits(&self, area: Rect, skip_lines: usize) -> ToolCardHits {
+        ToolCardHits {
+            run_toggle: self.run_toggle_hit(area, skip_lines),
+            collapsed_open: self.collapsed_open_hit(area, skip_lines),
+            collapsed_action: self.collapsed_action_hit(area, skip_lines),
+            subagent_open: self.subagent_open_hit(area, skip_lines),
+            cancel: self.cancel_hit(area, skip_lines),
+        }
     }
 
     /// Draw the meta row (row 1 of the header) into `row_area`.
@@ -411,27 +470,38 @@ impl ToolCell {
     }
 
     fn card_inner_rows(&self) -> usize {
-        tool_card_inner_rows(self.detail_preview.len(), self.detail_total_lines)
+        tool_card_inner_rows(
+            self.output.detail_preview.len(),
+            self.output.detail_total_lines,
+        )
     }
 
     fn detail_card_lines(&self, width: u16) -> Vec<Line<'static>> {
-        if !self.has_detail_card {
+        if !self.output.layout.has_detail_card {
             return Vec::new();
         }
-        let num_width = (self.detail_total_lines + 1).to_string().len().max(3);
-        let gutter_cols = if self.use_diff_gutter { 3 } else { 1 };
+        let num_width = (self.output.detail_total_lines + 1)
+            .to_string()
+            .len()
+            .max(3);
+        let gutter_cols = if self.output.use_diff_gutter { 3 } else { 1 };
         let code_width = (width as usize).saturating_sub(num_width + gutter_cols + 1);
 
         let num_style = Style::default().fg(Color::Gray).bg(self.bg);
         let text_style = Style::default().fg(self.fg).bg(self.bg);
         let plus_style = Style::default().fg(self.success).bg(self.bg);
 
-        let visible_line_count = self.detail_total_lines.min(self.detail_preview.len());
+        let visible_line_count = self
+            .output
+            .detail_total_lines
+            .min(self.output.detail_preview.len());
         let first_line_number = self
+            .output
             .detail_total_lines
             .saturating_sub(visible_line_count)
             .saturating_add(1);
         let lines: Vec<Line<'static>> = self
+            .output
             .detail_preview
             .iter()
             .enumerate()
@@ -442,7 +512,7 @@ impl ToolCell {
                     " ".repeat(num_width)
                 };
                 let mut spans = Vec::with_capacity(line.spans.len() + 2);
-                if self.use_diff_gutter {
+                if self.output.use_diff_gutter {
                     spans.push(Span::styled(format!(" {} ", num), num_style));
                     spans.push(Span::styled("+ ", plus_style));
                 } else {
@@ -479,7 +549,7 @@ impl ToolCell {
     ///
     /// `None` when this card is not an expanded run head, or when a clip has
     /// scrolled the title row off the frame.
-    pub fn run_toggle_rect(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
+    pub fn run_toggle_hit(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
         if !self.run_expanded_head || skip_lines > 0 {
             return None;
         }
@@ -501,12 +571,27 @@ impl ToolCell {
     /// rect over columns that were no longer the button — a live card's
     /// `[Cancel]` sat under it, and the click opened the transcript instead of
     /// cancelling.
-    pub fn collapsed_open_button_rect(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
-        let action = self.collapsed_action.as_deref()?;
+    pub fn collapsed_open_hit(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
         // The meta row has to be *inside this slice*, not merely past the top of
         // the cell: a one-row slice draws the title and nothing else, so a rect
         // for the meta row would land on a row the cell does not own and steal
         // its clicks.
+        let row = self.meta_row_at(area, skip_lines)?;
+        self.collapsed_action_rect(row)
+    }
+
+    /// The collapsed-output affordance's own rect, on the meta row.
+    ///
+    /// Alias of [`Self::collapsed_open_hit`] kept as its own name because the
+    /// two callers mean different things: the renderer asks "is there an
+    /// `[Open]` to register", the popup path asks "did this click land on the
+    /// affordance". Same geometry, so same function.
+    fn collapsed_action_hit(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
+        self.collapsed_open_hit(area, skip_lines)
+    }
+
+    /// The meta row's own rect inside a clipped slice, indented like the paint.
+    fn meta_row_at(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
         if skip_lines > TOOL_META_ROW {
             return None;
         }
@@ -514,9 +599,14 @@ impl ToolCell {
         if vis_off >= area.height as usize {
             return None;
         }
-        let row =
+        let area =
             crate::render::util::indent_rect(area, crate::render::util::LOG_TOOL_BLOCK_INDENT);
-        let row = Rect::new(row.x, row.y + vis_off as u16, row.width, 1);
+        Some(Rect::new(area.x, area.y + vis_off as u16, area.width, 1))
+    }
+
+    /// The collapsed affordance's glyph range inside its meta row, if drawn.
+    fn collapsed_action_rect(&self, row: Rect) -> Option<Rect> {
+        let action = self.collapsed_action.as_deref()?;
         let text_area = self.meta_text_area(row);
         let action_width = UnicodeWidthStr::width(action) as u16;
         // `Paragraph` truncates at the area it is given instead of wrapping, so
@@ -536,12 +626,15 @@ impl ToolCell {
 
     /// Whether this card fronts a `spawn_subagent` call.
     ///
-    /// The renderer needs it beside [`Self::subagent_open_button_rect`], because
+    /// The renderer needs it beside [`Self::subagent_open_hit`], because
     /// a *collapsed* subagent card draws its `[Open]` on the meta row instead of
     /// the footer, and that button has to reach the transcript rather than the
     /// tool's diff popup.
     pub fn is_subagent(&self) -> bool {
-        self.is_subagent
+        matches!(
+            &self.output.visual_kind,
+            tact_protocol::ToolVisualKind::Subagent
+        )
     }
 
     /// The card footer is the subagent popup's click target in every phase:
@@ -561,8 +654,14 @@ impl ToolCell {
     ///   the prefix the label starts later and runs longer, so measuring
     ///   `card_bottom` put most of it outside the hit rect. That is exactly the
     ///   live card, the one a reader clicks: it always has a prefix.
-    pub fn subagent_open_button_rect(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
-        if self.card_only || !self.is_subagent || !self.has_detail_card {
+    pub fn subagent_open_hit(&self, area: Rect, skip_lines: usize) -> Option<Rect> {
+        if self.card_only
+            || !matches!(
+                &self.output.visual_kind,
+                tact_protocol::ToolVisualKind::Subagent
+            )
+            || !self.output.layout.has_detail_card
+        {
             return None;
         }
         let card_total = 1 + self.card_inner_rows() + 1;
@@ -605,12 +704,12 @@ impl ToolCell {
         (width > 0).then(|| Rect::new(card.x + 1, bottom_y, width, 1))
     }
     fn card_bottom_text(&self) -> String {
-        if self.detail_total_lines > self.detail_preview.len() {
+        if self.output.detail_total_lines > self.output.detail_preview.len() {
             // The count prefix is chrome, so it is localized like the label it
             // introduces (the template comes from the frame's messages).
             self.card_progress_tmpl
-                .replacen("{}", &self.detail_preview.len().to_string(), 1)
-                .replacen("{}", &self.detail_total_lines.to_string(), 1)
+                .replacen("{}", &self.output.detail_preview.len().to_string(), 1)
+                .replacen("{}", &self.output.detail_total_lines.to_string(), 1)
                 .replacen("{}", self.card_bottom.trim(), 1)
         } else {
             self.card_bottom.clone()
@@ -618,7 +717,7 @@ impl ToolCell {
     }
 }
 
-impl Renderable for ToolCell {
+impl Renderable for ToolCell<'_> {
     /// Total cell height in rows, independent of viewport.
     ///
     /// ```text
@@ -641,9 +740,9 @@ impl Renderable for ToolCell {
     /// ```
     fn height(&self, _width: u16) -> u16 {
         tool_visual_rows(
-            self.has_detail_card,
-            self.detail_preview.len(),
-            self.detail_total_lines,
+            self.output.layout.has_detail_card,
+            self.output.detail_preview.len(),
+            self.output.detail_total_lines,
             self.card_only,
         ) as u16
     }
@@ -742,7 +841,7 @@ impl Renderable for ToolCell {
             }
         }
 
-        if !self.has_detail_card {
+        if !self.output.layout.has_detail_card {
             return;
         }
 
@@ -879,7 +978,7 @@ impl Renderable for ToolCell {
 
 #[cfg(test)]
 mod tests {
-    use tact_protocol::ToolOutputSpan;
+    use tact_protocol::{ToolOutputLine, ToolOutputSpan};
 
     use super::*;
     use crate::widgets::tool_widget::{TOOL_HEADER_ROWS, TOOL_META_ROW, ToolLayout, ToolPhase};
@@ -926,12 +1025,12 @@ mod tests {
         }
     }
 
-    fn tool_cell(output: ToolRenderOutput) -> ToolCell {
+    fn tool_cell(output: ToolRenderOutput) -> ToolCell<'static> {
         tool_cell_mode(output, false, None)
     }
 
     /// Plain text of the meta row (row 1 of the cell).
-    fn meta_text(cell: &ToolCell) -> String {
+    fn meta_text(cell: &ToolCell<'_>) -> String {
         cell.meta_line()
             .spans
             .iter()
@@ -943,7 +1042,7 @@ mod tests {
         output: ToolRenderOutput,
         card_only: bool,
         started_at: Option<std::time::Instant>,
-    ) -> ToolCell {
+    ) -> ToolCell<'static> {
         let msgs = crate::i18n::Messages::by_language(crate::i18n::Language::English);
         ToolCell::from_output(
             output,
@@ -1290,7 +1389,7 @@ mod tests {
             .position(|w| w == needle.as_slice())
             .expect("the live card must draw [Cancel] on its meta row");
         let rect = cell
-            .subagent_cancel_button_rect(area, 0)
+            .cancel_hit(area, 0)
             .expect("the drawn button has a hit rect");
         assert_eq!(
             (rect.x as usize, rect.y),
@@ -1309,7 +1408,7 @@ mod tests {
 
         // Scrolled so the meta row leaves the slice: no glyphs, no hit rect.
         assert!(
-            cell.subagent_cancel_button_rect(Rect::new(0, 0, 60, 1), TOOL_META_ROW + 1)
+            cell.cancel_hit(Rect::new(0, 0, 60, 1), TOOL_META_ROW + 1)
                 .is_none()
         );
     }
@@ -1356,7 +1455,7 @@ mod tests {
             .map(|x| buf[(x, TOOL_META_ROW as u16)].symbol().to_string())
             .collect();
         assert!(!row.contains("[Cancel]"), "meta row: {row:?}");
-        assert!(cell.subagent_cancel_button_rect(area, 0).is_none());
+        assert!(cell.cancel_hit(area, 0).is_none());
     }
 
     /// The meta row can carry two controls at once: the `[Cancel]` a live
@@ -1378,7 +1477,7 @@ mod tests {
             cell.render(area, &mut buf);
 
             let cancel = cell
-                .subagent_cancel_button_rect(area, 0)
+                .cancel_hit(area, 0)
                 .unwrap_or_else(|| panic!("width {width}: [Cancel] is drawn"));
             // The drawn glyphs are the button's own columns.
             let row: String = (0..width)
@@ -1394,7 +1493,7 @@ mod tests {
                 "width {width}: the rect must be the glyphs, row: {row:?}"
             );
 
-            match cell.collapsed_open_button_rect(area, 0) {
+            match cell.collapsed_open_hit(area, 0) {
                 Some(hint) => {
                     assert!(
                         !hint.intersects(cancel),
@@ -1435,7 +1534,7 @@ mod tests {
         let cell = tool_cell(output);
         let area = Rect::new(0, 0, 60, (TOOL_HEADER_ROWS + 4) as u16);
         let rect = cell
-            .subagent_open_button_rect(area, 0)
+            .subagent_open_hit(area, 0)
             .expect("the live footer is clickable");
         assert_eq!(rect.y, (TOOL_HEADER_ROWS + 3) as u16);
 
@@ -1443,11 +1542,7 @@ mod tests {
         let mut plain = make_output(true, 2, 2);
         plain.phase = ToolPhase::Running;
         plain.live_detail = true;
-        assert!(
-            tool_cell(plain)
-                .subagent_open_button_rect(area, 0)
-                .is_none()
-        );
+        assert!(tool_cell(plain).subagent_open_hit(area, 0).is_none());
     }
 
     /// The footer's hit rect has to be the *drawn* footer: inside the block
@@ -1498,7 +1593,7 @@ mod tests {
             cell.render(area, &mut buf);
 
             let rect = cell
-                .subagent_open_button_rect(area, 0)
+                .subagent_open_hit(area, 0)
                 .unwrap_or_else(|| panic!("{shape}: the footer is clickable"));
             // One entry per screen column: a border glyph is multi-byte, so a
             // byte slice would land mid-character.
@@ -1546,11 +1641,9 @@ mod tests {
             let mut buf = Buffer::empty(area);
             cell.render_partial(area, &mut buf, skip_lines);
 
-            let rect = cell
-                .subagent_open_button_rect(area, skip_lines)
-                .unwrap_or_else(|| {
-                    panic!("skip {skip_lines}/{full}: the drawn footer must be clickable")
-                });
+            let rect = cell.subagent_open_hit(area, skip_lines).unwrap_or_else(|| {
+                panic!("skip {skip_lines}/{full}: the drawn footer must be clickable")
+            });
             let cells: Vec<String> = (0..area.width)
                 .map(|x| buf[(x, rect.y)].symbol().to_string())
                 .collect();
@@ -1583,14 +1676,14 @@ mod tests {
 
         let short = Rect::new(0, 0, 60, 1);
         assert!(
-            cell.collapsed_open_button_rect(short, 0).is_none(),
+            cell.collapsed_open_hit(short, 0).is_none(),
             "a one-row slice draws the title, not the meta row"
         );
 
         // The row that is drawn keeps its rect.
         let tall = Rect::new(0, 0, 60, 2);
         let rect = cell
-            .collapsed_open_button_rect(tall, 0)
+            .collapsed_open_hit(tall, 0)
             .expect("a two-row slice draws the meta row");
         assert_eq!(rect.y, 1);
     }

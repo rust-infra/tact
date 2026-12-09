@@ -97,7 +97,15 @@ The log panel is the most complex rendering component. Its core flow is:
 
 - Wraps each row to the panel width automatically.
 - Caches `visual_cache` and `visual_start_cache`.
-- Rebuilt when `messages.len()` or width changes.
+- Rebuilt when the generation, available width, or theme changes.
+- `LogGeneration` (`items`, `fold_rev`) keys the visible-index and reverse-index
+  maps; `VisualCacheKey` adds width and theme for wrapped lines. These are
+  value types owned by `agent_tui_kit::state::LogScroll`, not independent
+  caller-managed booleans. In-place content mutations explicitly invalidate the
+  visual cache.
+- `LogProjection::capture` is stored once for the frame and shared by index
+  preparation and rendering, so fold boundaries and the rows hidden by them
+  cannot come from different snapshots.
 
 ### 6.3 Viewport Clipping
 
@@ -212,7 +220,11 @@ Two consequences worth knowing before editing this code:
 
 Indent: tool blocks use `LOG_TOOL_BLOCK_INDENT` (8 columns) in `render/util.rs`.
 
-Mouse hit-testing uses `find_tool_at_logical()` so concurrent tool rows map correctly.
+Mouse hit-testing reads the `FrameHitRegistry` published by the log prepare
+phase. It combines the logical-row `LogHitMap` with screen-space Open and
+subagent Cancel targets, so clicks resolve against one frame's geometry instead
+of rescanning card collections or reading stale per-widget rectangles. Tool hit
+geometry comes from the same borrowed `ToolCell` used to draw the card.
 
 Full design (data flow, state model, extension guide): [`docs/tool_rendering.md`](./tool_rendering.md).
 
@@ -265,13 +277,18 @@ so a gap row or any other block kind breaks it. Only **finished** cards are
 members — a live card's rows still change.
 
 Adjacency is necessary but not sufficient: a region must also stay inside one
-turn. The log is where a turn ends, so the host fills
-`LogScroll::turn_boundary_rows` (the `TaskComplete` separator and a user
-message's leading gap) during frame preparation, and
-`activity_region::regions_bounded` ends a region at any boundary row between two
-would-be members. Without that set, two turns whose members happened to land on
-touching rows would fold into one summary — the boundary rows are what makes the
-guarantee structural rather than a coincidence of spacing.
+turn. The log is where a turn ends, so `LogProjection::capture`
+(`render/projection.rs`) derives the boundary rows (the `TaskComplete`
+separator and a user message's leading gap) **in the same pass** as the fold
+table, and `activity_region::regions_bounded` ends a region at any boundary row
+between two would-be members. Without that set, two turns whose members happened
+to land on touching rows would fold into one summary — the boundary rows are
+what makes the guarantee structural rather than a coincidence of spacing.
+
+The same pass matters for the *first* frame after a turn ends: reading the set
+`prepare_log_frame` only then rebuilt meant one frame folded as if the turn were
+still open. Turn edges, card spans, narration runs, and the fold table are
+ordered dependencies, which is why they share one capture.
 
 Two fold units, kept apart on purpose:
 
@@ -472,7 +489,8 @@ does not have, and `12/12` would be a tautology.
 
 `COMPLETED_THINKING_ROWS` (`render/cells/thinking.rs`) is the finished card's row
 count. Every place that counts a settled card's rows — the log placeholder rows,
-`find_thinking_at_logical`, `phys_idx_in_thinking_card` — uses that constant, not
+the `LogHitMap` registration, `find_thinking_at_logical`,
+`phys_idx_in_thinking_card` — uses that constant, not
 `thinking_visual_rows(1)`: the latter is the *live* formula and answers 2.
 
 The header leads because it names the state the block is in, and a live card's
@@ -549,7 +567,8 @@ crates/agent_tui_kit/src/
     popups/                 reusable popup renderers
   state/                    reusable UI state models
   widgets/                  shared widgets and tool-card builder
-  components/               host-facing component registry
+  state/session_log.rs      `TuiSessionLog`: every update's state in one place
+  render/projection.rs      `LogProjection`: turn edges, card spans, folds
   theme.rs                  built-in themes
   i18n.rs                   English and Chinese messages
 ```
