@@ -16,6 +16,7 @@ mod runtime;
 mod session;
 mod session_lock;
 mod session_machine;
+mod session_residence;
 mod snapshot;
 mod state;
 pub mod trajectory;

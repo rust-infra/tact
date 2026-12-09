@@ -56,6 +56,7 @@ pub struct DesktopState {
 /// `HostSession`: the shell keeps publishing the visible session, the parked
 /// run keeps consuming its own events into this state, and switching back puts
 /// it in place again instead of replaying the transcript from the store.
+#[derive(Default)]
 pub(crate) struct SessionUiState {
     pub session: SessionView,
     pub runtime: RuntimeView,
