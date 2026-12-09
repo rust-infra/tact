@@ -114,6 +114,23 @@ impl SidebarNavItem {
         self.children = children.into_iter().collect();
         self
     }
+
+    pub fn id(&self) -> &SharedString {
+        &self.id
+    }
+
+    pub fn label(&self) -> &SharedString {
+        &self.label
+    }
+
+    /// Whether the row refuses navigation (a lock held by another process).
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn actions(&self) -> &[(SharedString, SidebarNavItemAction)] {
+        &self.item_actions
+    }
 }
 
 /// How tall a project's session list may get before it scrolls on its own.
@@ -207,6 +224,40 @@ impl SidebarSection {
 
     pub fn row_cap(&self) -> Option<SidebarSectionCap> {
         self.cap
+    }
+
+    pub fn id(&self) -> &SharedString {
+        &self.id
+    }
+
+    pub fn label(&self) -> &SharedString {
+        &self.label
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn nav_items(&self) -> &[SidebarNavItem] {
+        &self.items
+    }
+
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    /// The avatar text on the block heading, when it has one.
+    pub fn leading_text(&self) -> Option<&SharedString> {
+        self.leading.as_ref()
+    }
+
+    pub fn meta_text(&self) -> Option<&SharedString> {
+        self.meta.as_ref()
+    }
+
+    /// Whether the block offers "remove project"/"new session in project".
+    pub fn has_project_actions(&self) -> bool {
+        self.action.is_some() && self.new_session_action.is_some()
     }
 }
 

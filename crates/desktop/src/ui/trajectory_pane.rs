@@ -297,7 +297,7 @@ pub(crate) fn ledger_row_element(
                         div()
                             .text_size(px(10.))
                             .font_semibold()
-                            .font_family("Lilex")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_color(palette.muted)
                             .child(format!(
                                 "{} {}",
@@ -331,7 +331,7 @@ pub(crate) fn ledger_row_element(
                         .flex_none()
                         .w(px(30.))
                         .text_size(px(10.))
-                        .font_family("Lilex")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_color(palette.muted)
                         .child(format!("{id}")),
                 )
@@ -344,7 +344,7 @@ pub(crate) fn ledger_row_element(
                         .py(px(1.))
                         .text_size(px(9.5))
                         .font_semibold()
-                        .font_family("Lilex")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_color(kind_fg)
                         .flex()
                         .items_center()
@@ -365,7 +365,7 @@ pub(crate) fn ledger_row_element(
                         div()
                             .flex_none()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_color(palette.muted)
                             .child(duration),
                     )
@@ -379,7 +379,7 @@ pub(crate) fn ledger_row_element(
                             .px(px(4.))
                             .py(px(1.))
                             .text_size(px(9.5))
-                            .font_family("Lilex")
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_color(palette.danger)
                             .child(status),
                     )
@@ -675,7 +675,7 @@ pub(crate) fn render_detail(
                     .flex_1()
                     .min_w_0()
                     .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                    .font_family("Lilex")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .child(value.unwrap_or_else(|| {
                         i18n::text(language, TextKey::DetailNoValue).to_string()
                     })),
@@ -698,7 +698,7 @@ pub(crate) fn render_detail(
             // this panel shows the same bytes the tool card does, and the
             // two must not disagree about how they read.
             .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-            .font_family("Lilex")
+            .font_family(crate::theme::MONO_FONT_FAMILY)
             .child(body.unwrap_or_else(|| i18n::text(language, TextKey::DetailNoValue).to_string()))
     };
 
@@ -715,7 +715,7 @@ pub(crate) fn render_detail(
                 .py(px(1.))
                 .text_size(px(9.5))
                 .font_semibold()
-                .font_family("Lilex")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(cx.theme().link)
                 .child(record.kind.label()),
         )
@@ -724,7 +724,7 @@ pub(crate) fn render_detail(
                 .flex_1()
                 .min_w_0()
                 .text_size(px(10.))
-                .font_family("Lilex")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(cx.theme().muted_foreground)
                 .child(format!(
                     "{} {} · {} {}",
@@ -971,7 +971,7 @@ pub(crate) fn render_summary(
                 .child(
                     div()
                         .text_size(px(12.))
-                        .font_family("Lilex")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .text_color(cx.theme().foreground)
                         .child(value),
                 )
@@ -1033,7 +1033,7 @@ pub(crate) fn render_stats(
             div()
                 .flex_none()
                 .text_size(px(11.))
-                .font_family("Lilex")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(muted)
                 .child(figure)
                 .into_any_element(),

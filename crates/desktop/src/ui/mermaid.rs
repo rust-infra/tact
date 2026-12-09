@@ -362,7 +362,7 @@ pub fn element(id: impl Into<SharedString>, diagram: &Diagram, dark: bool) -> An
                     .bg(gpui::rgb(surface))
                     .px(px(9.))
                     .py(px(5.))
-                    .font_family("Lilex")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.))
                     .text_color(gpui::rgb(ink))
                     .child(label),
@@ -372,7 +372,7 @@ pub fn element(id: impl Into<SharedString>, diagram: &Diagram, dark: bool) -> An
         if layer_index + 1 < layers.len() {
             body = body.child(
                 div()
-                    .font_family("Lilex")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(12.))
                     .text_color(gpui::rgb(muted))
                     .child(if diagram.direction == Direction::LeftRight {
@@ -400,7 +400,7 @@ pub fn element(id: impl Into<SharedString>, diagram: &Diagram, dark: bool) -> An
         .gap_2()
         .child(
             div()
-                .font_family("Lilex")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(9.))
                 .text_color(gpui::rgb(muted))
                 .child("MERMAID"),
@@ -416,7 +416,7 @@ pub fn element(id: impl Into<SharedString>, diagram: &Diagram, dark: bool) -> An
         for edge in labels {
             notes = notes.child(
                 div()
-                    .font_family("Lilex")
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(9.))
                     .text_color(gpui::rgb(muted))
                     .child(format!(

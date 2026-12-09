@@ -45,10 +45,7 @@ pub fn accessibility_label_for_kind(
         TranscriptRowKind::User => i18n::text(locale, TextKey::UserMessage),
         TranscriptRowKind::Assistant => i18n::text(locale, TextKey::AssistantResponse),
         TranscriptRowKind::Thinking => i18n::text(locale, TextKey::Thinking),
-        TranscriptRowKind::Plan => match locale {
-            CatalogLocale::En => "Plan",
-            CatalogLocale::Zh => "计划",
-        },
+        TranscriptRowKind::Plan => i18n::text(locale, TextKey::PermissionPlan),
         TranscriptRowKind::ToolGroup => i18n::text(locale, TextKey::ToolGroup),
         TranscriptRowKind::Diff => i18n::text(locale, TextKey::Diff),
         TranscriptRowKind::Gate => i18n::text(locale, TextKey::PermissionOrQuestionGate),

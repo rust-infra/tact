@@ -17,6 +17,7 @@
 pub mod ansi;
 pub mod background;
 pub mod balance;
+pub mod command_center;
 pub mod command_forms;
 pub mod command_search;
 pub mod composer;
@@ -49,6 +50,7 @@ pub mod task_dag;
 pub mod trajectory;
 pub(crate) mod trajectory_pane;
 pub mod transcript;
+pub mod transcript_cache;
 pub mod transcript_components;
 pub mod transcript_row;
 pub mod web_search;

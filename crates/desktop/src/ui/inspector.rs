@@ -1,4 +1,4 @@
-use tact_desktop_core::{GoalView, InspectorTab, RowStatus, SubagentView, TaskView};
+use tact_desktop_core::{GoalView, InspectorTab, RowStatus, SubagentView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorRowKind {
@@ -67,35 +67,6 @@ pub fn subagent_row(agent: &SubagentView) -> InspectorRow {
             tact_desktop_core::SubagentStatusSnapshot::Cancelled => RowStatus::Cancelled,
         },
         detail: agent.summary.to_string(),
-    }
-}
-
-pub fn task_row(task: &TaskView) -> InspectorRow {
-    InspectorRow {
-        id: task.id.to_string(),
-        kind: InspectorRowKind::Task,
-        title: task.subject.to_string(),
-        status: match task.status.marker() {
-            "[x]" => RowStatus::Success,
-            "[>]" => RowStatus::Running,
-            _ => RowStatus::Pending,
-        },
-        detail: format!(
-            "{} → {}",
-            format_ids(&task.blocks),
-            format_ids(&task.blocked_by)
-        ),
-    }
-}
-
-fn format_ids(ids: &[u64]) -> String {
-    if ids.is_empty() {
-        "—".into()
-    } else {
-        ids.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 }
 

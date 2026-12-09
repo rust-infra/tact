@@ -289,7 +289,7 @@ pub struct StatsLabels {
 }
 
 /// Tokens per second over a measured window, or `None` without both halves.
-pub fn throughput(tokens: u32, measured_ms: u64) -> Option<String> {
+fn throughput(tokens: u32, measured_ms: u64) -> Option<String> {
     if tokens == 0 || measured_ms == 0 {
         return None;
     }
@@ -299,7 +299,7 @@ pub fn throughput(tokens: u32, measured_ms: u64) -> Option<String> {
 
 /// The cache-hit share of the prompt tokens, or `None` when nothing was
 /// reported on either side.
-pub fn cache_share(hit: u32, miss: u32) -> Option<u64> {
+fn cache_share(hit: u32, miss: u32) -> Option<u64> {
     let total = hit as u64 + miss as u64;
     if total == 0 {
         return None;
@@ -308,7 +308,7 @@ pub fn cache_share(hit: u32, miss: u32) -> Option<u64> {
 }
 
 /// `338M tok`-style short form for a token total.
-pub fn compact_tokens(tokens: u32) -> String {
+fn compact_tokens(tokens: u32) -> String {
     match tokens {
         0..=999 => tokens.to_string(),
         1_000..=999_999 => format!("{:.1}k", tokens as f64 / 1_000.),

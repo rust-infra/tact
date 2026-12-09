@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -19,10 +19,7 @@ use gpui_component::popover::Popover;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, IconNamed as _, Sizable as _, StyledExt as _, TitleBar,
-    h_flex,
-    input::Input,
-    text::{TextView, TextViewStyle},
-    v_flex,
+    h_flex, input::Input, text::TextView, v_flex,
 };
 use tact_catalog::{
     ArgumentValue, BuiltinCommand, ChoiceSource, CommandArguments, CommandDescriptor, CommandId,
@@ -38,7 +35,10 @@ use tact_desktop_core::{
 };
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
+use crate::ui::transcript_cache::{TranscriptCache, assistant_text_style};
+
 use crate::i18n::{self, TextKey};
+use crate::ui::command_center;
 use crate::ui::command_search::{
     CommandSearch, CommandSearchEvent, CommandSearchItem, CommandSearchLabels,
 };
@@ -73,10 +73,7 @@ use crate::ui::reader_components::{
 use crate::ui::row_scroll::RowScroll;
 use crate::ui::selection_actions::{SelectionAction, SelectionActions, SelectionActionsEvent};
 use crate::ui::shell::{RunTab, TrajectoryDetailTab};
-use crate::ui::sidebar_nav::{
-    SidebarNav, SidebarNavEvent, SidebarNavItem, SidebarNavItemAction, SidebarNavLabels,
-    SidebarSection, SidebarSectionCap,
-};
+use crate::ui::sidebar_nav::{SidebarNav, SidebarNavEvent, SidebarNavItemAction};
 use crate::ui::status::{
     background_status_label, goal_phase_label, goal_status_label, localized_wait_reason,
     mcp_status_label, run_phase_label, subagent_status_label,
@@ -94,8 +91,6 @@ use crate::ui::transcript_components::{
 use crate::ui::{ansi, diff_review, mermaid, web_search};
 use crate::{keymap, theme};
 
-const TRANSCRIPT_SESSION_CACHE: usize = 6;
-
 /// A permission gate repeats the command it asks about. Past this many lines
 /// the preview scrolls instead of growing, so the decision stays in view.
 const GATE_COMMAND_PREVIEW_LINES: usize = 8;
@@ -105,12 +100,6 @@ const GATE_COMMAND_MAX_HEIGHT: f32 = 168.;
 const MODEL_PICKER_ROW_HEIGHT: f32 = 30.;
 /// Rows a model picker shows before it scrolls.
 const MODEL_PICKER_VISIBLE_ROWS: usize = 8;
-/// Sessions one project shows in the rail before its list scrolls.
-///
-/// The rail is a single column of project blocks. A cap keeps every project's
-/// heading on screen no matter how deep one project gets; the alternative,
-/// scrolling the whole rail, hides the other projects behind a busy one.
-const RAIL_SECTION_ROW_CAP: usize = 8;
 /// Informational notifications disappear on their own; errors stay until the
 /// user dismisses them.
 const TOAST_HIDE_DELAY: Duration = Duration::from_secs(3);
@@ -252,7 +241,7 @@ struct VoiceUi {
     transcribing: bool,
 }
 
-struct TranscriptRowView {
+pub(crate) struct TranscriptRowView {
     row: Arc<TranscriptRow>,
     snapshot: Arc<DesktopSnapshot>,
     root: WeakEntity<DesktopRoot>,
@@ -276,11 +265,11 @@ struct TranscriptRowView {
 /// The row Arc is the cache key: the reducer replaces it only when the
 /// message changed, so a frame with no edits skips stripping Mermaid blocks
 /// and re-laying-out every answer in the transcript.
-struct AssistantSelection {
-    row: Arc<TranscriptRow>,
-    selection: Entity<SelectionActions>,
-    language: tact_catalog::CatalogLocale,
-    appearance: Appearance,
+pub(crate) struct AssistantSelection {
+    pub(crate) row: Arc<TranscriptRow>,
+    pub(crate) selection: Entity<SelectionActions>,
+    pub(crate) language: tact_catalog::CatalogLocale,
+    pub(crate) appearance: Appearance,
 }
 
 impl TranscriptRowView {
@@ -1041,14 +1030,12 @@ pub(crate) struct DesktopRoot {
     prompt: Entity<PromptBar>,
     sidebar_nav: Entity<SidebarNav>,
     extensions_table: Entity<FilterTable>,
-    assistant_selections: HashMap<(String, SessionId, RowId), AssistantSelection>,
-    transcript_rows: HashMap<(SessionId, RowId), Entity<TranscriptRowView>>,
-    pending_row_updates: HashSet<RowId>,
+    /// Row views, assistant selection surfaces, dirty rows, expanded thinking
+    /// cards, and the recent-Session order. See `ui::transcript_cache`.
+    transcript_cache: TranscriptCache,
     /// Thinking rows the reader expanded inline. The `Thinking` component is
     /// controlled, so the shell owns this state and the trace stays in the
     /// transcript instead of opening a reader.
-    expanded_thinking: HashSet<(SessionId, RowId)>,
-    transcript_session_cache: VecDeque<SessionId>,
     command_search: Entity<CommandSearch>,
     command_scope: Option<CommandId>,
     command_hit_count: usize,
@@ -1150,7 +1137,6 @@ pub(crate) struct DesktopRoot {
     last_language: tact_catalog::CatalogLocale,
     mentions_root: Option<PathBuf>,
     prompt_mentions: Vec<PromptMention>,
-    sidebar_query: String,
     rail_search: Entity<gpui_component::input::InputState>,
     _subscriptions: Vec<gpui::Subscription>,
     attachments: Vec<PathBuf>,
@@ -1329,38 +1315,40 @@ impl DesktopRoot {
                 SidebarNavEvent::NewTaskRequested { .. } => {
                     this.dispatch(DesktopIntent::NewSession);
                 }
-                SidebarNavEvent::QueryChanged { query, .. } => {
-                    this.sidebar_query = query.to_string();
-                    cx.notify();
-                }
+                // The nav already owns its query; the shell has nothing to
+                // mirror, so this is only a repaint.
+                SidebarNavEvent::QueryChanged { .. } => cx.notify(),
                 SidebarNavEvent::SectionToggled {
                     section_id,
                     collapsed,
                     ..
                 } => {
-                    if let Some(project_id) = section_id.strip_prefix("sessions-project-") {
-                        let project_id = ProjectId(project_id.to_string());
+                    if let Some(project_id) =
+                        crate::ui::session_rail::project_of_section(section_id)
+                    {
                         if *collapsed {
                             this.collapsed_session_projects.insert(project_id);
                         } else {
                             this.collapsed_session_projects.remove(&project_id);
                         }
                         cx.notify();
-                    } else if section_id.as_ref() == "sessions-pinned" {
+                    } else if section_id.as_ref() == crate::ui::session_rail::PINNED_SECTION_ID {
                         this.pinned_sessions_collapsed = *collapsed;
                         cx.notify();
                     }
                 }
                 SidebarNavEvent::SectionActionRequested { section_id, .. } => {
-                    if let Some(project_id) = section_id.strip_prefix("sessions-project-") {
-                        this.open_remove_project(ProjectId(project_id.to_string()), window, cx);
+                    if let Some(project_id) =
+                        crate::ui::session_rail::project_of_section(section_id)
+                    {
+                        this.open_remove_project(project_id, window, cx);
                     }
                 }
                 SidebarNavEvent::SectionNewSessionRequested { section_id, .. } => {
-                    if let Some(project_id) = section_id.strip_prefix("sessions-project-") {
-                        this.dispatch(DesktopIntent::NewSessionInProject {
-                            project_id: ProjectId(project_id.to_string()),
-                        });
+                    if let Some(project_id) =
+                        crate::ui::session_rail::project_of_section(section_id)
+                    {
+                        this.dispatch(DesktopIntent::NewSessionInProject { project_id });
                     }
                 }
                 SidebarNavEvent::ItemActionRequested { item_id, .. } => {
@@ -1424,7 +1412,6 @@ impl DesktopRoot {
             |this, _, event: &gpui_component::input::InputEvent, window, cx| match event {
                 gpui_component::input::InputEvent::Change => {
                     let query = this.rail_search.read(cx).value().to_string();
-                    this.sidebar_query = query.clone();
                     this.sidebar_nav.update(cx, |nav, cx| {
                         nav.set_query(query, window, cx);
                     });
@@ -1582,11 +1569,7 @@ impl DesktopRoot {
             prompt,
             sidebar_nav,
             extensions_table,
-            assistant_selections: HashMap::new(),
-            transcript_rows: HashMap::new(),
-            pending_row_updates: HashSet::new(),
-            expanded_thinking: HashSet::new(),
-            transcript_session_cache: VecDeque::new(),
+            transcript_cache: TranscriptCache::default(),
             command_search,
             command_scope: None,
             command_hit_count: 0,
@@ -1654,7 +1637,6 @@ impl DesktopRoot {
             last_language: initial_language,
             mentions_root: None,
             prompt_mentions: Vec::new(),
-            sidebar_query: String::new(),
             rail_search,
             _subscriptions: vec![
                 editor_subscription,
@@ -1833,7 +1815,7 @@ impl DesktopRoot {
     }
 
     fn session_title(&self, session: &tact_desktop_core::SessionSummaryView) -> String {
-        session_title_label(
+        crate::ui::session_rail::session_title_label(
             self.snapshot.language,
             &session.title,
             session.message_count,
@@ -1847,189 +1829,28 @@ impl DesktopRoot {
     }
 
     fn sync_sidebar_nav(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let today = chrono::Local::now().date_naive();
-        let mut groups: Vec<(ProjectId, String, String, Vec<SidebarNavItem>)> = Vec::new();
+        // The list itself is built by `ui::session_rail::sections`, which is
+        // pure: it reads the four snapshot fields it needs and returns the
+        // sections. This method's only job is the entity write-back.
+        //
         // `sessions.selected` is set when the click lands, before the new host
         // has produced a snapshot. Prefer it so the rail answers immediately;
         // `session.id` still covers the startup frame where no row is selected.
         let selected = self.snapshot.sessions.selected.as_ref();
         let active_id = selected.or(self.snapshot.session.id.as_ref());
-        let new_session_label = self.text(TextKey::NewSession).to_string();
-        let rename_label = self.text(TextKey::Rename).to_string();
-        let fork_label = self.text(TextKey::Fork).to_string();
-        let pin_label = self.text(TextKey::Pin).to_string();
-        let unpin_label = self.text(TextKey::Unpin).to_string();
-        // Newest activity first, everywhere. The store already returns rows in
-        // this order, but the rail does not own that query — a future source
-        // (a cached catalog, a merged list) must not silently hand the rail
-        // an order of its own, so the sort happens here too. `updated_at`
-        // moves on every appended message, so it *is* "most recent activity".
-        let mut ordered: Vec<&tact_desktop_core::SessionSummaryView> =
-            self.snapshot.sessions.items.iter().collect();
-        ordered.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                // Two sessions touched in the same instant still need a
-                // stable order: falling back to the id keeps the rail from
-                // reshuffling between frames.
-                .then_with(|| left.id.cmp(&right.id))
+        let sections = crate::ui::session_rail::sections(&crate::ui::session_rail::RailLists {
+            sessions: &self.snapshot.sessions.items,
+            projects: &self.snapshot.projects,
+            current_project: Some(&self.snapshot.project),
+            active_session: active_id.map(|id| id.0.as_str()),
+            collapsed: &self.collapsed_session_projects,
+            pinned_collapsed: self.pinned_sessions_collapsed,
+            language: self.snapshot.language,
+            today: chrono::Local::now().date_naive(),
+            now: chrono::Utc::now(),
         });
-        let mut pinned_items: Vec<SidebarNavItem> = Vec::new();
-        for session in ordered {
-            let title = self.session_title(session);
-            let locked = session.locked && active_id != Some(&SessionId(session.id.clone()));
-            let detail = crate::ui::session_rail::session_detail(
-                session,
-                chrono::Utc::now(),
-                self.snapshot.language,
-            );
-            let updated = session.updated_at.with_timezone(&chrono::Local);
-            let trailing = if updated.date_naive() >= today {
-                updated.format("%H:%M").to_string()
-            } else {
-                updated.format("%b %-d").to_string()
-            };
-            let project_name = self
-                .snapshot
-                .projects
-                .iter()
-                .find(|project| project.id.as_ref() == Some(&session.project_id))
-                .map(project_identity_label)
-                .or_else(|| {
-                    (self.snapshot.project.id.as_ref() == Some(&session.project_id))
-                        .then(|| project_identity_label(&self.snapshot.project))
-                })
-                .or_else(|| {
-                    session
-                        .root_dir
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| self.text(TextKey::Projects).to_string());
-            let item = SidebarNavItem::new(session.id.clone(), title)
-                .detail(detail)
-                .trailing(trailing);
-            // A locked row keeps every action the session itself supports.
-            // Rename, Fork and Archive all write the store, not the live host,
-            // so the lock held by another process is no obstacle: renaming a
-            // session that is open elsewhere is exactly the tidy-up a reader
-            // reaches for after the fact, and Fork is the way *into* a session
-            // that is locked, since the branch is a new one to open. The row
-            // stays disabled as a *navigation* target — it cannot be resumed —
-            // which is a different thing from having no menu.
-            let archived = session.archived_at.is_some();
-            let pinned = session.pinned_at.is_some();
-            let item = item
-                .item_action(rename_label.clone(), SidebarNavItemAction::Rename)
-                // Fork branches the transcript at this moment, so it sits
-                // next to Rename among the non-destructive operations.
-                .item_action(fork_label.clone(), SidebarNavItemAction::Fork)
-                // Pin sits above Archive: it is the non-destructive one of the
-                // remaining pair, and the destructive entry stays closest to
-                // the pointer's resting place.
-                .item_action(
-                    if pinned {
-                        unpin_label.clone()
-                    } else {
-                        pin_label.clone()
-                    },
-                    if pinned {
-                        SidebarNavItemAction::Unpin
-                    } else {
-                        SidebarNavItemAction::Pin
-                    },
-                )
-                .item_action(
-                    self.text(if archived {
-                        TextKey::Restore
-                    } else {
-                        TextKey::Archive
-                    })
-                    .to_string(),
-                    if archived {
-                        SidebarNavItemAction::Restore
-                    } else {
-                        SidebarNavItemAction::Archive
-                    },
-                );
-            let item = if locked {
-                item.disabled(true)
-                    .badge(self.text(TextKey::Locked).to_string())
-            } else {
-                item
-            };
-            // A pinned session leaves its project group for the pinned block
-            // at the top. Keeping it in both places would draw the same
-            // session twice, and the second copy would be the one the pointer
-            // is least likely to reach.
-            if pinned {
-                pinned_items.push(item);
-                continue;
-            }
-            let group_id = format!("sessions-project-{}", session.project_id.0);
-            if let Some((_, _, _, items)) = groups
-                .iter_mut()
-                .find(|(project_id, _, _, _)| project_id == &session.project_id)
-            {
-                items.push(item);
-            } else {
-                groups.push((
-                    session.project_id.clone(),
-                    group_id,
-                    project_name,
-                    vec![item],
-                ));
-            }
-        }
-        let (labels, active) = (
-            sidebar_nav_labels(self.snapshot.language),
-            active_id.map(|id| id.0.clone()),
-        );
-        let mut sections: Vec<SidebarSection> = groups
-            .into_iter()
-            .map(|(project_id, id, label, items)| {
-                let count = items.len();
-                SidebarSection::new(SharedString::from(id), SharedString::from(label.clone()))
-                    .leading(project_initials(&label))
-                    .meta(count.to_string())
-                    .action(self.text(TextKey::RemoveProject))
-                    .new_session_action(new_session_label.clone())
-                    .collapsed(self.collapsed_session_projects.contains(&project_id))
-                    .items(items)
-                    // Past this many sessions the project scrolls inside
-                    // itself, so a long project cannot push its neighbours
-                    // past the bottom of the rail.
-                    .cap(SidebarSectionCap::rows(RAIL_SECTION_ROW_CAP))
-            })
-            .collect();
-        // The pinned block leads the rail, above every project group. It is
-        // its own section rather than a flag on the rows because the whole
-        // point of pinning is that the row stops belonging to a project's
-        // recency order. Its heading says Pinned, not Sessions: the rail
-        // already carries a SESSIONS heading above the list, and two headings
-        // with the same word would read as a bug.
-        //
-        // The block has no project identity, so it carries no avatar, no
-        // remove-project action and no New session action — each of those
-        // means "this project", and a pinned set spans projects.
-        if !pinned_items.is_empty() {
-            let pinned_count = pinned_items.len();
-            sections.insert(
-                0,
-                SidebarSection::new("sessions-pinned", self.text(TextKey::Pinned))
-                    .meta(pinned_count.to_string())
-                    .collapsed(self.pinned_sessions_collapsed)
-                    .items(pinned_items)
-                    .cap(SidebarSectionCap::rows(RAIL_SECTION_ROW_CAP)),
-            );
-        }
-        if sections.is_empty() {
-            sections.push(
-                SidebarSection::new("sessions", self.text(TextKey::Sessions)).items(Vec::new()),
-            );
-        }
+        let labels = crate::ui::session_rail::labels(self.snapshot.language);
+        let active = active_id.map(|id| id.0.clone());
         self.sidebar_nav.update(cx, |nav, cx| {
             nav.set_labels(labels, window, cx);
             nav.set_sections(sections, cx);
@@ -2378,13 +2199,13 @@ impl DesktopRoot {
                 let commit_gap = commit.revision > self.last_commit_revision.saturating_add(1);
                 let epoch_changed = self.snapshot.session.epoch != commit.snapshot.session.epoch;
                 if epoch_changed {
-                    self.pending_row_updates.clear();
+                    self.transcript_cache.clear_dirty();
                 }
-                self.pending_row_updates
-                    .extend(commit.dirty_rows.iter().copied());
+                self.transcript_cache
+                    .mark_dirty_rows(commit.dirty_rows.iter().copied());
                 if commit_gap && !epoch_changed {
-                    self.pending_row_updates
-                        .extend(commit.snapshot.transcript.iter().map(|row| row.id));
+                    self.transcript_cache
+                        .mark_all_dirty(&commit.snapshot.transcript);
                 }
                 if epoch_changed {
                     self.submitted_gates.clear();
@@ -2615,7 +2436,7 @@ impl DesktopRoot {
         cx: &mut Context<Self>,
     ) {
         self.snapshot = snapshot;
-        self.transcript_rows.clear();
+        self.transcript_cache.clear_rows();
         let count = self.snapshot.transcript.len();
         self.scroller.update(cx, |state, cx| state.reset(count, cx));
         self.sync_prompt_state(cx);
@@ -2739,8 +2560,9 @@ impl DesktopRoot {
     #[cfg(feature = "ui-capture")]
     pub(crate) fn capture_expand_thinking(&mut self, row: RowId, cx: &mut Context<Self>) {
         let session_id = self.transcript_session_id();
-        self.expanded_thinking.insert((session_id, row));
-        self.pending_row_updates.insert(row);
+        self.transcript_cache
+            .set_thinking_expanded(&session_id, row, true);
+        self.transcript_cache.mark_dirty(row);
         cx.notify();
     }
 
@@ -2973,12 +2795,8 @@ impl DesktopRoot {
             self.snapshot.session.phase,
             SessionPhase::Running | SessionPhase::Starting | SessionPhase::Opening
         );
-        let footer_status: Option<SharedString> = running.then(|| {
-            SharedString::from(match self.snapshot.language {
-                tact_catalog::CatalogLocale::En => "Running · Esc interrupts",
-                tact_catalog::CatalogLocale::Zh => "运行中 · Esc 中断",
-            })
-        });
+        let footer_status: Option<SharedString> =
+            running.then(|| SharedString::from(self.text(TextKey::RunningEscInterrupts)));
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_models(models, cx);
             if !current_model.is_empty() {
@@ -4880,7 +4698,7 @@ impl DesktopRoot {
             .projects
             .iter()
             .find(|project| project.id.as_ref() == Some(&project_id))
-            .map(project_identity_label)
+            .map(crate::ui::session_rail::project_identity_label)
             .unwrap_or_else(|| project_id.0.clone());
         self.remember_focus(window, cx);
         self.set_form(
@@ -4900,19 +4718,17 @@ impl DesktopRoot {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let project = project_identity_label(&self.snapshot.project);
+        let project = crate::ui::session_rail::project_identity_label(&self.snapshot.project);
         let session_label = self
             .snapshot
             .session
             .id
             .as_ref()
             .map(|id| {
-                let raw = id.0.to_string();
-                let short = raw.rsplit('-').next().unwrap_or(&raw);
                 format!(
                     "{} {}",
                     self.text(TextKey::SessionShort),
-                    &short[..short.len().min(4)]
+                    crate::ui::session_rail::short_session_id(&id.0)
                 )
             })
             .unwrap_or_else(|| self.text(TextKey::NoSession).to_string());
@@ -5012,7 +4828,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .line_height(px(12.))
                                             .child(
@@ -5067,7 +4883,7 @@ impl DesktopRoot {
                                             .max_w(px(150.))
                                             .truncate()
                                             .text_xs()
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(branch.to_string()),
                                     )
@@ -5078,7 +4894,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .debug_selector(|| "title-bar-commit".into())
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_size(px(11.))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(commit.to_string()),
@@ -5088,7 +4904,7 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(session_label),
                             )
@@ -5177,7 +4993,7 @@ impl DesktopRoot {
                                     .bg(cx.theme().muted)
                                     .px_1()
                                     .text_xs()
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(keymap::command_center_hint()),
                             )
@@ -5365,7 +5181,7 @@ impl DesktopRoot {
                                         .px(px(5.))
                                         .py(px(1.))
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(cx.theme().muted_foreground)
                                         .child("/"),
                                 )
@@ -5385,7 +5201,7 @@ impl DesktopRoot {
                         div()
                             .flex_1()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(TextKey::Sessions).to_uppercase()),
                     )
@@ -5477,7 +5293,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .child(self.snapshot.sessions.items.len().to_string()),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -5515,7 +5331,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(detail),
                                     ),
@@ -5577,7 +5393,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(keymap::settings_hint()),
                     )
@@ -5596,14 +5412,6 @@ impl DesktopRoot {
     /// workspace that has never been opened has no section at all. This menu
     /// is the rail-level entry point: every project in one list, plus the
     /// folder picker for a brand-new workspace.
-    /// The `+` beside the rail search field: start a session in any registered
-    /// project, or in a directory that is not registered yet.
-    ///
-    /// The rail already offers a per-project New Session action on each section
-    /// header, but that requires finding the section first — and a workspace
-    /// that has never been opened has no section at all. This menu is the
-    /// rail-level entry point: every project in one list, plus the folder
-    /// picker for a brand-new workspace.
     fn render_new_session_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let label = self.text(TextKey::NewSession).to_string();
         let browse_label = self.text(TextKey::OpenProjectFolder).to_string();
@@ -5620,7 +5428,7 @@ impl DesktopRoot {
                 let id = project.id.clone()?;
                 Some((
                     id.clone(),
-                    project_identity_label(project),
+                    crate::ui::session_rail::project_identity_label(project),
                     current_id.as_ref() == Some(&id),
                     project.available,
                 ))
@@ -5633,7 +5441,7 @@ impl DesktopRoot {
                 0,
                 (
                     id,
-                    project_identity_label(&self.snapshot.project),
+                    crate::ui::session_rail::project_identity_label(&self.snapshot.project),
                     true,
                     self.snapshot.project.available,
                 ),
@@ -5689,7 +5497,7 @@ impl DesktopRoot {
                             .pt_1()
                             .pb(px(2.))
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(projects_label.clone()),
                     )
@@ -5841,23 +5649,6 @@ impl DesktopRoot {
             .unwrap_or_else(|| SessionId(format!("epoch-{}", self.snapshot.session.epoch.0)))
     }
 
-    fn touch_transcript_session_cache(&mut self, session_id: &SessionId) {
-        self.transcript_session_cache
-            .retain(|cached| cached != session_id);
-        self.transcript_session_cache.push_front(session_id.clone());
-        while self.transcript_session_cache.len() > TRANSCRIPT_SESSION_CACHE {
-            let Some(evicted) = self.transcript_session_cache.pop_back() else {
-                break;
-            };
-            self.assistant_selections
-                .retain(|(_, cached_session, _), _| cached_session != &evicted);
-            self.transcript_rows
-                .retain(|(cached_session, _), _| cached_session != &evicted);
-            self.expanded_thinking
-                .retain(|(cached_session, _)| cached_session != &evicted);
-        }
-    }
-
     fn sync_assistant_selections(
         &mut self,
         transcript: &tact_desktop_core::TranscriptView,
@@ -5865,21 +5656,7 @@ impl DesktopRoot {
         session_id: &SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> HashMap<(String, SessionId, RowId), Entity<SelectionActions>> {
-        fn assistant_text_style(appearance: Appearance) -> TextViewStyle {
-            TextViewStyle {
-                paragraph_gap: gpui::rems(0.56),
-                heading_font_size: Some(std::sync::Arc::new(|level, _base| match level {
-                    1 => px(21.),
-                    2 => px(18.),
-                    3 => px(16.),
-                    _ => px(13.),
-                })),
-                is_dark: appearance == Appearance::Dark,
-                ..Default::default()
-            }
-        }
-
+    ) {
         fn configure_selection(
             selection: &Entity<SelectionActions>,
             language: tact_catalog::CatalogLocale,
@@ -5903,31 +5680,29 @@ impl DesktopRoot {
         let language = self.snapshot.language;
         let appearance = self.snapshot.appearance;
         let mut live = HashSet::new();
-        let mut selections = HashMap::new();
         for row in transcript.iter() {
             let RowBody::Assistant(assistant) = &row.body else {
                 continue;
             };
             live.insert(row.id);
-            let key = (scope.to_string(), session_id.clone(), row.id);
-            let cached = self.assistant_selections.get(&key).map(|entry| {
-                (
-                    entry.row.clone(),
-                    entry.selection.clone(),
-                    entry.language,
-                    entry.appearance,
-                )
-            });
+            let cached = self
+                .transcript_cache
+                .selection(scope, session_id, row.id)
+                .map(|entry| {
+                    (
+                        entry.row.clone(),
+                        entry.selection.clone(),
+                        entry.language,
+                        entry.appearance,
+                    )
+                });
             if let Some((cached_row, selection, cached_language, cached_appearance)) = cached {
                 if Arc::ptr_eq(&cached_row, row) {
                     if cached_language != language || cached_appearance != appearance {
                         configure_selection(&selection, language, appearance, cx);
-                        if let Some(entry) = self.assistant_selections.get_mut(&key) {
-                            entry.language = language;
-                            entry.appearance = appearance;
-                        }
+                        self.transcript_cache
+                            .set_selection_style(scope, session_id, row.id, language, appearance);
                     }
-                    selections.insert(key, selection);
                     continue;
                 }
                 let display_markdown = assistant_display_markdown(
@@ -5940,16 +5715,17 @@ impl DesktopRoot {
                 if cached_language != language || cached_appearance != appearance {
                     configure_selection(&selection, language, appearance, cx);
                 }
-                self.assistant_selections.insert(
-                    key.clone(),
+                self.transcript_cache.insert_selection(
+                    scope,
+                    session_id,
+                    row.id,
                     AssistantSelection {
                         row: row.clone(),
-                        selection: selection.clone(),
+                        selection,
                         language,
                         appearance,
                     },
                 );
-                selections.insert(key, selection);
                 continue;
             }
             let display_markdown = assistant_display_markdown(
@@ -5991,22 +5767,20 @@ impl DesktopRoot {
                 },
             );
             self._subscriptions.push(subscription);
-            self.assistant_selections.insert(
-                key.clone(),
+            self.transcript_cache.insert_selection(
+                scope,
+                session_id,
+                row.id,
                 AssistantSelection {
                     row: row.clone(),
-                    selection: selection.clone(),
+                    selection,
                     language,
                     appearance,
                 },
             );
-            selections.insert(key, selection);
         }
-        self.assistant_selections
-            .retain(|(key_scope, key_session, row_id), _| {
-                key_session != session_id || key_scope != scope || live.contains(row_id)
-            });
-        selections
+        self.transcript_cache
+            .retain_live_selections(scope, session_id, &live);
     }
 
     /// The run room's page tabs: the conversation and the trajectory ledger
@@ -6373,16 +6147,15 @@ impl DesktopRoot {
                 .into_any_element();
         }
         let session_id = self.transcript_session_id();
-        self.touch_transcript_session_cache(&session_id);
+        self.transcript_cache.touch_session(&session_id);
         let process_rows = transcript.iter().cloned().collect::<Vec<_>>();
         let process_layout = Arc::new(build_process_layout(&process_rows));
-        let assistant_selections =
-            self.sync_assistant_selections(&transcript, "main", &session_id, window, cx);
+        self.sync_assistant_selections(&transcript, "main", &session_id, window, cx);
         let row_views = self.sync_transcript_row_views(
             &transcript,
             &session_id,
             snapshot.clone(),
-            &assistant_selections,
+            "main",
             &process_layout.yielded_plans,
             cx,
         );
@@ -6421,11 +6194,7 @@ impl DesktopRoot {
             .session
             .id
             .as_ref()
-            .map(|id| {
-                let raw = id.0.to_string();
-                let short = raw.rsplit('-').next().unwrap_or(&raw);
-                short[..short.len().min(4)].to_uppercase()
-            })
+            .map(|id| crate::ui::session_rail::short_session_badge(&id.0))
             .unwrap_or_else(|| "—".to_string());
         let elapsed = self
             .snapshot
@@ -6472,16 +6241,16 @@ impl DesktopRoot {
                             } else {
                                 cx.theme().muted_foreground
                             }))
-                            .child(div().font_family("Lilex").child(format!(
+                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
                                 "{} {session_label}",
                                 self.text(TextKey::RunLabel).to_uppercase()
                             )))
                             .child(div().h(px(1.)).w(px(16.)).bg(cx.theme().border))
-                            .child(div().font_family("Lilex").child(format!(
+                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
                                 "{elapsed} {}",
                                 self.text(TextKey::ElapsedLabel).to_uppercase()
                             )))
-                            .child(div().font_family("Lilex").child(format!(
+                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
                                 "{} {turns}",
                                 self.text(TextKey::TurnLabel).to_uppercase()
                             ))),
@@ -6495,7 +6264,7 @@ impl DesktopRoot {
                             * self.snapshot.text_scale;
                         div()
                             .max_w(px(900.))
-                            .font_family("SF Pro Display")
+                            .font_family(theme::DISPLAY_FONT_FAMILY)
                             .font_semibold()
                             .when(cjk_title, |title| {
                                 title
@@ -6548,26 +6317,24 @@ impl DesktopRoot {
         transcript: &TranscriptView,
         session_id: &SessionId,
         snapshot: Arc<DesktopSnapshot>,
-        assistant_selections: &HashMap<(String, SessionId, RowId), Entity<SelectionActions>>,
+        scope: &str,
         yielded_plans: &HashSet<RowId>,
         cx: &mut Context<Self>,
     ) -> Vec<Entity<TranscriptRowView>> {
         let live = transcript.iter().map(|row| row.id).collect::<HashSet<_>>();
-        self.transcript_rows.retain(|(cached_session, row_id), _| {
-            cached_session != session_id || live.contains(row_id)
-        });
+        self.transcript_cache.retain_live_rows(session_id, &live);
         let mut views = Vec::with_capacity(transcript.len());
         for row in transcript.iter() {
-            let key = (session_id.clone(), row.id);
-            let selection = assistant_selections
-                .get(&("main".to_string(), session_id.clone(), row.id))
-                .cloned();
+            let selection = self
+                .transcript_cache
+                .selection(scope, session_id, row.id)
+                .map(|entry| entry.selection.clone());
             let thinking_open = self
-                .expanded_thinking
-                .contains(&(session_id.clone(), row.id));
+                .transcript_cache
+                .is_thinking_expanded(session_id, row.id);
             let plan_yields = yielded_plans.contains(&row.id);
-            let cached_view = self.transcript_rows.get(&key).cloned();
-            let needs_update = self.pending_row_updates.contains(&row.id)
+            let cached_view = self.transcript_cache.row(session_id, row.id).cloned();
+            let needs_update = self.transcript_cache.is_dirty(row.id)
                 || cached_view
                     .as_ref()
                     .is_none_or(|view| !Arc::ptr_eq(&view.read(cx).row, row));
@@ -6605,12 +6372,13 @@ impl DesktopRoot {
                     gate_focus: cx.focus_handle(),
                     hovered: false,
                 });
-                self.transcript_rows.insert(key, view.clone());
+                self.transcript_cache
+                    .insert_row(session_id, row.id, view.clone());
                 view
             };
             views.push(view);
         }
-        self.pending_row_updates.clear();
+        self.transcript_cache.clear_dirty();
         views
     }
 
@@ -6621,7 +6389,8 @@ impl DesktopRoot {
     /// opacity is derived from is what actually proves the reveal.
     #[cfg(test)]
     fn hover_reveals_row(&self, row_id: u64, cx: &mut Context<Self>) -> Option<bool> {
-        self.transcript_rows
+        self.transcript_cache
+            .rows_ref()
             .values()
             .find(|view| view.read(cx).row.id.value() == row_id)
             .map(|view| view.read(cx).hovered)
@@ -6630,7 +6399,8 @@ impl DesktopRoot {
     /// Whether the row at `row_id` offers the Fork action at all.
     #[cfg(test)]
     fn row_offers_fork(&self, row_id: u64, cx: &mut Context<Self>) -> Option<bool> {
-        self.transcript_rows
+        self.transcript_cache
+            .rows_ref()
             .values()
             .find(|view| view.read(cx).row.id.value() == row_id)
             .map(|view| view.read(cx).offers_fork())
@@ -6731,7 +6501,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(match self.snapshot.language {
                                 tact_catalog::CatalogLocale::En => "INSPECTOR",
@@ -6776,7 +6546,7 @@ impl DesktopRoot {
     fn kicker(text: impl Into<SharedString>, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
         div()
             .text_size(px(10.))
-            .font_family("Lilex")
+            .font_family(theme::MONO_FONT_FAMILY)
             .text_color(cx.theme().muted_foreground)
             .child(text.into())
     }
@@ -6788,7 +6558,7 @@ impl DesktopRoot {
     ) -> impl IntoElement {
         div()
             .text_size(px(11.))
-            .font_family("Lilex")
+            .font_family(theme::MONO_FONT_FAMILY)
             .when(accent, |line| line.text_color(cx.theme().primary))
             .when(!accent, |line| line.text_color(cx.theme().muted_foreground))
             .truncate()
@@ -7001,7 +6771,7 @@ impl DesktopRoot {
                                                 .border_1()
                                                 .border_color(cx.theme().primary)
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(cx.theme().link)
                                                 .flex()
                                                 .items_center()
@@ -7044,10 +6814,7 @@ impl DesktopRoot {
                             .child(Self::kicker("LIVE", cx)),
                     )
                     .child(signal_row(
-                        match self.snapshot.language {
-                            tact_catalog::CatalogLocale::En => "Main agent",
-                            tact_catalog::CatalogLocale::Zh => "主代理",
-                        },
+                        self.text(TextKey::MainAgent),
                         phase.to_string(),
                         cx.theme().success,
                         cx,
@@ -7205,7 +6972,7 @@ impl DesktopRoot {
                 div()
                     .pt(px(4.))
                     .text_size(px(10.))
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_color(cx.theme().muted_foreground)
                     .child(match self.snapshot.language {
                         tact_catalog::CatalogLocale::En => {
@@ -7251,7 +7018,7 @@ impl DesktopRoot {
                             .id("background-inspector-running")
                             .debug_selector(|| "background-inspector-running".into())
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{running}/{}", tasks.len())),
                     ),
@@ -8078,7 +7845,7 @@ impl DesktopRoot {
                             if let Some(row) = this.snapshot.transcript.get(index) {
                                 let session_id = this.transcript_session_id();
                                 if let Some(view) =
-                                    this.transcript_rows.get(&(session_id, row.id)).cloned()
+                                    this.transcript_cache.row(&session_id, row.id).cloned()
                                 {
                                     let focus = view.read(cx).gate_focus.clone();
                                     focus.focus(window, cx);
@@ -8176,7 +7943,7 @@ impl DesktopRoot {
                             div()
                                 .flex_none()
                                 .text_xs()
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(count.to_string()),
                         )
@@ -8216,7 +7983,7 @@ impl DesktopRoot {
                         div()
                             .flex_none()
                             .text_xs()
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{painted:02}")),
                     )
@@ -8495,7 +8262,7 @@ impl DesktopRoot {
         div()
             .flex_none()
             .text_xs()
-            .font_family("Lilex")
+            .font_family(theme::MONO_FONT_FAMILY)
             .text_color(cx.theme().muted_foreground)
             .child(parts.join("  "))
             .into_any_element()
@@ -8938,7 +8705,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{}", overlay.suggestions.len())),
                     ),
@@ -9391,80 +9158,41 @@ impl DesktopRoot {
         let overlay = self.overlay.clone()?;
         match overlay {
             Overlay::CommandCenter => {
-                let compact = f32::from(window.viewport_size().height) < 420.0;
-                if compact {
-                    self.command_search
-                        .update(cx, |search, cx| search.set_caption(None, cx));
-                } else {
-                    let total =
-                        tact_desktop_core::catalog_entries(tact_catalog::builtins()).count();
-                    let caption = match self.snapshot.language {
-                        tact_catalog::CatalogLocale::En => format!(
-                            "{} · {} OF {} · TYPE TO SEARCH",
-                            if self.command_query.trim().is_empty() {
-                                "RECENT COMMANDS"
-                            } else {
-                                "RESULTS"
-                            },
-                            self.command_hit_count,
-                            total
-                        ),
-                        tact_catalog::CatalogLocale::Zh => format!(
-                            "{} · {} / {} · 输入以搜索",
-                            if self.command_query.trim().is_empty() {
-                                "最近命令"
-                            } else {
-                                "搜索结果"
-                            },
-                            self.command_hit_count,
-                            total
-                        ),
-                    };
-                    self.command_search.update(cx, |search, cx| {
-                        search.set_caption(Some(caption.into()), cx)
-                    });
-                }
-                Some(
-                    v_flex()
-                        .id("command-center-overlay")
-                        .debug_selector(|| "command-center-overlay".into())
-                        .role(Role::Dialog)
-                        .aria_label(self.text(TextKey::CommandCenter))
-                        .w(px(
-                            (f32::from(window.viewport_size().width) - 32.0).clamp(320.0, 700.0)
-                        ))
-                        .max_h(overlay_height(window, 620.))
-                        .gap(px(10.))
-                        .px(px(15.))
-                        .pt(px(14.))
-                        .pb(px(10.))
-                        .rounded(px(13.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().popover)
-                        .shadow_lg()
-                        .overflow_y_scroll()
-                        .child(self.command_search.clone())
-                        .when(!compact, |dialog| {
-                            let hints = match self.snapshot.language {
-                                tact_catalog::CatalogLocale::En => {
-                                    ["↑↓ move", "↵ run", "Esc close"]
-                                }
-                                tact_catalog::CatalogLocale::Zh => {
-                                    ["↑↓ 移动", "↵ 运行", "Esc 关闭"]
-                                }
-                            };
-                            dialog.child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_3()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .children(hints),
-                            )
-                        })
-                        .into_any_element(),
-                )
+                let compact = command_center::is_compact(f32::from(window.viewport_size().height));
+                // The caption is the palette's group label; it is only built
+                // when the dialog is tall enough to show it, which is also the
+                // only case that pays for counting the catalog.
+                // The catalog count is what both the caption and the spoken
+                // summary report, so it is computed once.
+                let total = tact_desktop_core::catalog_entries(tact_catalog::builtins()).count();
+                let caption: Option<String> = (!compact).then(|| {
+                    command_center::caption(
+                        self.snapshot.language,
+                        &self.command_query,
+                        self.command_hit_count,
+                        total,
+                    )
+                });
+                let description = command_center::summary(
+                    self.snapshot.language,
+                    &self.command_query,
+                    self.command_hit_count,
+                    total,
+                );
+                self.command_search.update(cx, |search, cx| {
+                    search.set_caption(caption.clone().map(Into::into), cx)
+                });
+                Some(command_center::render(
+                    command_center::CommandCenterScene {
+                        search: self.command_search.clone(),
+                        aria_label: self.text(TextKey::CommandCenter).into(),
+                        aria_description: description.into(),
+                        viewport_width: f32::from(window.viewport_size().width),
+                        max_height: overlay_height(window, 620.),
+                        hints: (!compact).then(|| command_center::hints(self.snapshot.language)),
+                    },
+                    cx,
+                ))
             }
             Overlay::Settings => Some(self.render_settings_overlay(window, cx)),
             Overlay::Form(form) => {
@@ -10162,21 +9890,19 @@ impl DesktopRoot {
             .as_ref()
             .map(yielded_plans_of)
             .unwrap_or_default();
-        let selections = transcript
-            .as_ref()
-            .map(|transcript| {
-                self.sync_assistant_selections(transcript, &child_id, &session_id, window, cx)
-            })
-            .unwrap_or_default();
+        if let Some(transcript) = transcript.as_ref() {
+            self.sync_assistant_selections(transcript, &child_id, &session_id, window, cx);
+        }
         let rows = transcript
             .as_ref()
             .map(|transcript| {
                 transcript
                     .iter()
                     .map(|row| {
-                        let selection = selections
-                            .get(&(child_id.clone(), session_id.clone(), row.id))
-                            .cloned();
+                        let selection = self
+                            .transcript_cache
+                            .selection(&child_id, &session_id, row.id)
+                            .map(|entry| entry.selection.clone());
                         transcript_row_element(
                             row,
                             &self.snapshot,
@@ -10227,7 +9953,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(match self.snapshot.language {
                                                 tact_catalog::CatalogLocale::En => "SUBAGENT",
@@ -10282,7 +10008,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().success)
                                             .child(phase),
                                     ),
@@ -10290,15 +10016,12 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
                                         "{} {}",
                                         self.snapshot.runtime.turns_taken,
-                                        match self.snapshot.language {
-                                            tact_catalog::CatalogLocale::En => "turns",
-                                            tact_catalog::CatalogLocale::Zh => "轮",
-                                        }
+                                        self.text(TextKey::TurnsUnit)
                                     )),
                             ),
                     ),
@@ -10609,13 +10332,13 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(TextKey::SlashCommand)),
                     )
                     .child(
                         div()
-                            .font_family("SF Pro Display")
+                            .font_family(theme::DISPLAY_FONT_FAMILY)
                             .text_size(px(26.))
                             .font_semibold()
                             .child(match self.snapshot.language {
@@ -10665,14 +10388,14 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(TextKey::HookSources)),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "{pending_sources} {}",
@@ -11073,10 +10796,7 @@ impl DesktopRoot {
                                                     "run-mcp-prompt-{}/{}",
                                                     prompt.server, prompt.name
                                                 ),
-                                                match self.snapshot.language {
-                                                    tact_catalog::CatalogLocale::En => "Run",
-                                                    tact_catalog::CatalogLocale::Zh => "运行",
-                                                },
+                                                self.text(TextKey::Run),
                                                 DesktopIntent::InvokeCommand {
                                                     id: CommandId::BuiltinPath {
                                                         root: BuiltinCommand::Mcp,
@@ -11098,10 +10818,7 @@ impl DesktopRoot {
                                                     "run-mcp-prompt-{}/{}",
                                                     prompt.server, prompt.name
                                                 ),
-                                                match self.snapshot.language {
-                                                    tact_catalog::CatalogLocale::En => "Run",
-                                                    tact_catalog::CatalogLocale::Zh => "运行",
-                                                },
+                                                self.text(TextKey::Run),
                                                 FormAction::McpPrompt {
                                                     server: prompt.server.clone(),
                                                     name: prompt.name.clone(),
@@ -11561,7 +11278,7 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(match (self.snapshot.language, manage) {
                                         (tact_catalog::CatalogLocale::En, true) => {
@@ -11574,7 +11291,7 @@ impl DesktopRoot {
                             )
                             .child(
                                 div()
-                                    .font_family("SF Pro Display")
+                                    .font_family(theme::DISPLAY_FONT_FAMILY)
                                     .when(manage, |title| title.text_size(px(26.)))
                                     .when(!manage, |title| title.text_size(px(22.)))
                                     .font_semibold()
@@ -11705,7 +11422,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(if manage {
                                 if tab == ExtensionsTab::Skills {
@@ -11837,24 +11554,28 @@ impl DesktopRoot {
                         .collapsed_session_projects
                         .contains(&session.project_id);
                 if previous_project.as_ref() != Some(&session.project_id) {
-                    let project_name = self
-                        .snapshot
-                        .projects
-                        .iter()
-                        .find(|project| project.id.as_ref() == Some(&session.project_id))
-                        .map(project_identity_label)
-                        .or_else(|| {
-                            (self.snapshot.project.id.as_ref() == Some(&session.project_id))
-                                .then(|| project_identity_label(&self.snapshot.project))
-                        })
-                        .or_else(|| {
-                            session
-                                .root_dir
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| "—".into());
+                    let project_name =
+                        self.snapshot
+                            .projects
+                            .iter()
+                            .find(|project| project.id.as_ref() == Some(&session.project_id))
+                            .map(crate::ui::session_rail::project_identity_label)
+                            .or_else(|| {
+                                (self.snapshot.project.id.as_ref() == Some(&session.project_id))
+                                    .then(|| {
+                                        crate::ui::session_rail::project_identity_label(
+                                            &self.snapshot.project,
+                                        )
+                                    })
+                            })
+                            .or_else(|| {
+                                session
+                                    .root_dir
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| "—".into());
                     let count = project_counts
                         .get(&session.project_id)
                         .copied()
@@ -11867,7 +11588,7 @@ impl DesktopRoot {
                             format!("{project_name}，{count} 个会话")
                         }
                     };
-                    let initials = project_initials(&project_name);
+                    let initials = crate::ui::session_rail::project_initials(&project_name);
                     let toggle_project = session.project_id.clone();
                     let toggle_key_project = toggle_project.clone();
                     output.push(
@@ -11978,8 +11699,7 @@ impl DesktopRoot {
                     session.locked && self.snapshot.session.id.as_ref() != Some(&session_id);
                 let current = self.snapshot.session.id.as_ref() == Some(&session_id);
                 let resume_id = session_id.clone();
-                let short_id = session.id.rsplit('-').next().unwrap_or(&session.id);
-                let short_id = &short_id[..short_id.len().min(4)];
+                let short_id = crate::ui::session_rail::short_session_id(&session.id);
                 let branch = self
                     .snapshot
                     .projects
@@ -11998,11 +11718,16 @@ impl DesktopRoot {
                     self.text(TextKey::SessionShort),
                     short_id
                 );
-                let when = relative_session_time(session.updated_at, self.snapshot.language);
-                let messages = match self.snapshot.language {
-                    tact_catalog::CatalogLocale::Zh => format!("{} 条", session.message_count),
-                    _ => format!("{} msgs", session.message_count),
-                };
+                let when = crate::ui::session_rail::relative_time(
+                    session.updated_at,
+                    chrono::Utc::now(),
+                    self.snapshot.language,
+                );
+                let messages = crate::ui::session_rail::message_count_label(
+                    session.message_count,
+                    self.snapshot.language,
+                    crate::ui::session_rail::MessageCountForm::Column,
+                );
                 let dot = if locked {
                     cx.theme().warning
                 } else if archived {
@@ -12163,7 +11888,7 @@ impl DesktopRoot {
                                                     div()
                                                         .truncate()
                                                         .text_size(px(10.))
-                                                        .font_family("Lilex")
+                                                        .font_family(theme::MONO_FONT_FAMILY)
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child(subtitle.clone()),
                                                 ),
@@ -12174,7 +11899,7 @@ impl DesktopRoot {
                                                 .w(px(72.))
                                                 .text_right()
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(when.clone()),
                                         )
@@ -12184,7 +11909,7 @@ impl DesktopRoot {
                                                 .w(px(56.))
                                                 .text_right()
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(messages.clone()),
                                         )
@@ -12275,8 +12000,8 @@ impl DesktopRoot {
             let count = project.id.as_ref().filter(|_| project.available).map(|id| {
                 crate::ui::session_manager::project_session_count(id, &self.snapshot.sessions.items)
             });
-            let project_label = project_identity_label(project);
-            let initials = project_initials(&project_label);
+            let project_label = crate::ui::session_rail::project_identity_label(project);
+            let initials = crate::ui::session_rail::project_initials(&project_label);
             let detail = match (self.snapshot.language, count) {
                 (tact_catalog::CatalogLocale::Zh, Some(count)) => {
                     format!("{count} 个会话")
@@ -12350,7 +12075,7 @@ impl DesktopRoot {
                         row.child(
                             div()
                                 .flex_none()
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(count.to_string()),
@@ -12484,7 +12209,7 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(match self.snapshot.language {
                                         tact_catalog::CatalogLocale::En => "SESSION MANAGER",
@@ -12493,7 +12218,7 @@ impl DesktopRoot {
                             )
                             .child(
                                 div()
-                                    .font_family("SF Pro Display")
+                                    .font_family(theme::DISPLAY_FONT_FAMILY)
                                     .text_size(px(24.))
                                     .font_semibold()
                                     .child(match self.snapshot.language {
@@ -12546,7 +12271,7 @@ impl DesktopRoot {
                                     .px(px(8.))
                                     .py(px(6.))
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(self.text(TextKey::Projects).to_uppercase()),
                             )
@@ -12605,7 +12330,9 @@ impl DesktopRoot {
                                 let group_label = if self.session_project_filter.is_none() {
                                     all_projects_label.to_string()
                                 } else {
-                                    project_identity_label(&self.snapshot.project)
+                                    crate::ui::session_rail::project_identity_label(
+                                        &self.snapshot.project,
+                                    )
                                 };
                                 h_flex()
                                     .w_full()
@@ -12622,7 +12349,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!(
                                                 "{visible_count} {}",
@@ -12693,7 +12420,7 @@ impl DesktopRoot {
                     .py(px(8.))
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_size(px(10.))
                     .text_color(cx.theme().muted_foreground)
                     .children(
@@ -12749,8 +12476,8 @@ impl Render for DesktopRoot {
         window.set_rem_size(px(16.0 * self.snapshot.text_scale));
         if self.snapshot.language != self.last_language {
             self.last_language = self.snapshot.language;
-            self.pending_row_updates
-                .extend(self.snapshot.transcript.iter().map(|row| row.id));
+            self.transcript_cache
+                .mark_all_dirty(&self.snapshot.transcript);
             let sessions_placeholder = i18n::text(self.snapshot.language, TextKey::SearchSessions);
             let extensions_placeholder =
                 i18n::text(self.snapshot.language, TextKey::SearchExtensions);
@@ -13335,46 +13062,6 @@ fn truncate_display_text(text: &str, max_columns: usize) -> String {
     truncated
 }
 
-fn relative_session_time(
-    updated_at: chrono::DateTime<chrono::Utc>,
-    locale: tact_catalog::CatalogLocale,
-) -> String {
-    let delta = chrono::Utc::now().signed_duration_since(updated_at);
-    let minutes = delta.num_minutes();
-    match locale {
-        tact_catalog::CatalogLocale::Zh => {
-            if minutes < 1 {
-                "刚刚".into()
-            } else if minutes < 60 {
-                format!("{minutes} 分钟前")
-            } else if delta.num_hours() < 24 {
-                format!("{} 小时前", delta.num_hours())
-            } else if delta.num_days() == 1 {
-                "昨天".into()
-            } else if delta.num_days() < 7 {
-                format!("{} 天前", delta.num_days())
-            } else {
-                updated_at.format("%m月%d日").to_string()
-            }
-        }
-        tact_catalog::CatalogLocale::En => {
-            if minutes < 1 {
-                "now".into()
-            } else if minutes < 60 {
-                format!("{minutes}m ago")
-            } else if delta.num_hours() < 24 {
-                format!("{}h ago", delta.num_hours())
-            } else if delta.num_days() == 1 {
-                "Yesterday".into()
-            } else if delta.num_days() < 7 {
-                format!("{}d ago", delta.num_days())
-            } else {
-                updated_at.format("%b %d").to_string()
-            }
-        }
-    }
-}
-
 fn is_cjk_title(locale: tact_catalog::CatalogLocale, title: &str) -> bool {
     locale == tact_catalog::CatalogLocale::Zh
         && title
@@ -13415,6 +13102,10 @@ fn setting_display_value(id: SettingId, snapshot: &DesktopSnapshot) -> String {
             Appearance::Dark => "dark".into(),
         },
         SettingId::ThemeFamily => snapshot.theme.label().into(),
+        // Not the catalog's `TextKey::English` (`英文`): a language picker names
+        // each language *in itself*, so the Chinese option reads `中文`, not
+        // "Chinese"/"英文". The pair is deliberately asymmetric and stays
+        // inline; `Self::Language` is the only setting that does this.
         SettingId::Language => match snapshot.language {
             tact_catalog::CatalogLocale::En => "English".into(),
             tact_catalog::CatalogLocale::Zh => "中文".into(),
@@ -13483,33 +13174,6 @@ fn optional_number(value: Option<u64>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "—".into())
-}
-
-fn project_initials(project: &str) -> String {
-    let segments = project
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    let letters = segments
-        .iter()
-        .rev()
-        .take(2)
-        .filter_map(|segment| segment.chars().find(|ch| ch.is_alphanumeric()))
-        .collect::<String>();
-    let letters = if letters.is_empty() {
-        "T".to_string()
-    } else {
-        letters.chars().rev().collect()
-    };
-    letters.to_uppercase()
-}
-
-fn project_identity_label(project: &tact_desktop_core::ProjectView) -> String {
-    project
-        .repository
-        .as_ref()
-        .map(|repository| repository.to_string())
-        .unwrap_or_else(|| project.display_name.to_string())
 }
 
 fn action_button(
@@ -13927,37 +13591,6 @@ fn plan_card_labels(locale: tact_catalog::CatalogLocale) -> PlanCardLabels {
     }
 }
 
-fn sidebar_nav_labels(locale: tact_catalog::CatalogLocale) -> SidebarNavLabels {
-    match locale {
-        tact_catalog::CatalogLocale::En => SidebarNavLabels {
-            workspace: "Workspace navigation".into(),
-            filter: "Search sessions by title or id".into(),
-            tree: "Session navigation items".into(),
-            new_task: "New run".into(),
-            collapse: "Collapse sessions".into(),
-            expand: "Expand sessions".into(),
-            no_items: "No sessions".into(),
-            no_matches: "No matching sessions".into(),
-            badge_prefix: "Badge".into(),
-            contains_selected: "Contains selected item".into(),
-            unavailable: "Unavailable".into(),
-        },
-        tact_catalog::CatalogLocale::Zh => SidebarNavLabels {
-            workspace: "工作区导航".into(),
-            filter: "按标题或 ID 搜索会话".into(),
-            tree: "会话导航项".into(),
-            new_task: "新建运行".into(),
-            collapse: "收起会话栏".into(),
-            expand: "展开会话栏".into(),
-            no_items: "暂无会话".into(),
-            no_matches: "没有匹配的会话".into(),
-            badge_prefix: "标记".into(),
-            contains_selected: "包含当前选中项".into(),
-            unavailable: "不可用".into(),
-        },
-    }
-}
-
 fn thinking_labels(locale: tact_catalog::CatalogLocale) -> ThinkingLabels {
     match locale {
         tact_catalog::CatalogLocale::En => ThinkingLabels::default(),
@@ -14127,7 +13760,7 @@ fn transcript_row_element(
                                     div()
                                         .debug_selector(move || format!("user-time-{id}"))
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(time.to_string()),
                                 )
@@ -14165,7 +13798,7 @@ fn transcript_row_element(
                     .rounded(px(8.))
                     .bg(snapshot_ink(snapshot))
                     .text_size(px(10.))
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .font_semibold()
                     .text_color(snapshot_canvas(snapshot))
                     .flex()
@@ -14211,7 +13844,7 @@ fn transcript_row_element(
                         .border_color(snapshot_row_border(snapshot))
                         .text_color(snapshot_accent(snapshot))
                         .text_size(px(16.))
-                        .font_family("SF Pro Display")
+                        .font_family(theme::DISPLAY_FONT_FAMILY)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -14237,7 +13870,7 @@ fn transcript_row_element(
                                     line.child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(snapshot_row_muted(snapshot))
                                             .child(time.to_string()),
                                     )
@@ -14245,7 +13878,7 @@ fn transcript_row_element(
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(format!(
                                             "· {}",
@@ -14455,7 +14088,7 @@ fn transcript_row_element(
                             div()
                                 .flex_none()
                                 .text_size(px(10.))
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_row_muted(snapshot))
                                 .child(detail.to_string()),
                         )
@@ -14466,7 +14099,7 @@ fn transcript_row_element(
                             .w(px(22.))
                             .text_right()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(snapshot_row_muted(snapshot))
                             .child(format!("{:02}", index + 1)),
                     )
@@ -14501,7 +14134,7 @@ fn transcript_row_element(
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(plan_step_label(
                                             plan.steps.len(),
@@ -14525,7 +14158,7 @@ fn transcript_row_element(
                                         .child(
                                             div()
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(snapshot_theme_success(snapshot))
                                                 .child(plan_status_label(
                                                     executing,
@@ -14567,14 +14200,14 @@ fn transcript_row_element(
                         .on_event(move |event, _, cx| {
                             let ThinkingEvent::Toggled { open, .. } = event;
                             let open = *open;
-                            let thinking_key = (session_id.clone(), row_id);
+                            let thinking_session = session_id.clone();
                             let _ = reader_weak.update(cx, |this, cx| {
-                                if open {
-                                    this.expanded_thinking.insert(thinking_key.clone());
-                                } else {
-                                    this.expanded_thinking.remove(&thinking_key);
-                                }
-                                this.pending_row_updates.insert(row_id);
+                                this.transcript_cache.set_thinking_expanded(
+                                    &thinking_session,
+                                    row_id,
+                                    open,
+                                );
+                                this.transcript_cache.mark_dirty(row_id);
                                 cx.notify();
                             });
                         }),
@@ -14792,7 +14425,7 @@ fn transcript_row_element(
                                         .flex_none()
                                         .max_w(px(220.))
                                         .truncate()
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_size(px(10.))
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(source.to_string()),
@@ -15567,7 +15200,7 @@ fn gate_element(
                     .flex_none()
                     .text_size(px(10.))
                     .font_semibold()
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_color(snapshot_ink(snapshot))
                     .child(name),
             )
@@ -15585,7 +15218,7 @@ fn gate_element(
                     div()
                         .flex_none()
                         .text_size(px(10.))
-                        .font_family("Lilex")
+                        .font_family(theme::MONO_FONT_FAMILY)
                         .text_color(tone)
                         .child(outcome),
                 )
@@ -15703,7 +15336,7 @@ fn gate_element(
                             line.child(
                                 div()
                                     .text_size(px(9.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(hint_color)
                                     .opacity(0.75)
                                     .rounded(px(3.))
@@ -15761,7 +15394,7 @@ fn gate_element(
             .border_1()
             .border_color(snapshot_theme_warning(snapshot))
             .text_size(px(20.))
-            .font_family("SF Pro Display")
+            .font_family(theme::DISPLAY_FONT_FAMILY)
             .text_color(snapshot_theme_warning(snapshot))
             .flex()
             .items_center()
@@ -15774,7 +15407,7 @@ fn gate_element(
             .child(
                 div()
                     .text_size(px(10.))
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_color(snapshot_theme_warning(snapshot))
                     .child(kicker),
             )
@@ -15812,7 +15445,7 @@ fn gate_element(
                                 .px(px(12.))
                                 .py(px(8.))
                                 .text_size(px(12.))
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_ink(snapshot))
                                 .child(command),
                         ),
@@ -16032,7 +15665,7 @@ fn gate_element(
                 .child(
                     div()
                         .text_size(px(10.))
-                        .font_family("Lilex")
+                        .font_family(theme::MONO_FONT_FAMILY)
                         .text_color(snapshot_row_muted(snapshot))
                         .child(kicker),
                 )
@@ -16057,7 +15690,7 @@ fn gate_element(
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_row_muted(snapshot))
                                 .child(status),
                         )
@@ -16221,10 +15854,7 @@ fn transcript_row_style() -> gpui::StyleRefinement {
 /// The rail's quick-filter placeholder, short enough for the 250px rail in
 /// both locales.
 fn rail_search_placeholder(locale: tact_catalog::CatalogLocale) -> &'static str {
-    match locale {
-        tact_catalog::CatalogLocale::En => "Find a session",
-        tact_catalog::CatalogLocale::Zh => "查找会话",
-    }
+    i18n::text(locale, TextKey::FindSession)
 }
 
 /// The plan card's status pill.
@@ -16364,22 +15994,6 @@ fn overlay_height(window: &Window, desired: f32) -> gpui::Pixels {
 
 fn voice_button_visible(voice: VoiceUi) -> bool {
     voice.enabled && !voice.missing_api_key
-}
-
-fn session_title_label(
-    locale: tact_desktop_core::CatalogLocale,
-    title: &str,
-    message_count: i64,
-) -> String {
-    if !title.trim().is_empty() {
-        return title.to_string();
-    }
-    let key = if message_count == 0 {
-        TextKey::NewSession
-    } else {
-        TextKey::UntitledSession
-    };
-    i18n::text(locale, key).to_string()
 }
 
 fn composer_voice_button(
@@ -16934,7 +16548,7 @@ mod tests {
         snapshot.session.epoch = SessionEpoch(epoch);
         snapshot.transcript = transcript.clone();
         this.snapshot = Arc::new(snapshot);
-        this.pending_row_updates.clear();
+        this.transcript_cache.clear_dirty();
         let count = transcript.len();
         this.scroller.update(cx, |state, cx| state.reset(count, cx));
         cx.notify();
@@ -16957,12 +16571,21 @@ mod tests {
     fn manual_titles_survive_an_empty_session() {
         use tact_desktop_core::CatalogLocale::{En, Zh};
         assert_eq!(
-            session_title_label(En, "Live smoke session", 0),
+            crate::ui::session_rail::session_title_label(En, "Live smoke session", 0),
             "Live smoke session"
         );
-        assert_eq!(session_title_label(En, "", 0), "New session");
-        assert_eq!(session_title_label(Zh, "", 0), "新会话");
-        assert_eq!(session_title_label(En, "", 3), "Untitled session");
+        assert_eq!(
+            crate::ui::session_rail::session_title_label(En, "", 0),
+            "New session"
+        );
+        assert_eq!(
+            crate::ui::session_rail::session_title_label(Zh, "", 0),
+            "新会话"
+        );
+        assert_eq!(
+            crate::ui::session_rail::session_title_label(En, "", 3),
+            "Untitled session"
+        );
     }
 
     fn probe_dir(label: &str) -> PathBuf {
@@ -17912,8 +17535,8 @@ mod tests {
                 snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
                 snapshot.session.phase = SessionPhase::Running;
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -17969,8 +17592,8 @@ mod tests {
                 snapshot.transcript = TranscriptView::from_rows(rows);
                 snapshot.session.phase = SessionPhase::Running;
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -18282,7 +17905,8 @@ mod tests {
                 .id;
             let session_id = this.transcript_session_id();
             let selection = this
-                .assistant_selections
+                .transcript_cache
+                .selections_ref()
                 .get(&("main".to_string(), session_id, row_id))
                 .expect("cached assistant selection")
                 .selection
@@ -18307,7 +17931,8 @@ mod tests {
         let (labels, toolbar_label, dark) = window.update(|_, cx| {
             let selection = root
                 .read(cx)
-                .assistant_selections
+                .transcript_cache
+                .selections_ref()
                 .get(&(
                     "main".to_string(),
                     root.read(cx).transcript_session_id(),
@@ -18354,11 +17979,13 @@ mod tests {
             window.draw(cx).clear(cx);
             let this = root.read(cx);
             (
-                this.transcript_rows
+                this.transcript_cache
+                    .rows_ref()
                     .get(&(alpha.clone(), row_id))
                     .expect("alpha row view")
                     .clone(),
-                this.assistant_selections
+                this.transcript_cache
+                    .selections_ref()
                     .get(&("main".to_string(), alpha.clone(), row_id))
                     .expect("alpha selection")
                     .selection
@@ -18373,7 +18000,8 @@ mod tests {
             window.draw(cx).clear(cx);
             let this = root.read(cx);
             let beta_view = this
-                .transcript_rows
+                .transcript_cache
+                .rows_ref()
                 .get(&(beta.clone(), row_id))
                 .expect("beta row view")
                 .clone();
@@ -18383,7 +18011,9 @@ mod tests {
                 "row ids must not be shared across sessions"
             );
             assert!(
-                this.transcript_rows.contains_key(&(alpha.clone(), row_id)),
+                this.transcript_cache
+                    .rows_ref()
+                    .contains_key(&(alpha.clone(), row_id)),
                 "switching away must keep the cached session intact"
             );
             beta_view
@@ -18398,11 +18028,13 @@ mod tests {
         window.update(|_, cx| {
             let this = root.read(cx);
             let view = this
-                .transcript_rows
+                .transcript_cache
+                .rows_ref()
                 .get(&(alpha.clone(), row_id))
                 .expect("alpha row view after return");
             let selection = this
-                .assistant_selections
+                .transcript_cache
+                .selections_ref()
                 .get(&("main".to_string(), alpha.clone(), row_id))
                 .expect("alpha selection after return");
             assert_eq!(
@@ -18421,7 +18053,8 @@ mod tests {
                 "the reused view must carry the adopted session epoch"
             );
             assert_eq!(
-                this.transcript_rows
+                this.transcript_cache
+                    .rows_ref()
                     .get(&(beta.clone(), row_id))
                     .expect("beta row view after return")
                     .entity_id(),
@@ -18452,33 +18085,35 @@ mod tests {
             root.update(cx, |this, cx| {
                 let seed = SessionId("cache-seed".into());
                 let row = this
-                    .transcript_rows
+                    .transcript_cache
+                    .rows_ref()
                     .get(&(seed.clone(), row_id))
                     .expect("seed row")
                     .read(cx)
                     .row
                     .clone();
                 let view = this
-                    .transcript_rows
+                    .transcript_cache
+                    .rows_ref()
                     .get(&(seed.clone(), row_id))
                     .expect("seed row")
                     .clone();
                 let selection = this
-                    .assistant_selections
+                    .transcript_cache
+                    .selections_ref()
                     .get(&("main".to_string(), seed, row_id))
                     .expect("seed selection")
                     .selection
                     .clone();
-                this.transcript_rows.clear();
-                this.assistant_selections.clear();
-                this.expanded_thinking.clear();
-                this.transcript_session_cache.clear();
+                this.transcript_cache.clear();
                 for index in 0..7 {
                     let session = SessionId(format!("cache-{index}"));
-                    this.transcript_rows
-                        .insert((session.clone(), row_id), view.clone());
-                    this.assistant_selections.insert(
-                        ("main".to_string(), session.clone(), row_id),
+                    this.transcript_cache
+                        .insert_row(&session, row_id, view.clone());
+                    this.transcript_cache.insert_selection(
+                        "main",
+                        &session,
+                        row_id,
                         AssistantSelection {
                             row: row.clone(),
                             selection: selection.clone(),
@@ -18486,34 +18121,39 @@ mod tests {
                             appearance: this.snapshot.appearance,
                         },
                     );
-                    this.expanded_thinking.insert((session.clone(), row_id));
-                    this.touch_transcript_session_cache(&session);
+                    this.transcript_cache
+                        .set_thinking_expanded(&session, row_id, true);
+                    this.transcript_cache.touch_session(&session);
                 }
                 assert_eq!(
-                    this.transcript_session_cache.len(),
-                    TRANSCRIPT_SESSION_CACHE
+                    this.transcript_cache.session_order_ref().len(),
+                    crate::ui::transcript_cache::TRANSCRIPT_SESSION_CACHE
                 );
                 let evicted = SessionId("cache-0".into());
                 assert!(
                     !this
-                        .transcript_rows
+                        .transcript_cache
+                        .rows_ref()
                         .keys()
                         .any(|(session, _)| session == &evicted)
                 );
                 assert!(
                     !this
-                        .assistant_selections
+                        .transcript_cache
+                        .selections_ref()
                         .keys()
                         .any(|(_, session, _)| session == &evicted)
                 );
                 assert!(
                     !this
-                        .expanded_thinking
+                        .transcript_cache
+                        .expanded_thinking_ref()
                         .iter()
                         .any(|(session, _)| session == &evicted)
                 );
                 assert!(
-                    this.transcript_rows
+                    this.transcript_cache
+                        .rows_ref()
                         .contains_key(&(SessionId("cache-1".into()), row_id)),
                     "the next session stays cached"
                 );
@@ -18550,7 +18190,8 @@ mod tests {
         window.update(|_, cx| {
             let root = root.read(cx);
             assert!(
-                root.expanded_thinking
+                root.transcript_cache
+                    .expanded_thinking_ref()
                     .contains(&(alpha.clone(), RowId::new(2))),
                 "the thought expands in place"
             );
@@ -18562,7 +18203,8 @@ mod tests {
         let (alpha_view, alpha_row) = window.update(|_, cx| {
             let root = root.read(cx);
             let view = root
-                .transcript_rows
+                .transcript_cache
+                .rows_ref()
                 .get(&(alpha.clone(), RowId::new(2)))
                 .expect("alpha thinking view")
                 .clone();
@@ -18579,7 +18221,8 @@ mod tests {
         window.update(|_, cx| {
             let root = root.read(cx);
             let beta_view = root
-                .transcript_rows
+                .transcript_cache
+                .rows_ref()
                 .get(&(beta, RowId::new(2)))
                 .expect("beta thinking view");
             assert!(
@@ -18587,7 +18230,8 @@ mod tests {
                 "one session's disclosure must not expand another session"
             );
             assert!(
-                root.transcript_rows
+                root.transcript_cache
+                    .rows_ref()
                     .get(&(alpha.clone(), RowId::new(2)))
                     .expect("alpha thinking view after switch")
                     .read(cx)
@@ -18606,7 +18250,8 @@ mod tests {
         window.update(|_, cx| {
             let root = root.read(cx);
             let view = root
-                .transcript_rows
+                .transcript_cache
+                .rows_ref()
                 .get(&(alpha.clone(), RowId::new(2)))
                 .expect("alpha thinking view after return");
             assert_eq!(
@@ -18630,7 +18275,10 @@ mod tests {
         window.update(|_, cx| {
             let root = root.read(cx);
             assert!(
-                !root.expanded_thinking.contains(&(alpha, RowId::new(2))),
+                !root
+                    .transcript_cache
+                    .expanded_thinking_ref()
+                    .contains(&(alpha, RowId::new(2))),
                 "a second click collapses the thought"
             );
         });
@@ -18652,7 +18300,7 @@ mod tests {
                 let mut snapshot = (*this.snapshot).clone();
                 snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
             });
@@ -18882,7 +18530,7 @@ mod tests {
                 snapshot.transcript =
                     tact_desktop_core::TranscriptView::from_rows(vec![Arc::new(row)]);
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
             });
@@ -18922,7 +18570,7 @@ mod tests {
                     },
                 )]);
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 this.scroller.update(cx, |state, cx| state.reset(1, cx));
             });
             window.draw(cx).clear(cx);
@@ -18967,7 +18615,7 @@ mod tests {
                     },
                 )]);
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 this.scroller.update(cx, |state, cx| state.reset(1, cx));
             });
             window.draw(cx).clear(cx);
@@ -19014,7 +18662,7 @@ mod tests {
                 let mut snapshot = (*this.snapshot).clone();
                 snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 this.scroller.update(cx, |state, cx| state.reset(2, cx));
             });
             window.draw(cx).clear(cx);
@@ -19496,8 +19144,8 @@ mod tests {
                 snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
                 snapshot.pending_gates = Arc::from([gate.clone()]);
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -19562,8 +19210,8 @@ mod tests {
                 let mut snapshot = (*this.snapshot).clone();
                 snapshot.transcript = transcript;
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -19602,8 +19250,8 @@ mod tests {
                 snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
                 snapshot.pending_gates = Arc::from([gate.clone()]);
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -19633,8 +19281,8 @@ mod tests {
                 snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
                 snapshot.pending_gates = Arc::from([gate.clone()]);
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -19657,7 +19305,8 @@ mod tests {
                 .expect("gate row");
             let session_id = root.transcript_session_id();
             let view = root
-                .transcript_rows
+                .transcript_cache
+                .rows_ref()
                 .get(&(session_id, row.id))
                 .expect("row view");
             (window.focused(cx), view.read(cx).gate_focus.clone())
@@ -19697,8 +19346,8 @@ mod tests {
                 let mut snapshot = (*this.snapshot).clone();
                 snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -20752,8 +20401,8 @@ mod tests {
                 snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
                 snapshot.session.phase = SessionPhase::Running;
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
                 cx.notify();
@@ -21183,7 +20832,7 @@ mod tests {
                     status: RowStatus::Running,
                 });
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
                 this.right_visible = true;
@@ -21228,7 +20877,7 @@ mod tests {
                 snapshot.session.id = Some(SessionId("back-to-bottom-session".into()));
                 snapshot.project.id = Some(ProjectId("back-to-bottom-project".into()));
                 this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
+                this.transcript_cache.clear_rows();
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
                 // The pill is anchored to the transcript, not the window: with
@@ -21927,8 +21576,8 @@ mod tests {
                 snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
                 this.snapshot = Arc::new(snapshot);
                 this.right_visible = true;
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| {
                     state.reset(count, cx);
@@ -22713,17 +22362,20 @@ mod tests {
             repository: Some("acme/gateway".into()),
             available: true,
         };
-        let label = project_identity_label(&project);
+        let label = crate::ui::session_rail::project_identity_label(&project);
         assert_eq!(label, "acme/gateway");
-        assert_eq!(project_initials(&label), "AG");
+        assert_eq!(crate::ui::session_rail::project_initials(&label), "AG");
 
         let local = tact_desktop_core::ProjectView {
             repository: None,
             display_name: "dotfiles".into(),
             ..project
         };
-        assert_eq!(project_identity_label(&local), "dotfiles");
-        assert_eq!(project_initials("dotfiles"), "D");
+        assert_eq!(
+            crate::ui::session_rail::project_identity_label(&local),
+            "dotfiles"
+        );
+        assert_eq!(crate::ui::session_rail::project_initials("dotfiles"), "D");
     }
 
     #[test]
@@ -23840,7 +23492,7 @@ mod tests {
         assert!(
             scroller.size.height
                 <= px(crate::ui::sidebar_nav::COMPACT_SESSION_ROW_HEIGHT
-                    * RAIL_SECTION_ROW_CAP as f32
+                    * crate::ui::session_rail::SECTION_ROW_CAP as f32
                     + 1.),
             "project A's list must stop at the row cap: {scroller:?}"
         );
@@ -24585,8 +24237,8 @@ mod tests {
                 snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
                 snapshot.session.phase = SessionPhase::Running;
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
                 cx.notify();
@@ -24594,7 +24246,7 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         assert!(
-            window.update(|_, cx| root.read(cx).transcript_rows.len()) >= 9,
+            window.update(|_, cx| root.read(cx).transcript_cache.rows_ref().len()) >= 9,
             "the virtualized transcript must build the visible row kinds"
         );
         for selector in [
@@ -24670,8 +24322,8 @@ mod tests {
                 snapshot.transcript = TranscriptView::from_rows(rows);
                 snapshot.session.phase = SessionPhase::Running;
                 this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
+                this.transcript_cache
+                    .mark_all_dirty(&this.snapshot.transcript);
                 let count = this.snapshot.transcript.len();
                 this.scroller.update(cx, |state, cx| state.reset(count, cx));
                 cx.notify();

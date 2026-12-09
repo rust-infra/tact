@@ -1336,4 +1336,62 @@ mod tests {
         assert!(root.contains("TextKey::ForgetAll"));
         assert!(root.contains("TextKey::Account"));
     }
+
+    /// An inline `match language { En => "…", Zh => "…" }` whose English text
+    /// already exists in the catalog is a second copy waiting to drift.
+    ///
+    /// Two of these were real: the rail read `now` where the session manager
+    /// read `just now`, and the always-on footer re-spelled
+    /// "Running · Esc interrupts" beside the `TextKey::RunningEscInterrupts`
+    /// that already said it. This test is the general form of that bug: scan the
+    /// shell for any inline translation whose English half matches a catalog
+    /// value, and fail with the key it should have used.
+    #[test]
+    fn no_inline_translation_duplicates_a_catalog_value() {
+        // Catalogue English text -> the key that owns it. First key wins, which
+        // is enough: the assertion names one correct answer.
+        let mut owned_by: std::collections::BTreeMap<&str, TextKey> = Default::default();
+        for &key in ALL {
+            owned_by.entry(text(CatalogLocale::En, key)).or_insert(key);
+        }
+        // Every shell file, not just `root.rs`: the first version of this test
+        // scanned only the root and missed `ui::transcript_row`, which re-spelled
+        // "Plan" beside `TextKey::PermissionPlan`.
+        let sources: [(&str, &str); 6] = [
+            ("root.rs", include_str!("root.rs")),
+            ("ui/transcript_row.rs", include_str!("ui/transcript_row.rs")),
+            ("ui/transcript.rs", include_str!("ui/transcript.rs")),
+            ("ui/session_rail.rs", include_str!("ui/session_rail.rs")),
+            ("ui/sidebar_nav.rs", include_str!("ui/sidebar_nav.rs")),
+            ("ui/command_search.rs", include_str!("ui/command_search.rs")),
+        ];
+        let mut offenders = Vec::new();
+        for (file, source) in sources {
+            for (index, line) in source.lines().enumerate() {
+                let Some(rest) = line.split("CatalogLocale::En => \"").nth(1) else {
+                    continue;
+                };
+                let Some(inline) = rest.split('"').next() else {
+                    continue;
+                };
+                // The language picker is the one deliberate exception: it names
+                // each language in itself (`English` / `中文`), so it must not
+                // take the catalog's `英文`.
+                if inline == "English" {
+                    continue;
+                }
+                if let Some(key) = owned_by.get(inline) {
+                    offenders.push(format!(
+                        "{file}:{} {inline:?} should be TextKey::{key:?}",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "inline translations that duplicate the catalog:\n  {}",
+            offenders.join("\n  ")
+        );
+    }
 }
