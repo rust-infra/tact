@@ -187,9 +187,13 @@ pub(crate) fn render_subagent_view(frame: &mut Frame, area: Rect, app: &mut App)
     app.mouse.popup_text_hit_rows = surface.hit_rows;
     // The breadcrumb row is the view's back affordance: the `‹` is the promise
     // and the whole row is the target (a two-cell chevron is not a hit target).
-    app.mouse.subagent_back_area = chunks[0];
+    app.mouse.chrome.set_subagent_back(chunks[0]);
     // Each capped block's overflow row is that block's own toggle.
-    app.mouse.subagent_block_toggles = surface.block_toggles;
+    app.mouse
+        .chrome
+        .set_subagent_block_toggles(surface.block_toggles);
     // The pill's hit rect (empty while the view follows its tail).
-    app.mouse.subagent_scroll_back_area = surface.scroll_back_area;
+    app.mouse
+        .chrome
+        .set_subagent_scroll_back(surface.scroll_back_area);
 }

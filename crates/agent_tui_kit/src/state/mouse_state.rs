@@ -1,6 +1,7 @@
 use ratatui::layout::Rect;
 
 use crate::state::StickyTab;
+use crate::state::chrome_hits::ChromeHits;
 
 /// A clickable target inside the shared log.
 ///
@@ -394,9 +395,14 @@ pub struct MouseState {
     /// shared host strip is visible. Drives which body renders when expanded
     /// and which panel's `scroll` the wheel / jk keys move.
     pub active_sticky_tab: StickyTab,
-    /// Hit rectangles for visible sticky tabs, refreshed every frame by the
-    /// host renderer alongside the frame hit registry.
-    pub sticky_tab_areas: Vec<(StickyTab, Rect)>,
+    /// Every chrome control's rect for the current frame (voice button, pending
+    /// `[Cancel]`, the Log's back-to-bottom pill, sticky tabs, and the subagent
+    /// view's breadcrumb / pill / block toggles).
+    ///
+    /// One table instead of four fields in three structs: each control's
+    /// "who clears me" answer is a method on [`ChromeHits`], not a rule
+    /// remembered at every renderer.
+    pub chrome: ChromeHits,
     pub log_selection: Option<LogSelection>,
     /// Selection inside a virtual card whose visible text is not backed by
     /// one physical log row (thinking/tool/Markdown render cells).
@@ -410,23 +416,6 @@ pub struct MouseState {
     /// text-selection surface because only one of them is ever open, so a
     /// single slot is the honest shape.
     pub popup_text_body_area: Rect,
-    /// The subagent view's breadcrumb row, which is its back affordance.
-    ///
-    /// A separate rect from the view's whole [`SurfaceId::SubagentPopup`] area
-    /// because the body below it means something else (a drag selects text):
-    /// only this row returns to the log. Refreshed by the view renderer while
-    /// the view is drawn, cleared when it closes — a zero-size rect hits
-    /// nothing.
-    pub subagent_back_area: Rect,
-    /// Hit area of the subagent view's back-to-bottom pill, refreshed each
-    /// frame and cleared on close. Empty while the view follows its tail.
-    pub subagent_scroll_back_area: Rect,
-    /// The subagent view's block-toggle rows: `(child step id, screen rect)`.
-    ///
-    /// One per tool block whose output is capped (`⋯ N more lines`) or raised
-    /// (`▴ collapse`). A click on one expands *that* block; the rects are
-    /// refreshed by the view renderer and cleared when the view closes.
-    pub subagent_block_toggles: Vec<(String, Rect)>,
     /// Hit maps for rows currently visible in the active text popup body.
     pub popup_text_hit_rows: Vec<PopupHitRow>,
     /// Source grapheme where the active text-popup drag began.

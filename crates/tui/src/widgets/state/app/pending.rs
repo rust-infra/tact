@@ -27,13 +27,15 @@ impl App {
             self.pending_messages.clear();
             self.dirty = true;
         }
-        self.pending_cancel_btn_area = ratatui::layout::Rect::default();
+        self.mouse
+            .chrome
+            .set_pending_cancel(ratatui::layout::Rect::default());
     }
 
     /// Record the `[Cancel]` button hit area (render-time; drops the queue
     /// without touching the running task, see the mouse handler).
     pub(crate) fn set_cancel_button_area(&mut self, area: ratatui::layout::Rect) {
-        self.pending_cancel_btn_area = area;
+        self.mouse.chrome.set_pending_cancel(area);
     }
 
     /// Display rows the pending block needs: one hint line plus one row per

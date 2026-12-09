@@ -1,6 +1,5 @@
 use std::time::Instant;
 
-use ratatui::layout::Rect;
 use tact::voice::{VoiceCommand, VoiceEvent, VoiceWorkerHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +12,6 @@ pub(crate) enum VoicePhase {
 
 pub(crate) struct VoiceState {
     pub(crate) phase: VoicePhase,
-    pub(crate) button_area: Rect,
     pub(crate) missing_api_key: bool,
     pub(crate) worker: Option<VoiceWorkerHandle>,
 }
@@ -22,7 +20,6 @@ impl VoiceState {
     pub(crate) fn disabled() -> Self {
         Self {
             phase: VoicePhase::Disabled,
-            button_area: Rect::default(),
             missing_api_key: false,
             worker: None,
         }
@@ -32,7 +29,6 @@ impl VoiceState {
     pub(crate) fn idle_visible_for_tests() -> Self {
         Self {
             phase: VoicePhase::Idle,
-            button_area: Rect::default(),
             missing_api_key: false,
             worker: None,
         }
@@ -41,14 +37,9 @@ impl VoiceState {
     pub(crate) fn enabled(worker: VoiceWorkerHandle, missing_api_key: bool) -> Self {
         Self {
             phase: VoicePhase::Idle,
-            button_area: Rect::default(),
             missing_api_key,
             worker: Some(worker),
         }
-    }
-
-    pub(crate) fn set_button_area(&mut self, area: Rect) {
-        self.button_area = area;
     }
 
     pub(crate) fn is_active(&self) -> bool {

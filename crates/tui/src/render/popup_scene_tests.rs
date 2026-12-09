@@ -2159,7 +2159,7 @@ fn subagent_view_shows_a_back_to_bottom_pill_only_when_scrolled_away() {
     // Open following, as a fresh view is: no pill.
     render_subagent_view_terminal(&mut app, 100, 40);
     assert!(
-        app.mouse.subagent_scroll_back_area.is_empty(),
+        app.mouse.chrome.subagent_scroll_back().is_empty(),
         "a following view must not offer the pill"
     );
 
@@ -2174,7 +2174,7 @@ fn subagent_view_shows_a_back_to_bottom_pill_only_when_scrolled_away() {
         text.contains("Back to bottom"),
         "scrolled away, the pill must say so:\n{text}"
     );
-    let hit = app.mouse.subagent_scroll_back_area;
+    let hit = app.mouse.chrome.subagent_scroll_back();
     assert!(!hit.is_empty(), "the pill must record its hit rect");
 
     // Clicking it returns to the tail and re-arms following.
@@ -2321,12 +2321,12 @@ fn closing_the_view_clears_its_hit_rects_and_active_id() {
     let mut app = make_app();
     seed_subagent_popup(&mut app);
     let _ = render_subagent_view_terminal(&mut app, 100, 40);
-    assert!(!app.mouse.subagent_back_area.is_empty());
+    assert!(!app.mouse.chrome.subagent_back().is_empty());
 
     app.close_subagent_popup();
     assert!(!app.has_subagent_popup());
-    assert!(app.mouse.subagent_back_area.is_empty());
-    assert!(app.mouse.subagent_scroll_back_area.is_empty());
+    assert!(app.mouse.chrome.subagent_back().is_empty());
+    assert!(app.mouse.chrome.subagent_scroll_back().is_empty());
 
     // With the view closed, a transcript update must not resurrect its state.
     app.handle_agent_update(AgentUpdate::ToolTranscriptStream {
@@ -2715,14 +2715,15 @@ fn subagent_view_reports_the_overflow_row_as_a_click_target() {
 
     let (key, rect) = app
         .mouse
-        .subagent_block_toggles
+        .chrome
+        .subagent_block_toggles()
         .first()
         .cloned()
         .expect("a capped block draws a toggle row");
     assert_eq!(key, "c1");
     assert_eq!(rect.height, 1, "a toggle is one row");
     assert!(
-        rect.y > app.mouse.subagent_back_area.y,
+        rect.y > app.mouse.chrome.subagent_back().y,
         "it lives in the body, not on the breadcrumb"
     );
     let drawn: String = (rect.x..rect.right())
@@ -2762,7 +2763,7 @@ fn subagent_view_breadcrumb_blank_cells_carry_the_theme_background() {
     seed_subagent_popup(&mut app);
     let terminal = render_subagent_view_terminal(&mut app, 100, 40);
     let buf = terminal.backend().buffer();
-    let row = app.mouse.subagent_back_area;
+    let row = app.mouse.chrome.subagent_back();
     assert!(!row.is_empty(), "the back affordance must be recorded");
     assert_eq!(row.height, 1, "it is exactly the breadcrumb row");
 

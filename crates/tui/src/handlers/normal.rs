@@ -679,7 +679,7 @@ mod tests {
              the reader already is:\n{text}"
         );
         assert!(
-            app.scroll_back_area.is_empty(),
+            app.mouse.chrome.log_scroll_back().is_empty(),
             "and must not leave a click target behind"
         );
     }

@@ -145,8 +145,7 @@ pub(crate) fn render_task_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     app.mouse.set_area(SurfaceId::TaskPanel, area);
     let ctx = app.render_ctx();
     let hit = agent_tui_kit::render::sticky_host::render_sticky_host(frame, area, &ctx);
-    app.mouse.sticky_tab_areas.clear();
-    app.mouse.sticky_tab_areas.extend(hit.tab_areas);
+    app.mouse.chrome.set_sticky_tabs(hit.tab_areas);
 }
 
 #[cfg(test)]

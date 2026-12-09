@@ -5,8 +5,8 @@ use tact_protocol::UserCommand;
 
 use super::{scroll_active_sticky, sticky_scrollable};
 use crate::widgets::state::{
-    App, FocusedPanel, LogSelection, LogTarget, PopupTextHit, PopupTextSelection, SurfaceId,
-    TextPosition, VoicePhase, VoiceStartResult,
+    App, ChromeAction, FocusedPanel, LogSelection, LogTarget, PopupTextHit, PopupTextSelection,
+    SubagentChromeAction, SurfaceId, TextPosition, VoicePhase, VoiceStartResult,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -184,21 +184,24 @@ pub(crate) fn handle_mouse_scroll_down(app: &mut App, hit: MousePanelHit) {
 }
 
 fn handle_mouse_down(app: &mut App, mouse: MouseEvent, hit: MousePanelHit) {
-    if point_in_rect(mouse.column, mouse.row, app.voice.button_area) {
-        handle_voice_button_click(app);
-        return;
-    }
-    // The hint and `esc` are the same action; the click is what makes it
-    // discoverable without reading the keymap.
-    if point_in_rect(mouse.column, mouse.row, app.scroll_back_area) {
-        app.scroll_log_to_bottom();
-        return;
-    }
-    if point_in_rect(mouse.column, mouse.row, app.pending_cancel_btn_area) {
-        // Clicking `[Cancel]` drops the queued messages only — the running
-        // task keeps going (unlike `/cancel`, which stops it too).
-        app.clear_pending_messages();
-        return;
+    match app.mouse.chrome.action_at(mouse.column, mouse.row) {
+        Some(ChromeAction::VoiceButton) => {
+            handle_voice_button_click(app);
+            return;
+        }
+        // The hint and `esc` are the same action; the click is what makes it
+        // discoverable without reading the keymap.
+        Some(ChromeAction::LogScrollBack) => {
+            app.scroll_log_to_bottom();
+            return;
+        }
+        Some(ChromeAction::PendingCancel) => {
+            // Clicking `[Cancel]` drops the queued messages only — the running
+            // task keeps going (unlike `/cancel`, which stops it too).
+            app.clear_pending_messages();
+            return;
+        }
+        None => {}
     }
     if let Some(action) = app.mouse.open_action_at(mouse.column, mouse.row).cloned() {
         app.open_action(action.target);
@@ -223,12 +226,7 @@ fn handle_mouse_down(app: &mut App, mouse: MouseEvent, hit: MousePanelHit) {
     }
     if hit.in_task_panel && crate::render::task_panel::sticky_host_visible(app) {
         let active = crate::render::task_panel::active_sticky_tab(app);
-        let clicked = app
-            .mouse
-            .sticky_tab_areas
-            .iter()
-            .find(|(_, rect)| point_in_rect(mouse.column, mouse.row, *rect))
-            .map(|(tab, _)| *tab);
+        let clicked = app.mouse.chrome.sticky_tab_at(mouse.column, mouse.row);
         match clicked {
             // A visible tab that is not the active domain: switch to it and
             // expand it (the host now shows that domain's body).
@@ -281,34 +279,29 @@ fn handle_text_popup_mouse_down(app: &mut App, mouse: MouseEvent) {
     // promise and the click is what makes it discoverable. The view's body is
     // below it and means something else (a drag selects text), which is why the
     // two rects are separate.
+    //
     // The pill and `G` are the same action; the click is what makes it
-    // discoverable without reading the keymap. Checked before the breadcrumb
-    // (they never overlap) so a mis-sized rect cannot swallow the back click.
-    if app.has_subagent_popup()
-        && !app.mouse.subagent_scroll_back_area.is_empty()
-        && point_in_rect(mouse.column, mouse.row, app.mouse.subagent_scroll_back_area)
-    {
-        app.subagent_scroll_to_bottom();
-        return;
-    }
-    if app.has_subagent_popup()
-        && point_in_rect(mouse.column, mouse.row, app.mouse.subagent_back_area)
-    {
-        app.close_subagent_popup();
-        return;
-    }
-    // A capped block's overflow row (`⋯ 12 more lines · ▾ expand`) toggles that
-    // block — the row states the count, so it is the affordance, not chrome.
+    // discoverable without reading the keymap. The table tests the pill before
+    // the breadcrumb (they never overlap) so a mis-sized rect cannot swallow
+    // the back click.
     if app.has_subagent_popup() {
-        let toggled = app
-            .mouse
-            .subagent_block_toggles
-            .iter()
-            .find(|(_, rect)| point_in_rect(mouse.column, mouse.row, *rect))
-            .map(|(key, _)| key.clone());
-        if let Some(key) = toggled {
-            app.toggle_subagent_step_expanded(&key);
-            return;
+        match app.mouse.chrome.subagent_action_at(mouse.column, mouse.row) {
+            Some(SubagentChromeAction::ScrollBack) => {
+                app.subagent_scroll_to_bottom();
+                return;
+            }
+            Some(SubagentChromeAction::Back) => {
+                app.close_subagent_popup();
+                return;
+            }
+            // A capped block's overflow row (`⋯ 12 more lines · ▾ expand`)
+            // toggles that block — the row states the count, so it is the
+            // affordance, not chrome.
+            Some(SubagentChromeAction::ToggleBlock(key)) => {
+                app.toggle_subagent_step_expanded(&key);
+                return;
+            }
+            None => {}
         }
     }
     app.mouse.popup_text_drag_origin = None;
@@ -874,7 +867,7 @@ mod tests {
         crate::render::test_harness::seed_subagent_view(&mut app);
         // The renderer is what records both rects; the handler only reads them.
         crate::render::test_harness::render_main_area_terminal(&mut app, 100, 40);
-        let back = app.mouse.subagent_back_area;
+        let back = app.mouse.chrome.subagent_back();
         let body = app.mouse.popup_text_body_area;
         assert!(!back.is_empty(), "the breadcrumb row must be recorded");
         assert!(!body.is_empty(), "the body must be recorded");
@@ -891,7 +884,7 @@ mod tests {
             "the breadcrumb must return to the log"
         );
         assert!(
-            app.mouse.subagent_back_area.is_empty(),
+            app.mouse.chrome.subagent_back().is_empty(),
             "closing must clear the hit rect, or a later click hits a stale one"
         );
     }
@@ -1001,7 +994,8 @@ mod tests {
 
         let (key, rect) = app
             .mouse
-            .subagent_block_toggles
+            .chrome
+            .subagent_block_toggles()
             .first()
             .cloned()
             .expect("a capped block draws a toggle row");
@@ -1028,7 +1022,8 @@ mod tests {
         crate::render::test_harness::render_main_area_terminal(&mut app, 100, 40);
         let (key, rect) = app
             .mouse
-            .subagent_block_toggles
+            .chrome
+            .subagent_block_toggles()
             .first()
             .cloned()
             .expect("an expanded block still offers the way back");
@@ -1091,10 +1086,10 @@ mod tests {
         app.mouse
             .set_area(SurfaceId::TaskPanel, Rect::new(0, 10, 60, 1));
         // Renderer populates these each frame; the test stands in for it.
-        app.mouse.sticky_tab_areas = vec![
+        app.mouse.chrome.set_sticky_tabs(vec![
             (StickyTab::Tasks, Rect::new(0, 10, 7, 1)),
             (StickyTab::Background, Rect::new(10, 10, 12, 1)),
-        ];
+        ]);
 
         // Click the Background tab: it becomes the active domain and expands.
         handle_mouse_event(&mut app, mouse_down(12, 10));
@@ -1141,10 +1136,10 @@ mod tests {
         app.mouse.active_sticky_tab = StickyTab::Tasks;
         app.mouse
             .set_area(SurfaceId::TaskPanel, Rect::new(0, 10, 60, 1));
-        app.mouse.sticky_tab_areas = vec![
+        app.mouse.chrome.set_sticky_tabs(vec![
             (StickyTab::Goals, Rect::new(0, 10, 7, 1)),
             (StickyTab::Tasks, Rect::new(10, 10, 7, 1)),
-        ];
+        ]);
 
         handle_mouse_event(&mut app, mouse_down(2, 10));
         assert_eq!(app.mouse.active_sticky_tab, StickyTab::Goals);
@@ -1182,10 +1177,10 @@ mod tests {
         app.mouse
             .set_area(SurfaceId::TaskPanel, Rect::new(0, 10, 60, 1));
         // Renderer populates these each frame; the test stands in for it.
-        app.mouse.sticky_tab_areas = vec![
+        app.mouse.chrome.set_sticky_tabs(vec![
             (StickyTab::Tasks, Rect::new(0, 10, 7, 1)),
             (StickyTab::Subagent, Rect::new(10, 10, 10, 1)),
-        ];
+        ]);
 
         // Click the Subagent tab: it becomes the active domain and expands.
         handle_mouse_event(&mut app, mouse_down(11, 10));
@@ -1228,8 +1223,9 @@ mod tests {
         );
         let title_row = 0u16;
         let button_x = 70u16;
-        app.voice
-            .set_button_area(Rect::new(button_x, title_row, 8, 1));
+        app.mouse
+            .chrome
+            .set_voice_button(Rect::new(button_x, title_row, 8, 1));
 
         handle_mouse_event(&mut app, mouse_down(button_x, title_row));
         assert!(matches!(cmd_rx.try_recv(), Ok(VoiceCommand::Start)));
@@ -1353,7 +1349,7 @@ mod tests {
             .find(|(_, line)| line.contains("[Cancel]"))
             .expect("rendered pending block must contain Cancel");
         let button_col = button_line.find("[Cancel]").expect("Cancel column") as u16 + 3;
-        let area = app.pending_cancel_btn_area;
+        let area = app.mouse.chrome.pending_cancel();
         assert!(
             !area.is_empty(),
             "rendered pending block must expose Cancel area"
@@ -1376,7 +1372,7 @@ mod tests {
             crate::widgets::state::Status::Executing { .. }
         ));
         assert!(
-            app.pending_cancel_btn_area.is_empty(),
+            app.mouse.chrome.pending_cancel().is_empty(),
             "clearing the queue must invalidate the old button hit area"
         );
     }

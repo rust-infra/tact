@@ -75,7 +75,7 @@ impl App {
     /// Record the back-to-bottom hint's hit area (render-time; clicking it
     /// returns to the tail, see the mouse handler).
     pub(crate) fn set_scroll_back_area(&mut self, area: ratatui::layout::Rect) {
-        self.scroll_back_area = area;
+        self.mouse.chrome.set_log_scroll_back(area);
     }
 
     /// Jump to the top of the log.

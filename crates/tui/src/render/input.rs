@@ -68,13 +68,13 @@ pub(crate) fn render_command_line(frame: &mut Frame, area: Rect, app: &App) {
 
 fn update_voice_button_area(app: &mut App, area: Rect) {
     if matches!(app.voice.phase, VoicePhase::Disabled) {
-        app.voice.set_button_area(Rect::default());
+        app.mouse.chrome.set_voice_button(Rect::default());
         return;
     }
     let label = app.voice_button_label();
     let width = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
     if width == 0 {
-        app.voice.set_button_area(Rect::default());
+        app.mouse.chrome.set_voice_button(Rect::default());
         return;
     }
     // Centered Block title: starts at left_border + (inner_width - label_w) / 2.
@@ -83,7 +83,9 @@ fn update_voice_button_area(app: &mut App, area: Rect) {
         .x
         .saturating_add(1)
         .saturating_add(inner_width.saturating_sub(width) / 2);
-    app.voice.set_button_area(Rect::new(x, area.y, width, 1));
+    app.mouse
+        .chrome
+        .set_voice_button(Rect::new(x, area.y, width, 1));
 }
 
 #[cfg(test)]
@@ -300,7 +302,7 @@ mod render_tests {
             "cancel button visible on wide enough terminal: {text}"
         );
         assert!(
-            !app.pending_cancel_btn_area.is_empty(),
+            !app.mouse.chrome.pending_cancel().is_empty(),
             "render must record the cancel button hit area"
         );
         assert!(text.contains("Type a task"), "input box still rendered");
@@ -337,7 +339,7 @@ mod render_tests {
             "button must be hidden on narrow terminals: {text}"
         );
         assert!(
-            app.pending_cancel_btn_area.is_empty(),
+            app.mouse.chrome.pending_cancel().is_empty(),
             "cancel hit area must be cleared when the button is hidden"
         );
     }
@@ -416,7 +418,7 @@ mod render_tests {
             text.contains("Voice") || text.contains("语音"),
             "voice label: {text}"
         );
-        assert!(!app.voice.button_area.is_empty());
+        assert!(!app.mouse.chrome.voice_button().is_empty());
         assert!(matches!(app.voice.phase, VoicePhase::Idle));
     }
 }

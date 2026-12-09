@@ -73,8 +73,6 @@ impl App {
             input_cursor: 0,
             input_scroll: 0,
             pending_messages: Vec::new(),
-            pending_cancel_btn_area: ratatui::layout::Rect::default(),
-            scroll_back_area: ratatui::layout::Rect::default(),
             cmd_line: String::new(),
             model_context_window: Some(200_000),
             log: LogCoordinator::default(),

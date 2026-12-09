@@ -353,9 +353,7 @@ impl App {
     pub(crate) fn close_subagent_view(&mut self) {
         self.active_subagent_popup = None;
         self.mouse.clear_area(SurfaceId::SubagentPopup);
-        self.mouse.subagent_back_area = Rect::default();
-        self.mouse.subagent_scroll_back_area = Rect::default();
-        self.mouse.subagent_block_toggles.clear();
+        self.mouse.chrome.clear_subagent();
         self.mouse.popup_text_body_area = Rect::default();
         self.mouse.popup_text_hit_rows.clear();
         self.mouse.popup_text_drag_origin = None;

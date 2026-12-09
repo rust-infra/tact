@@ -26,6 +26,7 @@ pub(crate) use file_picker::FilePicker;
 pub(crate) use input_history::InputHistory;
 pub(crate) use slash_command::{Candidate, SlashCommandState};
 
+pub(crate) use agent_tui_kit::state::chrome_hits::{ChromeAction, SubagentChromeAction};
 pub(crate) use agent_tui_kit::state::log::{LogCoordinator, LogItem, LogItemKind, SystemMsgStyle};
 pub(crate) use agent_tui_kit::state::log_scroll::LogScroll;
 #[allow(unused_imports)] // PopupHitRow is re-exported for tui's test code (hit-row helpers)
@@ -147,12 +148,6 @@ pub struct App {
     /// Messages queued while the agent is busy (Codex-style "submit after the
     /// current task"); auto-submitted on Idle/Done, or immediately on Esc.
     pub(crate) pending_messages: Vec<PendingMessage>,
-    /// Hit area of the pending block's `[Cancel]` button (drops the queue
-    /// without touching the running task; `Rect::default()` = inactive).
-    pub(crate) pending_cancel_btn_area: ratatui::layout::Rect,
-    /// Hit area of the back-to-bottom hint on the input box's top border
-    /// (`Rect::default()` = not shown, so a stale area cannot eat a click).
-    pub(crate) scroll_back_area: ratatui::layout::Rect,
     pub(crate) cmd_line: String,
     /// Model context window in tokens (from agent config `model_context_window`).
     pub(crate) model_context_window: Option<usize>,

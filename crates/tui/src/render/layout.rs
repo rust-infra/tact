@@ -22,6 +22,11 @@ pub(crate) fn render_main_area(frame: &mut Frame, area: Rect, app: &mut App) {
         | MainSurface::Help
         | MainSurface::Subagent
         | MainSurface::Trajectory => {
+            // The Log is not drawn this frame, so nothing owns the pill or the
+            // sticky tabs it recorded last frame. Clearing them is what stops
+            // a press on the page that replaced the Log from hitting an
+            // invisible control (the pill stayed clickable on Help).
+            app.mouse.chrome.clear_log();
             super::overlays::render_main_surface(frame, area, app);
             return;
         }
@@ -40,7 +45,9 @@ pub(crate) fn render_main_area(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let pill_area = if sticky_h == 0 {
         app.mouse.clear_area(SurfaceId::TaskPanel);
-        app.mouse.sticky_tab_areas.clear();
+        // The Log owns the pill and the sticky tabs: clearing both here means a
+        // frame without a sticky strip cannot keep last frame's tab rects.
+        app.mouse.chrome.clear_log();
         app.mouse.set_area(SurfaceId::Log, area);
         app.log_scroll.height = area.height.saturating_sub(2);
         super::log::render_log_panel(frame, area, app);
@@ -160,7 +167,7 @@ mod render_tests {
             "nothing to say while following the tail:\n{text}"
         );
         assert!(
-            app.scroll_back_area.is_empty(),
+            app.mouse.chrome.log_scroll_back().is_empty(),
             "no pill drawn, no click target left behind"
         );
     }
@@ -177,7 +184,7 @@ mod render_tests {
             "the badge and the action both belong on the pill:\n{text}"
         );
         assert!(
-            !app.scroll_back_area.is_empty(),
+            !app.mouse.chrome.log_scroll_back().is_empty(),
             "a shown pill must expose a hit area"
         );
     }
@@ -189,7 +196,7 @@ mod render_tests {
         app.log_scroll.unseen = true;
 
         let _ = draw_main(&mut app, 80, 10);
-        assert!(!app.scroll_back_area.is_empty());
+        assert!(!app.mouse.chrome.log_scroll_back().is_empty());
 
         app.scroll_log_to_bottom();
         let text = draw_main(&mut app, 80, 10);
@@ -197,7 +204,7 @@ mod render_tests {
             !text.contains("Back to bottom"),
             "returning to the tail retires the pill:\n{text}"
         );
-        assert!(app.scroll_back_area.is_empty());
+        assert!(app.mouse.chrome.log_scroll_back().is_empty());
     }
 
     #[test]
@@ -228,7 +235,7 @@ mod render_tests {
             .draw(|frame| super::render_main_area(frame, frame.area(), &mut app))
             .unwrap();
 
-        let area = app.scroll_back_area;
+        let area = app.mouse.chrome.log_scroll_back();
         assert!(!area.is_empty(), "a shown pill must expose a hit area");
         // Pill sits on the bottom border row of the main area.
         assert_eq!(area.y, 9, "bottom border row");
@@ -250,7 +257,7 @@ mod render_tests {
             .draw(|frame| super::render_main_area(frame, frame.area(), &mut app))
             .unwrap();
 
-        let rect = app.scroll_back_area;
+        let rect = app.mouse.chrome.log_scroll_back();
         assert!(!rect.is_empty());
         let buf = terminal.backend().buffer();
         let band = app.theme.status_bar_bg;
@@ -288,7 +295,7 @@ mod render_tests {
         // `render_app_text` draws status + main + input + bottom, in that order.
         let _ = render_app_text(&mut app, 80, 12);
 
-        let area = app.scroll_back_area;
+        let area = app.mouse.chrome.log_scroll_back();
         assert!(
             !area.is_empty(),
             "the input box must not clobber the pill's hit area"
@@ -315,7 +322,7 @@ mod render_tests {
             .draw(|frame| super::render_main_area(frame, frame.area(), &mut app))
             .unwrap();
 
-        let rect = app.scroll_back_area;
+        let rect = app.mouse.chrome.log_scroll_back();
         let buf = terminal.backend().buffer();
         assert_eq!(
             buf[(rect.left(), rect.y)].symbol().chars().next(),
@@ -339,6 +346,43 @@ mod render_tests {
             !text.contains("Back to bottom"),
             "below minimum width the pill hides:\n{text}"
         );
-        assert!(app.scroll_back_area.is_empty());
+        assert!(app.mouse.chrome.log_scroll_back().is_empty());
+    }
+
+    /// Switching the main area away from the Log must retire the pill.
+    ///
+    /// The pill is drawn by the Log layout, so a page that replaces the Log
+    /// never reaches the line that records it — before the chrome table, the
+    /// rect survived and a press on the page hit an invisible control. The
+    /// press then either jumped the log to the bottom (a page the reader is
+    /// not looking at) or swallowed the click outright.
+    #[test]
+    fn leaving_the_log_retires_its_pill_hit_area() {
+        let mut app = make_app();
+        app.log_scroll.follow = false;
+        app.log_scroll.unseen = true;
+        let _ = draw_main(&mut app, 80, 10);
+        let pill = app.mouse.chrome.log_scroll_back();
+        assert!(
+            !pill.is_empty(),
+            "the pill is clickable while the Log shows"
+        );
+
+        app.toggle_page(crate::widgets::state::MainSurface::Help);
+        let text = draw_main(&mut app, 80, 10);
+
+        assert!(
+            !text.contains("Back to bottom"),
+            "the pill is not drawn on the help page:\n{text}"
+        );
+        assert!(
+            app.mouse.chrome.log_scroll_back().is_empty(),
+            "a page that replaced the Log must not leave its pill clickable"
+        );
+        assert_eq!(
+            app.mouse.chrome.action_at(pill.x + 1, pill.y),
+            None,
+            "the old pill coordinates must not resolve to a control"
+        );
     }
 }
