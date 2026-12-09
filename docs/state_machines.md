@@ -132,6 +132,36 @@ empty turn reach `AgentUpdate::Error` and `Failed`. A cancellation ends the
 retries, so a stop the reader asked for is never followed by a prompt they did
 not.
 
+## Desktop session residence
+
+`crates/desktop_core/src/session_residence.rs` owns the rule for where a
+Session lives when it is not the one in the window. A Session has two halves
+with different lifetimes:
+
+| Type | Owns |
+|---|---|
+| `LiveSession` | the `HostBackend`, the event that woke the actor, whether the event channel closed, the queued prompts, and any restore failure |
+| `SessionUiState` | transcript reducer, composer, inspector, tasks, goals, subagents, background, failure banner, tail-following, surface snapshot |
+
+`ResidentSession` pairs the two, so parking, adopting, and draining are whole
+values rather than five fields moved one at a time. The actor keeps the visible
+resident in its `live` slot; `SessionResidence` keeps the parked ones plus the
+detached close tasks.
+
+`drain_parked_events` swaps residents instead of copying the Host, queue,
+pending event, channel-closed flag, and restore failure through the visible
+fields and back. The `parked_drain` flag still suppresses commits, because the
+window and its snapshot belong to the visible Session while the parked one
+receives its events.
+
+`ParkedSession::is_idle` is the eviction predicate and deliberately refuses to
+evict a Session with a queued prompt, a pending gate, an undrained event, a live
+`RunPhase`, or a transitional `SessionPhase`. A parked Host that has not
+reported `Ready` is closed rather than parked; switching back restarts it from
+the store.
+
+---
+
 ## Desktop host batch
 
 `crates/desktop_core/src/session_machine.rs` reduces one batch of `HostEvent`s

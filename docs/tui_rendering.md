@@ -226,6 +226,16 @@ subagent Cancel targets, so clicks resolve against one frame's geometry instead
 of rescanning card collections or reading stale per-widget rectangles. Tool hit
 geometry comes from the same borrowed `ToolCell` used to draw the card.
 
+Controls smaller than a surface — the voice button, the pending `[Cancel]`, the
+back-to-bottom pill, the sticky tabs, and the subagent view's breadcrumb, pill,
+and block toggles — live in `MouseState::chrome` (`ChromeHits`), one table with
+one lifetime. A renderer writes its rects while it draws; `clear_log` and
+`clear_subagent` retire them when the surface they belong to is gone, and the
+handler asks `ChromeHits::action_at` / `subagent_action_at` instead of testing
+rectangles itself. That lifetime is load-bearing: before the table, a page that
+replaced the Log never reached the line that would have cleared the pill, so
+the covered pill stayed clickable at its old coordinates.
+
 Full design (data flow, state model, extension guide): [`docs/tool_rendering.md`](./tool_rendering.md).
 
 ### 6.6 Folded Tool Runs

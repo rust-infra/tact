@@ -742,8 +742,45 @@ keys logical/reverse indexes and `VisualCacheKey` adds width and theme for the
 wrapped-line cache. The frame captures one `LogProjection` for card spans, turn
 boundaries and folds; the host and renderer share it. A `FrameHitRegistry`
 replaces the logical-row map and screen-space log actions together after frame
-preparation, keeping drawing and pointer dispatch on the same geometry. See
-[`docs/tui_rendering.md`](./docs/tui_rendering.md) for the frame pipeline.
+preparation, keeping drawing and pointer dispatch on the same geometry.
+
+Chrome controls that are smaller than a surface live in `MouseState::chrome`
+(`agent_tui_kit::state::ChromeHits`): the voice button, the pending `[Cancel]`,
+the log's back-to-bottom pill, sticky tabs, and the subagent view's breadcrumb,
+pill and block toggles. The table owns both the rectangles and the lifetime:
+`clear_log` / `clear_subagent` retire the controls whose surface stopped drawing,
+and the handler resolves a point through the table instead of testing each rect.
+Lifetime matters as much as geometry — a page that replaces the Log never runs
+the Log's renderer, so without the explicit clear its pill stayed clickable
+underneath. See [`docs/tui_rendering.md`](./docs/tui_rendering.md) for the frame
+pipeline.
+
+## Desktop Session residence
+
+A Session keeps running when another one takes the window, so its Host, queued
+prompts, and undrained events have to survive a switch. Those pieces used to be
+five fields on `DesktopActor`, and draining a parked Session moved each one
+through the visible fields and back. `crates/desktop_core/src/session_residence.rs`
+makes the pairing explicit:
+
+| Type | Owns |
+|---|---|
+| `LiveSession` | the `HostBackend`, the pending `HostEvent`, the channel-closed flag, the prompt queue, the restore failure |
+| `SessionUiState` | the desktop snapshot sections that belong to one Session |
+| `ResidentSession` | both halves, so a switch moves one value |
+| `SessionResidence` | the parked residents and their detached close tasks |
+
+`ResidentSession::take` / `install` are the only transfer, and
+`drain_parked_events` exchanges residents rather than playing field-by-field
+musical chairs. `parked_drain` still suppresses commits so the visible
+Session's snapshot cannot absorb a parked Session's events.
+
+`ParkedSession::is_idle` is the eviction rule. A queued prompt, pending gate,
+undrained event, live `RunPhase`, or transitional `SessionPhase` keeps the Host
+warm; a Host that never reached `Ready` is closed instead of parked, because it
+is still inside `bootstrap_session` and could not become usable anyway.
+
+---
 
 ## Desktop Trajectory surface
 
@@ -754,6 +791,89 @@ scroller, track geometry), transcript/session composition, and intent callbacks.
 This seam moves the page's rendering and state decisions together without
 making the pure surface depend on session orchestration; the other desktop
 surfaces remain progressively extracted from the root.
+
+## Desktop surface extraction
+
+Desktop surfaces are extracted the same way: a module owns the decisions a
+surface makes and the styling that serves them; `DesktopRoot` keeps the entities
+it alone owns (child views, input handles) and the intents they emit. Extracted
+so far: `ui::trajectory_pane`, `ui::trajectory`, `ui::command_center`, and the
+row caches behind the transcript in `ui::transcript_cache`.
+
+`ui::transcript_cache` keeps what a row entity needs to outlive a frame: the
+row views, assistant selection surfaces, dirty rows, expanded thinking cards,
+and the recent-Session order. The shell still creates GPUI entities because
+that needs `Context<DesktopRoot>`, but it no longer decides *which* cached
+entity survives: `touch_session` evicts the oldest Session's rows, selections,
+and thinking state as one unit, `retain_live_rows` drops rows that left the
+transcript, and `mark_dirty` / `clear_dirty` bound an update to one frame. The
+module is pure data plus those invariants, so the Session-switch cache tests no
+longer need a whole shell render to prove a row was reused or evicted.
+
+`ui::command_center` is the shape new extractions follow. The dialog used to be
+one 218-line `match` arm in `root.rs` that interleaved three conditional
+decisions (compact viewport, caption copy, key hints) with GPUI styling. The
+module now exposes `is_compact`, `caption`, `hints`, `width`, `summary` and a
+`CommandCenterScene` for `render`; each of the first five is a pure function
+that a test pins without a rendering context. The root arm resolves the scene
+and paints it, so a change to the copy or the breakpoint has exactly one home.
+
+The same rule retires duplicates rather than just moving them: `root.rs` used to
+carry its own "how long ago" formatter for the session manager's timestamp
+column while the rail used `ui::session_rail::relative_time`, and the two
+disagreed on the newest bucket. Both now call the one formatter, and a test
+asserts the root does not grow a second copy.
+
+`ui::session_rail` also owns the count's wording (`message_count_label`). The
+rail writes it inside the detail sentence; the manager keeps it in a fixed 56px
+column so the numbers line up. That difference in *room* is a parameter
+(`MessageCountForm::Sentence` vs `::Column`), not a second string: the two
+surfaces previously disagreed on the unit itself (`messages` vs `msgs`).
+
+The rail's list build is the deepest extraction so far: `session_rail::sections`
+takes a `RailLists` view (sessions, projects, active id, collapsed set, language)
+and returns the `Vec<SidebarSection>`. It was a 195-line method on `DesktopRoot`,
+so the only way to check "a pinned session leaves its project block" was to
+render the whole shell. The shell now keeps just the entity write-back
+(`nav.set_sections`). Its heading words (`labels`), title fallback
+(`session_title_label`), avatar initials (`project_initials`) and project label
+(`project_identity_label`) moved with it, which retired the shell's copies of
+all four.
+
+The rail also owns the *encoding* of its blocks, not just their content.
+`project_section_id` / `project_of_section` / `PINNED_SECTION_ID` live beside
+`sections` because the rail writes those ids and the shell used to re-parse them
+with its own `strip_prefix` literal — one format, two files, and the quiet
+failure mode was "collapsing a project does nothing".
+
+`short_session_id` / `short_session_badge` are the same story in miniature:
+three surfaces sliced a session id to its last dash segment's first four
+characters, two upper-casing and one not, so the same session read `session
+8f2a` in the title bar and `8F2A` in the transcript header. Casing stays a
+caller decision; the segment does not. The slice is also `chars().take(4)`
+rather than `&s[..4]` — the byte slice panics on a multibyte id.
+
+Values that look like constants drift the same way. `"Lilex"` was spelled inline
+56 times in `root.rs` plus 16 in `ui/` while every other module used
+`cx.theme().mono_font_family`; `"SF Pro Display"` six more times. A
+user-configurable face would have changed one path and silently left the rest.
+`theme::MONO_FONT_FAMILY` / `DISPLAY_FONT_FAMILY` are now the only spellings, and
+`font_literals_live_only_in_this_module` fails if either reappears at a render
+site.
+
+The same drift shows up in copy, not just in formatting. An inline
+`match language { En => "…", Zh => "…" }` whose English half already exists in
+the catalog is a second copy of a string the catalog owns, and the two diverge
+silently. Seven had: the always-on footer re-spelled "Running · Esc interrupts",
+the inspector re-spelled "Main agent" and "turns", the MCP prompt buttons
+re-spelled "Run", the rail search placeholder re-spelled "Find a session", and
+`ui::transcript_row` re-spelled "Plan" beside `TextKey::PermissionPlan`. They
+now call `TextKey`, and
+`i18n::tests::no_inline_translation_duplicates_a_catalog_value` scans the shell
+files (`root.rs` plus the `ui/` modules that render transcript and rail rows)
+for the pattern and fails naming file, line and key. The language picker stays
+inline on purpose: it names each language in itself (`English` / `中文`), which
+is not the catalog's `英文`.
 
 ---
 
