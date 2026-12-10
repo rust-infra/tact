@@ -1,3 +1,12 @@
+//! Turns the protocol's `AgentUpdate` stream into transcript rows.
+//!
+//! `apply_agent_update` keeps the cross-cutting rules — the reasoning-region
+//! boundary and the trailing tool-group settle — and dispatches each update to
+//! one family handler (`run`, `message`, `step`, `tool`, `notice`, `hook`,
+//! `gate`). A handler returns [`UpdateFlow::ReturnEarly`] for the stale or
+//! duplicate events that must skip the tail settle, so splitting the arms did
+//! not change which updates reach it.
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -126,6 +135,13 @@ impl Default for TranscriptReducer {
             latest_tool: None,
         }
     }
+}
+
+/// Whether one family handler stopped the update before the tail settle.
+#[derive(Clone, Copy)]
+enum UpdateFlow {
+    Continue,
+    ReturnEarly,
 }
 
 /// How the current run ended, for the one row-settling policy.
@@ -419,6 +435,58 @@ impl TranscriptReducer {
         if ends_region {
             self.close_thinking(&mut delta);
         }
+        let flow = match update {
+            update @ (AgentUpdate::RunStarted { .. }
+            | AgentUpdate::RunFinished { .. }
+            | AgentUpdate::RunFailed { .. }
+            | AgentUpdate::TurnStats { .. }
+            | AgentUpdate::TaskComplete(_)
+            | AgentUpdate::TaskCancelled
+            | AgentUpdate::TaskIdle) => self.apply_run_update(update, &mut delta),
+            update @ (AgentUpdate::MessageStarted { .. }
+            | AgentUpdate::MessageFinished { .. }
+            | AgentUpdate::StreamChunk(_)
+            | AgentUpdate::ThinkingChunk(_)) => self.apply_message_update(update, &mut delta),
+            update @ (AgentUpdate::StepAdded(_)
+            | AgentUpdate::StepQueued { .. }
+            | AgentUpdate::StepStarted { .. }
+            | AgentUpdate::StepFinished { .. }
+            | AgentUpdate::StepFailed { .. }) => self.apply_step_update(update, &mut delta),
+            update @ (AgentUpdate::ToolProgress { .. }
+            | AgentUpdate::ToolMeta { .. }
+            | AgentUpdate::BackgroundTaskFinished { .. }
+            | AgentUpdate::SubagentFinished { .. }
+            | AgentUpdate::ToolTranscript { .. }
+            | AgentUpdate::ToolTranscriptStream { .. }) => {
+                self.apply_tool_update(update, &mut delta)
+            }
+            update @ (AgentUpdate::Info(_) | AgentUpdate::MdInfo(_) | AgentUpdate::Error(_)) => {
+                self.apply_notice_update(update, &mut delta)
+            }
+            update @ (AgentUpdate::HookContext { .. } | AgentUpdate::HookStatus { .. }) => {
+                self.apply_hook_update(update, &mut delta)
+            }
+            update @ (AgentUpdate::UiResponseRejected { .. }
+            | AgentUpdate::RequestSelect { .. }
+            | AgentUpdate::RequestMultiSelect { .. }) => self.apply_gate_update(update, &mut delta),
+            _ => UpdateFlow::Continue,
+        };
+        if matches!(flow, UpdateFlow::ReturnEarly) {
+            return delta;
+        }
+        // Visible content ends a contiguous tool region. The next tool starts
+        // its own card below that content, so transcript order stays causal.
+        if let Some(group) = self.active_group
+            && !self.rows.last().is_some_and(|row| row.id == group)
+        {
+            self.active_group = None;
+            self.settle_group(group, false);
+            delta.changed(group);
+        }
+        delta
+    }
+
+    fn apply_run_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
         match update {
             AgentUpdate::RunStarted { run_id } => {
                 self.last_run_failure_retryable = None;
@@ -429,12 +497,12 @@ impl TranscriptReducer {
                     && self.active_run.as_deref() != Some(run_id.as_str())
                 {
                     self.pending_run = None;
-                    return delta;
+                    return UpdateFlow::ReturnEarly;
                 }
                 if self.active_run.as_deref() == Some(run_id.as_str())
                     || self.pending_run.as_deref() == Some(run_id.as_str())
                 {
-                    self.settle_active(RunTerminal::Finished, &mut delta);
+                    self.settle_active(RunTerminal::Finished, delta);
                 }
                 if self.pending_run.as_deref() == Some(run_id.as_str()) {
                     self.pending_run = None;
@@ -453,13 +521,13 @@ impl TranscriptReducer {
                     && self.active_run.as_deref() != Some(run_id.as_str())
                 {
                     self.pending_run = None;
-                    return delta;
+                    return UpdateFlow::ReturnEarly;
                 }
                 let matched_run = self.active_run.as_deref() == Some(run_id.as_str())
                     || self.pending_run.as_deref() == Some(run_id.as_str());
                 if matched_run {
                     self.last_run_failure_retryable = Some(retryable);
-                    self.settle_active(RunTerminal::Failed, &mut delta);
+                    self.settle_active(RunTerminal::Failed, delta);
                 }
                 // The kernel knows why it stopped; a row is how the desktop
                 // surfaces that. Skipped for an unmatched run (a stale event
@@ -482,26 +550,6 @@ impl TranscriptReducer {
                     self.active_loop = None;
                 }
             }
-            AgentUpdate::MessageStarted { message_id } => {
-                self.begin_assistant_message(&message_id, &mut delta);
-            }
-            AgentUpdate::MessageFinished { message_id, phase } => {
-                if let Some(phase) = phase
-                    && let Some(row) = self.assistant_messages.get(&message_id).copied()
-                {
-                    self.update_assistant(row, |assistant| assistant.phase = Some(phase));
-                    delta.changed(row);
-                }
-            }
-            AgentUpdate::UiResponseRejected { request_id } => {
-                let id = RequestId(request_id);
-                if self.gates.contains_key(&id) {
-                    self.update_gate(id, |gate| gate.status = GateState::Stale);
-                    if let Some(row) = self.gates.get(&id).copied() {
-                        delta.changed(self.top_level_group_for(row).unwrap_or(row));
-                    }
-                }
-            }
             AgentUpdate::TurnStats { run_id, .. } => {
                 let run_id = run_id
                     .or_else(|| self.pending_run.clone())
@@ -513,6 +561,42 @@ impl TranscriptReducer {
                 }
                 self.active_plan = None;
             }
+            AgentUpdate::TaskComplete(_) => {
+                self.settle_active(RunTerminal::Complete, delta);
+                self.pending_run = None;
+                self.active_run = None;
+                self.active_loop = None;
+            }
+            AgentUpdate::TaskCancelled => {
+                self.settle_active(RunTerminal::Cancelled, delta);
+                self.pending_run = None;
+                self.active_run = None;
+                self.active_loop = None;
+            }
+            AgentUpdate::TaskIdle => {
+                self.settle_active(RunTerminal::Idle, delta);
+                self.pending_run = None;
+                self.active_run = None;
+                self.active_loop = None;
+            }
+            _ => {}
+        }
+        UpdateFlow::Continue
+    }
+
+    fn apply_message_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
+        match update {
+            AgentUpdate::MessageStarted { message_id } => {
+                self.begin_assistant_message(&message_id, delta);
+            }
+            AgentUpdate::MessageFinished { message_id, phase } => {
+                if let Some(phase) = phase
+                    && let Some(row) = self.assistant_messages.get(&message_id).copied()
+                {
+                    self.update_assistant(row, |assistant| assistant.phase = Some(phase));
+                    delta.changed(row);
+                }
+            }
             AgentUpdate::StreamChunk(text) => {
                 let row = self.ensure_assistant();
                 self.append_assistant(row, &text);
@@ -523,7 +607,7 @@ impl TranscriptReducer {
                     // A repeated Started is a hint, not a new region: the
                     // TUI keeps the open card and the deltas continue it.
                     if self.active_thinking.is_some() {
-                        return delta;
+                        return UpdateFlow::ReturnEarly;
                     }
                     let row = self.push_row(
                         self.current_loop(),
@@ -562,6 +646,13 @@ impl TranscriptReducer {
                     }
                 }
             },
+            _ => {}
+        }
+        UpdateFlow::Continue
+    }
+
+    fn apply_step_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
+        match update {
             AgentUpdate::StepAdded(step) => {
                 let row = self.ensure_plan();
                 self.update_plan(row, |plan| {
@@ -586,7 +677,7 @@ impl TranscriptReducer {
                 presentation,
                 ..
             } => {
-                self.mark_active_assistant_commentary(&mut delta);
+                self.mark_active_assistant_commentary(delta);
                 if self.set_plan_step(idx, RowStatus::Pending)
                     && let Some(plan) = self.active_plan
                 {
@@ -620,7 +711,7 @@ impl TranscriptReducer {
                 presentation,
                 ..
             } => {
-                self.mark_active_assistant_commentary(&mut delta);
+                self.mark_active_assistant_commentary(delta);
                 if self.set_plan_step(idx, RowStatus::Running)
                     && let Some(plan) = self.active_plan
                 {
@@ -663,7 +754,7 @@ impl TranscriptReducer {
                 ..
             } => {
                 if !self.run_matches_active(run_id.as_deref()) {
-                    return delta;
+                    return UpdateFlow::ReturnEarly;
                 }
                 let plan_status = match result.status {
                     StepStatus::Failed => RowStatus::Failed,
@@ -716,7 +807,7 @@ impl TranscriptReducer {
                 ..
             } => {
                 if !self.run_matches_active(run_id.as_deref()) {
-                    return delta;
+                    return UpdateFlow::ReturnEarly;
                 }
                 if let Some((group, row)) = self.current_tool(&tool_id).copied() {
                     self.update_tool_by_row(row, |tool| {
@@ -742,13 +833,20 @@ impl TranscriptReducer {
                     delta.changed(row);
                 }
             }
+            _ => {}
+        }
+        UpdateFlow::Continue
+    }
+
+    fn apply_tool_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
+        match update {
             AgentUpdate::ToolProgress {
                 run_id,
                 tool_id,
                 chunks,
             } => {
                 if !self.run_matches_active(run_id.as_deref()) {
-                    return delta;
+                    return UpdateFlow::ReturnEarly;
                 }
                 let text = chunks_text(&chunks);
                 let target = if run_id.is_some() {
@@ -844,10 +942,53 @@ impl TranscriptReducer {
                     delta.changed(group);
                 }
             }
+            AgentUpdate::ToolTranscript { tool_id, entry } => {
+                if self.apply_subagent_entry(&tool_id, entry)
+                    && let Some((group, _)) = self.latest_tool(&tool_id)
+                {
+                    delta.changed(*group);
+                }
+            }
+            AgentUpdate::ToolTranscriptStream { tool_id, text } => {
+                if self.replace_subagent_assistant(&tool_id, &text)
+                    && let Some((group, _)) = self.latest_tool(&tool_id)
+                {
+                    delta.changed(*group);
+                }
+            }
+            _ => {}
+        }
+        UpdateFlow::Continue
+    }
+
+    fn apply_notice_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
+        match update {
             AgentUpdate::Info(text) | AgentUpdate::MdInfo(text) => {
                 let row = self.push_notice(text);
                 delta.changed(row);
             }
+            AgentUpdate::Error(error) => {
+                self.settle_active(RunTerminal::Error, delta);
+                let retryable = self
+                    .last_run_failure_retryable
+                    .take()
+                    .unwrap_or(!matches!(error, tact_protocol::AgentErrorKind::Refused(_)));
+                let row = self.push_row(
+                    None,
+                    RowBody::Error(ErrorRow {
+                        message: Arc::from(error.to_string()),
+                        retryable,
+                    }),
+                );
+                delta.changed(row);
+            }
+            _ => {}
+        }
+        UpdateFlow::Continue
+    }
+
+    fn apply_hook_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
+        match update {
             AgentUpdate::HookContext { source, text } => {
                 if let Some(row) = self.push_hook_context(
                     source.map(Arc::from),
@@ -885,66 +1026,22 @@ impl TranscriptReducer {
                 };
                 delta.changed(row);
             }
-            AgentUpdate::Error(error) => {
-                self.settle_active(RunTerminal::Error, &mut delta);
-                let retryable = self
-                    .last_run_failure_retryable
-                    .take()
-                    .unwrap_or(!matches!(error, tact_protocol::AgentErrorKind::Refused(_)));
-                let row = self.push_row(
-                    None,
-                    RowBody::Error(ErrorRow {
-                        message: Arc::from(error.to_string()),
-                        retryable,
-                    }),
-                );
-                delta.changed(row);
-            }
-            AgentUpdate::TaskComplete(_) => {
-                self.settle_active(RunTerminal::Complete, &mut delta);
-                self.pending_run = None;
-                self.active_run = None;
-                self.active_loop = None;
-            }
-            AgentUpdate::TaskCancelled => {
-                self.settle_active(RunTerminal::Cancelled, &mut delta);
-                self.pending_run = None;
-                self.active_run = None;
-                self.active_loop = None;
-            }
-            AgentUpdate::TaskIdle => {
-                self.settle_active(RunTerminal::Idle, &mut delta);
-                self.pending_run = None;
-                self.active_run = None;
-                self.active_loop = None;
-            }
-            AgentUpdate::RequestSelect { .. } | AgentUpdate::RequestMultiSelect { .. } => {}
-            AgentUpdate::ToolTranscript { tool_id, entry } => {
-                if self.apply_subagent_entry(&tool_id, entry)
-                    && let Some((group, _)) = self.latest_tool(&tool_id)
-                {
-                    delta.changed(*group);
-                }
-            }
-            AgentUpdate::ToolTranscriptStream { tool_id, text } => {
-                if self.replace_subagent_assistant(&tool_id, &text)
-                    && let Some((group, _)) = self.latest_tool(&tool_id)
-                {
-                    delta.changed(*group);
-                }
-            }
             _ => {}
         }
-        // Visible content ends a contiguous tool region. The next tool starts
-        // its own card below that content, so transcript order stays causal.
-        if let Some(group) = self.active_group
-            && !self.rows.last().is_some_and(|row| row.id == group)
-        {
-            self.active_group = None;
-            self.settle_group(group, false);
-            delta.changed(group);
+        UpdateFlow::Continue
+    }
+
+    fn apply_gate_update(&mut self, update: AgentUpdate, delta: &mut RowDelta) -> UpdateFlow {
+        if let AgentUpdate::UiResponseRejected { request_id } = update {
+            let id = RequestId(request_id);
+            if self.gates.contains_key(&id) {
+                self.update_gate(id, |gate| gate.status = GateState::Stale);
+                if let Some(row) = self.gates.get(&id).copied() {
+                    delta.changed(self.top_level_group_for(row).unwrap_or(row));
+                }
+            }
         }
-        delta
+        UpdateFlow::Continue
     }
 
     pub fn reconcile_gates(

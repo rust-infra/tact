@@ -1741,7 +1741,7 @@ mod tests {
             path: "/tmp/.worktrees/subagent-child-1".into(),
             branch: "wt/subagent-child-1".into(),
             task_id: None,
-            status: "active".into(),
+            status: crate::worktree::WorktreeStatus::Active,
         };
         assert_eq!(
             with_worktree_note("done".to_string(), Some(&wt)),

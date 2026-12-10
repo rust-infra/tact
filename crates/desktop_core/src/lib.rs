@@ -12,6 +12,7 @@ mod error;
 pub mod gates;
 mod intent;
 mod project;
+mod reader;
 mod runtime;
 mod session;
 mod session_lock;
@@ -19,6 +20,7 @@ mod session_machine;
 mod session_residence;
 mod snapshot;
 mod state;
+mod text;
 pub mod trajectory;
 pub mod transcript;
 
@@ -35,11 +37,12 @@ pub use config::{
     Appearance, DesktopConfig, DesktopTheme, HostLaunchOptions, InitialSession, PermissionModeView,
     ReducedMotion, app_support_dir, micro_compact_flag,
 };
-pub use controller::{DesktopController, DesktopEvents, help_reader, tact_ui_binary_path};
+pub use controller::{DesktopController, DesktopEvents, tact_ui_binary_path};
 pub use effect::{DesktopEffect, DesktopEvent};
 pub use error::{DesktopClosed, DesktopShutdownError, DesktopStartError, FailureKind, FailureView};
 pub use intent::{DesktopIntent, GateResponse, ReaderRef, ReaderRequest, SettingValue, Submission};
 pub use project::{ProjectId, ProjectRecord, ProjectRegistry};
+pub use reader::help_reader;
 pub use session::{SessionCatalog, SessionSummaryView};
 pub use session_lock::{exit_listener_install_count, install_exit_listener};
 pub use snapshot::{

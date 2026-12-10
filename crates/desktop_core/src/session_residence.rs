@@ -16,17 +16,19 @@
 //! was answered by position in the function rather than by a value.
 //!
 //! [`ResidentSession`] makes that pairing explicit and movable. The actor
-//! keeps one visible `ResidentSession`; the residence keeps every parked one.
-//! Draining a parked Session is a single exchange of residents, and the
-//! `parked_drain` flag still suppresses commits while the window belongs to
-//! the visible Session.
+//! keeps one visible `ResidentSession`; [`HostPool`] keeps the parked ones,
+//! the detached closes, and the transitions between the two. Draining a parked
+//! Session is a single exchange of residents, and the pool's `parked_drain`
+//! flag suppresses commits while the window belongs to the visible Session.
 
 use std::{collections::HashMap, time::Instant};
 
 use tact_host::HostEvent;
 
 use crate::{
-    FailureView, ProjectId, SessionPhase, Submission, runtime::HostBackend, state::SessionUiState,
+    FailureView, ProjectId, SessionId, SessionPhase, Submission,
+    runtime::HostBackend,
+    state::{DesktopState, SessionUiState},
 };
 
 /// Sessions kept warm behind the visible one.
@@ -115,11 +117,215 @@ pub(crate) struct ClosingHost {
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
 
-/// The warm pool and the detached closes it has started.
+/// The detached closes a Host pool has started.
+#[derive(Default)]
+pub(crate) struct ClosingHosts {
+    hosts: Vec<ClosingHost>,
+}
+
+impl ClosingHosts {
+    /// Starts closing `host` without waiting for it.
+    pub(crate) fn spawn(&mut self, project_id: ProjectId, mut host: Box<dyn HostBackend>) {
+        self.hosts.push(ClosingHost {
+            project_id,
+            task: tokio::spawn(async move {
+                let _ = host.close().await;
+            }),
+        });
+    }
+
+    fn reap(&mut self) {
+        self.hosts.retain(|closing| !closing.task.is_finished());
+    }
+
+    fn take_all(&mut self) -> Vec<ClosingHost> {
+        std::mem::take(&mut self.hosts)
+    }
+
+    fn take_project(&mut self, project_id: &ProjectId) -> Vec<ClosingHost> {
+        let (matching, remaining) = std::mem::take(&mut self.hosts)
+            .into_iter()
+            .partition(|closing| &closing.project_id == project_id);
+        self.hosts = remaining;
+        matching
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, closing: ClosingHost) {
+        self.hosts.push(closing);
+    }
+}
+
+/// The warm pool, the detached closes, and the window's parked-drain flag.
+#[derive(Default)]
+pub(crate) struct HostPool {
+    parked: SessionResidence,
+    closing: ClosingHosts,
+    parked_drain: bool,
+}
+
+pub(crate) enum LeaveOutcome {
+    Parked,
+    Closing,
+}
+
+impl HostPool {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parked.is_empty()
+    }
+
+    pub(crate) fn contains(&self, key: &ParkedKey) -> bool {
+        self.parked.contains(key)
+    }
+
+    pub(crate) fn keys(&self) -> Vec<ParkedKey> {
+        self.parked.keys()
+    }
+
+    pub(crate) fn session_ids(&self) -> std::collections::HashSet<String> {
+        self.parked.session_ids()
+    }
+
+    pub(crate) fn park(&mut self, key: ParkedKey, session: ParkedSession) {
+        self.parked.park(key, session);
+    }
+
+    pub(crate) fn take(&mut self, key: &ParkedKey) -> Option<ParkedSession> {
+        self.parked.take(key)
+    }
+
+    /// Takes the visible Host out of the window, parking or closing it.
+    ///
+    /// A Host that has not reported `Ready` is still inside
+    /// `bootstrap_session`; on this platform that window is dominated by MCP
+    /// connection attempts, so an abandoned start is closed instead of parked.
+    /// Every other Host enters the warm pool so switching back is instant.
+    pub(crate) fn leave(
+        &mut self,
+        live: &mut LiveSession,
+        ui: &mut DesktopState,
+        project_id: ProjectId,
+    ) -> Option<LeaveOutcome> {
+        let host = live.host.take()?;
+        let session_id = host.session_id().to_string();
+        let mut resident = ResidentSession::take(live, ui);
+        resident.live.host = Some(host);
+        // The closed-channel flag travels with the resident: a Host whose
+        // event channel has already ended is parked as-is, so the next drain
+        // does not poll a receiver that can never yield again.
+        if matches!(
+            resident.ui.session.phase,
+            SessionPhase::Opening | SessionPhase::Starting
+        ) {
+            if let Some(host) = resident.live.host.take() {
+                self.closing.spawn(project_id, host);
+            }
+            return Some(LeaveOutcome::Closing);
+        }
+        self.parked.park(
+            (project_id.clone(), session_id),
+            ParkedSession {
+                project_id,
+                resident,
+                parked_at: Instant::now(),
+            },
+        );
+        Some(LeaveOutcome::Parked)
+    }
+
+    /// Puts a parked Session back in the window with a fresh epoch.
+    ///
+    /// The epoch moves so stale gate responses and commits from the previous
+    /// residency are rejected. The shell updates cached row views in place
+    /// because the reducer already holds the rows.
+    pub(crate) fn adopt(
+        &mut self,
+        key: &ParkedKey,
+        live: &mut LiveSession,
+        ui: &mut DesktopState,
+    ) -> Option<String> {
+        let ParkedSession {
+            mut resident,
+            parked_at: _,
+            project_id: _,
+        } = self.parked.take(key)?;
+        resident.ui.session.epoch = ui.adopt_session_epoch();
+        resident.install(live, ui);
+        let session_id = key.1.clone();
+        ui.sessions.selected = Some(SessionId(session_id.clone()));
+        if matches!(
+            ui.session.phase,
+            SessionPhase::Closing | SessionPhase::Empty | SessionPhase::Switching
+        ) {
+            ui.session.phase = SessionPhase::Ready;
+        }
+        Some(session_id)
+    }
+
+    /// Closes the oldest idle Sessions while the pool is over its cap.
+    ///
+    /// Eviction is lazy: a parked run can finish while the window is
+    /// elsewhere, so the caller asks again after a drain. Closes are detached
+    /// so the switch path never waits for a Host drain.
+    pub(crate) fn evict_idle(&mut self) {
+        while let Some(key) = self.parked.idle_overflow() {
+            let Some(mut parked) = self.parked.take(&key) else {
+                break;
+            };
+            let Some(host) = parked.resident.live.host.take() else {
+                continue;
+            };
+            self.closing.spawn(key.0, host);
+        }
+    }
+
+    /// Closes every parked Session and waits for the detached closes.
+    pub(crate) async fn close_all(&mut self) {
+        for mut session in self.parked.take_all() {
+            if let Some(host) = session.resident.live.host.as_mut() {
+                let _ = host.close().await;
+            }
+        }
+        for closing in self.closing.take_all() {
+            let _ = closing.task.await;
+        }
+    }
+
+    /// Closes the parked Sessions belonging to one project.
+    pub(crate) async fn close_project(&mut self, project_id: &ProjectId) {
+        for key in self.parked.keys_in_project(project_id) {
+            if let Some(mut parked) = self.parked.take(&key)
+                && let Some(host) = parked.resident.live.host.as_mut()
+            {
+                let _ = host.close().await;
+            }
+        }
+        for closing in self.closing.take_project(project_id) {
+            let _ = closing.task.await;
+        }
+    }
+
+    pub(crate) fn reap(&mut self) {
+        self.closing.reap();
+    }
+
+    pub(crate) fn begin_parked_drain(&mut self) {
+        self.parked_drain = true;
+    }
+
+    pub(crate) fn end_parked_drain(&mut self) {
+        self.parked_drain = false;
+    }
+
+    pub(crate) fn is_draining_parked(&self) -> bool {
+        self.parked_drain
+    }
+}
+
+/// The parked residents, keyed by project and session.
 #[derive(Default)]
 pub(crate) struct SessionResidence {
     parked: HashMap<ParkedKey, ParkedSession>,
-    closing: Vec<ClosingHost>,
 }
 
 impl SessionResidence {
@@ -133,6 +339,18 @@ impl SessionResidence {
 
     pub(crate) fn take(&mut self, key: &ParkedKey) -> Option<ParkedSession> {
         self.parked.remove(key)
+    }
+
+    pub(crate) fn take_all(&mut self) -> Vec<ParkedSession> {
+        std::mem::take(&mut self.parked).into_values().collect()
+    }
+
+    pub(crate) fn keys_in_project(&self, project_id: &ProjectId) -> Vec<ParkedKey> {
+        self.parked
+            .keys()
+            .filter(|(parked_project, _)| parked_project == project_id)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn park(&mut self, key: ParkedKey, session: ParkedSession) {
@@ -174,34 +392,6 @@ impl SessionResidence {
             .filter(|(_, parked)| parked.is_idle())
             .min_by_key(|(_, parked)| parked.parked_at)
             .map(|(key, _)| key.clone())
-    }
-
-    pub(crate) fn push_closing(&mut self, closing: ClosingHost) {
-        self.closing.push(closing);
-    }
-
-    pub(crate) fn take_all(&mut self) -> Vec<ParkedSession> {
-        std::mem::take(&mut self.parked).into_values().collect()
-    }
-
-    pub(crate) fn take_closing(&mut self) -> Vec<ClosingHost> {
-        std::mem::take(&mut self.closing)
-    }
-
-    pub(crate) fn set_closing(&mut self, closing: Vec<ClosingHost>) {
-        self.closing = closing;
-    }
-
-    pub(crate) fn keys_in_project(&self, project_id: &ProjectId) -> Vec<ParkedKey> {
-        self.parked
-            .keys()
-            .filter(|(parked_project, _)| parked_project == project_id)
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn reap_closing(&mut self) {
-        self.closing.retain(|closing| !closing.task.is_finished());
     }
 }
 
@@ -328,5 +518,71 @@ mod tests {
         assert!(live.restore_failure.is_some());
         assert_eq!(state.session.phase, SessionPhase::Running);
         assert_eq!(state.runtime.current_phase, RunPhase::Thinking);
+    }
+
+    fn state() -> DesktopState {
+        DesktopState::new(
+            &crate::DesktopConfig::load(tempfile::tempdir().unwrap().path().join("app-data"))
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn adopting_a_parked_session_bumps_the_epoch_and_normalizes_phase() {
+        let mut pool = HostPool::default();
+        let key = (ProjectId("p".into()), "s".into());
+        let mut parked = parked_at(0);
+        parked.resident.ui.session.phase = SessionPhase::Switching;
+        pool.park(key.clone(), parked);
+        let mut live = LiveSession::default();
+        let mut state = state();
+        state.session.phase = SessionPhase::Closing;
+        let epoch = state.session.epoch;
+
+        assert_eq!(pool.adopt(&key, &mut live, &mut state), Some("s".into()));
+
+        assert_ne!(
+            state.session.epoch, epoch,
+            "stale responses must be rejected"
+        );
+        assert_eq!(state.session.phase, SessionPhase::Ready);
+        assert_eq!(
+            state.sessions.selected.as_ref().map(|id| id.0.as_str()),
+            Some("s")
+        );
+        assert!(!pool.contains(&key), "adoption removes the parking spot");
+    }
+
+    #[test]
+    fn leaving_without_a_host_keeps_the_pool_unchanged() {
+        let mut pool = HostPool::default();
+        let mut live = LiveSession::default();
+        let mut state = state();
+
+        assert!(
+            pool.leave(&mut live, &mut state, ProjectId("p".into()))
+                .is_none()
+        );
+        assert!(pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_hosts_are_taken_by_project() {
+        let mut closing = ClosingHosts::default();
+        closing.push(ClosingHost {
+            project_id: ProjectId("a".into()),
+            task: tokio::spawn(async {}),
+        });
+        closing.push(ClosingHost {
+            project_id: ProjectId("b".into()),
+            task: tokio::spawn(async {}),
+        });
+
+        let taken = closing.take_project(&ProjectId("a".into()));
+
+        assert_eq!(taken.len(), 1);
+        for closing in taken {
+            let _ = closing.task.await;
+        }
     }
 }

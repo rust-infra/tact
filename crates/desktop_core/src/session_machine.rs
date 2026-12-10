@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use tact_catalog::CatalogLocale;
 use tact_host::HostEvent;
 use tact_protocol::{AgentErrorKind, AgentUpdate, PermissionMode, ThinkingChunk};
 
 use crate::{
     DesktopState, FailureKind, FailureView, PermissionModeView, ReaderRequest, RowId, RunPhase,
     SectionMask, SessionPhase,
+    text::localized,
     transcript::{CoalescedUpdate, coalesce},
 };
 
@@ -269,13 +269,6 @@ pub(crate) fn coalesce_agent_updates(
 
 const fn default_error_retryable(kind: &AgentErrorKind) -> bool {
     matches!(kind, AgentErrorKind::Truncated(_))
-}
-
-fn localized<'a>(locale: CatalogLocale, en: &'a str, zh: &'a str) -> &'a str {
-    match locale {
-        CatalogLocale::En => en,
-        CatalogLocale::Zh => zh,
-    }
 }
 
 #[cfg(test)]

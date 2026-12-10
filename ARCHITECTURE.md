@@ -768,7 +768,9 @@ makes the pairing explicit:
 | `LiveSession` | the `HostBackend`, the pending `HostEvent`, the channel-closed flag, the prompt queue, the restore failure |
 | `SessionUiState` | the desktop snapshot sections that belong to one Session |
 | `ResidentSession` | both halves, so a switch moves one value |
-| `SessionResidence` | the parked residents and their detached close tasks |
+| `SessionResidence` | the parked residents |
+| `ClosingHosts` | the detached close tasks, grouped by project |
+| `HostPool` | the warm pool, the detached closes, and the window's parked-drain flag |
 
 `DesktopState` stores its active Session projection in the same
 `SessionUiState` value that `ResidentSession` parks. The state type keeps
@@ -776,13 +778,29 @@ field-style access for existing callers, but `take_session_ui` /
 `put_session_ui` now move that one value instead of rebuilding it from 13
 flat fields. `ResidentSession::take` / `install` are the transfer seam, and
 `drain_parked_events` exchanges residents rather than playing field-by-field
-musical chairs. `parked_drain` still suppresses commits so the visible
-Session's snapshot cannot absorb a parked Session's events.
+musical chairs.
+
+`HostPool` is the only place that moves a resident between the window and the
+pool. `leave` decides park-versus-close, `adopt` bumps the epoch, installs the
+resident, selects the Session and normalizes a finished phase, `evict_idle`
+closes the oldest idle Host beyond the cap, and `close_all` / `close_project`
+wait for both the parked residents and the matching detached closes.
+`DesktopActor` keeps the visible `LiveSession` it drives and delegates the
+rest. The parked-drain flag lives with the pool too, so the "the window's
+fields currently hold a parked resident" invariant cannot be read from a
+separate field.
 
 `ParkedSession::is_idle` is the eviction rule. A queued prompt, pending gate,
 undrained event, live `RunPhase`, or transitional `SessionPhase` keeps the Host
 warm; a Host that never reached `Ready` is closed instead of parked, because it
 is still inside `bootstrap_session` and could not become usable anyway.
+
+Reader payloads are projections, not actor state. `crates/desktop_core/src/reader.rs`
+builds every `ReaderRequest` (`reader_request`) and the whole-transcript
+markdown (`transcript_markdown`) from a `&DesktopState`; `help_reader` stays
+public because the off-screen harness renders it without an actor. The actor
+methods delegate, so the row/surface lookup, status wording, and empty-state
+copy can be tested with a seeded state instead of a running host.
 
 ---
 
@@ -886,6 +904,17 @@ files (`root.rs` plus the `ui/` modules that render transcript and rail rows)
 for the pattern and fails naming file, line and key. The language picker stays
 inline on purpose: it names each language in itself (`English` / `中文`), which
 is not the catalog's `英文`.
+
+The manager, extensions, and settings surfaces now follow the same rule for
+their row data. `ui::session_manager` exposes `project_filters` for the project
+column and `session_rows` for headings and session rows, so counts, collapse,
+title fallback, branch subtitle, relative time, and the lock/current/resumable
+states are one tested decision instead of shell code. `ui::extensions` owns the
+surface's `enabled_count`, tab labels, kicker/title, empty and footer copy, and
+the manager table's `TableLabels`. `ui::settings` owns `display_value`,
+`choices`, and `mode_label`, so a setting row's text is a pure function of the
+snapshot. `DesktopRoot` still creates the GPUI entities and binds intents, but
+the surfaces' wording and row composition no longer live in `root.rs`.
 
 ---
 

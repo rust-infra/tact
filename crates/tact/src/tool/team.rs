@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tool_refactor_macros::tool;
 
+use crate::team::InboxMessageKind;
 use crate::tool::ToolContext;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -126,7 +127,7 @@ pub async fn plan_approval(ctx: ToolContext, input: ProtocolInput) -> Result<Str
         .protocol_request(
             input.from,
             input.to,
-            "plan_approval".to_string(),
+            InboxMessageKind::PlanApproval,
             input.body,
         )
         .await
@@ -148,7 +149,7 @@ pub async fn shutdown_request(ctx: ToolContext, input: ProtocolInput) -> Result<
         .protocol_request(
             input.from,
             input.to,
-            "shutdown_request".to_string(),
+            InboxMessageKind::ShutdownRequest,
             input.body,
         )
         .await
@@ -170,7 +171,7 @@ pub async fn shutdown_response(ctx: ToolContext, input: ProtocolInput) -> Result
         .protocol_request(
             input.from,
             input.to,
-            "shutdown_response".to_string(),
+            InboxMessageKind::ShutdownResponse,
             input.body,
         )
         .await

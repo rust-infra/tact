@@ -454,15 +454,15 @@ mod tests {
     /// (`now` vs `just now`). Both surfaces now call [`relative_time`], so this
     /// asserts the single implementation rather than re-testing both copies.
     #[test]
-    fn root_does_not_carry_a_second_relative_time_formatter() {
-        let root = include_str!("../root.rs");
+    fn the_manager_does_not_carry_a_second_relative_time_formatter() {
+        let manager = include_str!("session_manager.rs");
         assert!(
-            !root.contains("fn relative_session_time"),
+            !manager.contains("fn relative_session_time"),
             "a second \"how long ago\" formatter drifts from the rail's copy; \
              call session_rail::relative_time instead"
         );
         assert!(
-            root.contains("session_rail::relative_time("),
+            manager.contains("session_rail::relative_time("),
             "the manager's timestamp column must go through the rail's formatter"
         );
     }

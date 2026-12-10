@@ -456,14 +456,14 @@ href="#8-当前缺口">当前缺口</a>。</p>
 <pre class="rust"><code>pub struct TeammateRecord {
     pub name: String,
     pub role: String,
-    pub status: String,   // 目前始终 &quot;idle&quot;
+    pub status: TeammateStatus,   // 枚举；目前只有 Idle
 }</code></pre>
 <h3 id="inbox-消息">Inbox 消息</h3>
 <pre class="rust"><code>pub struct InboxMessage {
     pub from: String,
     pub to: String,
     pub body: String,
-    pub kind: String,     // &quot;message&quot; | &quot;plan_approval&quot; | &quot;shutdown_request&quot; | &quot;shutdown_response&quot;
+    pub kind: InboxMessageKind,   // Message | PlanApproval | ShutdownRequest | ShutdownResponse
     pub created_at: DateTime&lt;Utc&gt;,
 }</code></pre>
 <p><code>kind</code> 区分普通聊天与协议流量；存储路径两者相同。</p>

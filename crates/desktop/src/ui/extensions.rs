@@ -5,6 +5,8 @@ use tact_desktop_core::{
 };
 use tact_host::{ExtensionSnapshot, MarketplaceSnapshot, PluginSnapshot, SkillSnapshot};
 
+use crate::i18n::{self, TextKey};
+
 use super::filter_table::{FilterCell, FilterRow};
 use super::status::mcp_status_label;
 
@@ -18,6 +20,164 @@ pub fn manage(view: &ExtensionsView) -> ExtensionDialogState {
     ExtensionDialogState {
         tab: view.tab,
         query: view.query.clone(),
+    }
+}
+
+/// The tabs the popover and manager expose. Hooks has its own sheet.
+pub const TABS: [ExtensionsTab; 3] = [
+    ExtensionsTab::Mcp,
+    ExtensionsTab::Skills,
+    ExtensionsTab::Plugins,
+];
+
+pub fn tab_label(tab: ExtensionsTab, locale: CatalogLocale) -> &'static str {
+    match tab {
+        ExtensionsTab::Mcp => i18n::text(locale, TextKey::Mcp),
+        ExtensionsTab::Skills => i18n::text(locale, TextKey::Skills),
+        ExtensionsTab::Plugins => i18n::text(locale, TextKey::Plugins),
+        ExtensionsTab::Hooks => i18n::text(locale, TextKey::Hooks),
+    }
+}
+
+/// How many items the active tab reports as enabled or connected.
+pub fn enabled_count(
+    tab: ExtensionsTab,
+    surface: Option<&SurfaceSnapshot>,
+    extensions: &ExtensionSnapshot,
+) -> usize {
+    match tab {
+        ExtensionsTab::Skills => extensions
+            .skills
+            .iter()
+            .filter(|skill| skill.enabled)
+            .count(),
+        ExtensionsTab::Plugins => extensions
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.enabled)
+            .count(),
+        ExtensionsTab::Mcp => match surface {
+            Some(SurfaceSnapshot::McpServers(servers)) => servers
+                .iter()
+                .filter(|server| matches!(server.status, McpServerStatusSnapshot::Connected { .. }))
+                .count(),
+            _ => 0,
+        },
+        ExtensionsTab::Hooks => 0,
+    }
+}
+
+/// The small mono kicker above the dialog title.
+pub fn kicker(manage: bool, locale: CatalogLocale) -> &'static str {
+    match (locale, manage) {
+        (CatalogLocale::En, true) => "EXTENSIONS MANAGER",
+        (CatalogLocale::Zh, true) => "扩展管理",
+        (CatalogLocale::En, false) => "EXTENSIONS",
+        (CatalogLocale::Zh, false) => "扩展",
+    }
+}
+
+pub fn title(manage: bool, tab: ExtensionsTab) -> TextKey {
+    if manage {
+        TextKey::ManageExtensions
+    } else {
+        match tab {
+            ExtensionsTab::Mcp => TextKey::Mcp,
+            ExtensionsTab::Skills => TextKey::Skills,
+            ExtensionsTab::Plugins => TextKey::Plugins,
+            ExtensionsTab::Hooks => TextKey::Hooks,
+        }
+    }
+}
+
+/// The line shown when a tab has nothing to list.
+pub fn empty_label(tab: ExtensionsTab, manage: bool, locale: CatalogLocale) -> &'static str {
+    if manage && tab == ExtensionsTab::Mcp {
+        match locale {
+            CatalogLocale::En => "No MCP servers yet",
+            CatalogLocale::Zh => "还没有 MCP 服务器",
+        }
+    } else {
+        i18n::text(locale, TextKey::NoItems)
+    }
+}
+
+/// The footer hint under the list: what the active tab offers.
+pub fn footer_hint(
+    tab: ExtensionsTab,
+    manage: bool,
+    locale: CatalogLocale,
+    enabled: usize,
+) -> String {
+    if manage {
+        if tab == ExtensionsTab::Skills {
+            match locale {
+                CatalogLocale::En => "Enter or Space toggles · hidden skills stay runnable",
+                CatalogLocale::Zh => "Enter 或 Space 切换 · 隐藏后仍可运行",
+            }
+            .to_string()
+        } else {
+            i18n::text(locale, TextKey::ChangesApply).to_string()
+        }
+    } else if tab == ExtensionsTab::Skills {
+        match locale {
+            CatalogLocale::En => {
+                format!("{enabled} enabled · Type to filter, Enter inserts the first match")
+            }
+            CatalogLocale::Zh => {
+                format!("{enabled} 已启用 · 输入筛选，Enter 插入第一个匹配项")
+            }
+        }
+    } else {
+        format!(
+            "{enabled} {}",
+            i18n::text(locale, TextKey::Enabled).to_lowercase()
+        )
+    }
+}
+
+/// Copy for the manager table's chrome.
+pub struct TableLabels {
+    pub name: &'static str,
+    pub detail: &'static str,
+    pub status: &'static str,
+    pub open: &'static str,
+    pub filters: String,
+    pub active: &'static str,
+    pub inactive: &'static str,
+    pub empty: &'static str,
+}
+
+pub fn table_labels(locale: CatalogLocale, tab: ExtensionsTab) -> TableLabels {
+    let (name, detail, status) = match locale {
+        CatalogLocale::En => ("Name", "Detail", "Status"),
+        CatalogLocale::Zh => ("名称", "详情", "状态"),
+    };
+    let open = if tab == ExtensionsTab::Skills {
+        match locale {
+            CatalogLocale::En => "Toggle",
+            CatalogLocale::Zh => "切换",
+        }
+    } else {
+        i18n::text(locale, TextKey::Open)
+    };
+    let filters = match locale {
+        CatalogLocale::En => format!("Filters for {}", i18n::text(locale, TextKey::Extensions)),
+        CatalogLocale::Zh => format!("筛选：{}", i18n::text(locale, TextKey::Extensions)),
+    };
+    let (active, inactive, empty) = match locale {
+        CatalogLocale::En => ("selected", "not selected", "No matching records"),
+        CatalogLocale::Zh => ("已选中", "未选中", "没有匹配记录"),
+    };
+    TableLabels {
+        name,
+        detail,
+        status,
+        open,
+        filters,
+        active,
+        inactive,
+        empty,
     }
 }
 
@@ -394,6 +554,94 @@ mod tests {
         assert_eq!(
             rows.into_rows(ExtensionsTab::Mcp)[0].id().as_ref(),
             "mcp|auth|github"
+        );
+    }
+
+    fn skill(name: &str, enabled: bool) -> SkillSnapshot {
+        SkillSnapshot {
+            name: name.into(),
+            description: String::new(),
+            enabled,
+            path: String::new(),
+        }
+    }
+
+    fn plugin(name: &str, enabled: bool) -> PluginSnapshot {
+        PluginSnapshot {
+            name: name.into(),
+            marketplace: "market".into(),
+            version: None,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn enabled_counts_follow_the_visible_surface() {
+        let extensions = ExtensionSnapshot {
+            skills: vec![skill("on", true), skill("off", false)],
+            plugins: vec![plugin("on", true), plugin("off", false)],
+            marketplaces: Vec::new(),
+        };
+        let surface = SurfaceSnapshot::McpServers(vec![
+            McpServerSnapshot {
+                name: "connected".into(),
+                transport: "stdio".into(),
+                source: "project".into(),
+                status: McpServerStatusSnapshot::Connected { tools: 3 },
+            },
+            McpServerSnapshot {
+                name: "auth".into(),
+                transport: "stdio".into(),
+                source: "project".into(),
+                status: McpServerStatusSnapshot::NeedsAuthorization,
+            },
+        ]);
+
+        assert_eq!(enabled_count(ExtensionsTab::Skills, None, &extensions), 1);
+        assert_eq!(enabled_count(ExtensionsTab::Plugins, None, &extensions), 1);
+        assert_eq!(
+            enabled_count(ExtensionsTab::Mcp, Some(&surface), &extensions),
+            1
+        );
+        assert_eq!(enabled_count(ExtensionsTab::Hooks, None, &extensions), 0);
+    }
+
+    #[test]
+    fn footer_and_empty_copy_describe_the_mode() {
+        assert_eq!(
+            footer_hint(ExtensionsTab::Skills, false, CatalogLocale::En, 2),
+            "2 enabled · Type to filter, Enter inserts the first match"
+        );
+        assert_eq!(
+            footer_hint(ExtensionsTab::Plugins, false, CatalogLocale::En, 3),
+            "3 enabled"
+        );
+        assert_eq!(
+            footer_hint(ExtensionsTab::Mcp, true, CatalogLocale::En, 0),
+            i18n::text(CatalogLocale::En, TextKey::ChangesApply)
+        );
+        assert_eq!(
+            empty_label(ExtensionsTab::Mcp, true, CatalogLocale::En),
+            "No MCP servers yet"
+        );
+        assert_eq!(
+            empty_label(ExtensionsTab::Skills, true, CatalogLocale::En),
+            i18n::text(CatalogLocale::En, TextKey::NoItems)
+        );
+        assert_eq!(kicker(true, CatalogLocale::En), "EXTENSIONS MANAGER");
+        assert_eq!(title(true, ExtensionsTab::Mcp), TextKey::ManageExtensions);
+        assert_eq!(title(false, ExtensionsTab::Skills), TextKey::Skills);
+    }
+
+    #[test]
+    fn manager_table_action_says_toggle_for_skills() {
+        assert_eq!(
+            table_labels(CatalogLocale::En, ExtensionsTab::Skills).open,
+            "Toggle"
+        );
+        assert_eq!(
+            table_labels(CatalogLocale::En, ExtensionsTab::Mcp).open,
+            i18n::text(CatalogLocale::En, TextKey::Open)
         );
     }
 }

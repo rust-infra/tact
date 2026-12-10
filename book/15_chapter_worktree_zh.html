@@ -455,7 +455,7 @@ href="./11_chapter_task_zh.html">任务与工具调度</a>）。</p>
     pub path: String,          // &lt;repo_root&gt;/.worktrees/&lt;name&gt;
     pub branch: String,        // &quot;wt/&lt;name&gt;&quot;
     pub task_id: Option&lt;u64&gt;,
-    pub status: String,        // 目前始终为 &quot;active&quot;
+    pub status: WorktreeStatus,  // 枚举；目前只有 Active
 }</code></pre>
 <p>记录 <strong>与</strong> 审计日志存放在
 SQLite（<code>tact.db</code>），而非单个 JSON 文档：</p>
