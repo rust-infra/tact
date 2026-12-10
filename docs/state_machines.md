@@ -143,10 +143,12 @@ with different lifetimes:
 | `LiveSession` | the `HostBackend`, the event that woke the actor, whether the event channel closed, the queued prompts, and any restore failure |
 | `SessionUiState` | transcript reducer, composer, inspector, tasks, goals, subagents, background, failure banner, tail-following, surface snapshot |
 
-`ResidentSession` pairs the two, so parking, adopting, and draining are whole
-values rather than five fields moved one at a time. The actor keeps the visible
-resident in its `live` slot; `SessionResidence` keeps the parked ones plus the
-detached close tasks.
+`DesktopState` itself stores the active `SessionUiState`, so active and parked
+Sessions use the same representation. `ResidentSession` pairs that state with
+its Host state, making parking, adopting, and draining whole values rather than
+two independently enumerated field lists. The actor keeps the visible
+resident's live half; the state keeps its UI half, and `SessionResidence` keeps
+the parked ones plus the detached close tasks.
 
 `drain_parked_events` swaps residents instead of copying the Host, queue,
 pending event, channel-closed flag, and restore failure through the visible

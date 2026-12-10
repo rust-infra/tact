@@ -2,7 +2,7 @@
 //!
 //! Rendering stays in `root`; these modules own the small, testable decisions
 //! that must stay consistent across the shell: layout, transcript identity,
-//! focus restoration, and command-surface metadata.
+//! focus restoration, extension search, and command-surface metadata.
 //!
 //! `#![allow(dead_code)]` is scoped to this module on purpose: several of these
 //! decisions are unit-tested here but not yet wired into `root`, and a warning

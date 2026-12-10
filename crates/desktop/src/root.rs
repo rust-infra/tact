@@ -46,10 +46,12 @@ use crate::ui::diff_table::{
     DiffCell, DiffChangeKind, DiffColumn, DiffProposalAction, DiffProposalState, DiffRow,
     DiffTable, DiffTableEvent, DiffTableLabels,
 };
-use crate::ui::file_links;
-use crate::ui::filter_table::{
-    FilterCell, FilterColumn, FilterDefinition, FilterRow, FilterTable, FilterTableEvent,
+use crate::ui::extensions::{
+    ExtensionTableRows, ranked_hooks, ranked_marketplaces, ranked_mcp_prompts, ranked_mcp_servers,
+    ranked_plugins, ranked_skills,
 };
+use crate::ui::file_links;
+use crate::ui::filter_table::{FilterColumn, FilterDefinition, FilterTable, FilterTableEvent};
 use crate::ui::leaf::{
     AttachmentItem, AttachmentStrip, ContextCard, ContextCardEvent, ContextMeter, ContextUsage,
     LoadingState, Orbs, Suggestion, Suggestions, SuggestionsEvent, Toggle, ToggleEvent,
@@ -1880,27 +1882,10 @@ impl DesktopRoot {
     /// The list and the popover's `Enter` both start here, so a skill the
     /// popover hides is exactly a skill `Enter` will not insert.
     fn visible_skills(&self) -> Vec<&tact_host::SkillSnapshot> {
-        let query = self.extension_query.trim().to_string();
-        let mut matched = self
-            .snapshot
-            .extensions
-            .snapshot
-            .skills
-            .iter()
-            .filter(|skill| {
-                crate::ui::extensions::matches_skill(&query, &skill.name, &skill.description)
-            })
-            .collect::<Vec<_>>();
-        matched.sort_by_key(|skill| {
-            (
-                std::cmp::Reverse(crate::ui::extensions::score_extension(
-                    &query,
-                    &[&skill.name, &skill.description],
-                )),
-                skill.name.to_lowercase(),
-            )
-        });
-        matched
+        ranked_skills(
+            self.extension_query.trim(),
+            &self.snapshot.extensions.snapshot.skills,
+        )
     }
 
     fn insert_first_matching_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1951,118 +1936,24 @@ impl DesktopRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let locale = self.snapshot.language;
-        let (mut mcp, mut skills, mut plugins, mut hooks) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        if let Some(SurfaceSnapshot::McpServers(servers)) = &self.snapshot.surface {
-            for server in servers {
-                let status = mcp_status_label(&server.status, locale);
-                let action = if matches!(
-                    server.status,
-                    tact_desktop_core::McpServerStatusSnapshot::NeedsAuthorization
-                ) {
-                    "auth"
-                } else {
-                    "noop"
-                };
-                let row =
-                    FilterRow::new(format!("mcp|{action}|{}", server.name), server.name.clone())
-                        .cells([
-                            FilterCell::new("name", truncate_table_text(&server.name, 32)),
-                            FilterCell::new("detail", truncate_table_text(&server.transport, 84)),
-                            FilterCell::new("status", status),
-                        ]);
-                mcp.push(row);
-            }
-        }
-        for skill in &self.snapshot.extensions.snapshot.skills {
-            let status = if skill.enabled {
-                self.text(TextKey::Enabled)
-            } else {
-                self.text(TextKey::Disabled)
-            };
-            skills.push(
-                FilterRow::new(format!("skill|toggle|{}", skill.name), skill.name.clone()).cells([
-                    FilterCell::new("name", truncate_table_text(&skill.name, 32)),
-                    FilterCell::new("detail", truncate_table_text(&skill.description, 84)),
-                    FilterCell::new("status", status),
-                ]),
-            );
-        }
-        for plugin in &self.snapshot.extensions.snapshot.plugins {
-            plugins.push(
-                FilterRow::new(
-                    format!("plugin|update|{}", plugin.name),
-                    plugin.name.clone(),
-                )
-                .cells([
-                    FilterCell::new("name", truncate_table_text(&plugin.name, 32)),
-                    FilterCell::new("detail", truncate_table_text(&plugin.marketplace, 84)),
-                    FilterCell::new(
-                        "status",
-                        plugin.version.clone().unwrap_or_else(|| "—".into()),
-                    ),
-                ]),
-            );
-        }
-        if let Some(SurfaceSnapshot::Hooks(snapshot)) = &self.snapshot.surface {
-            for hook in snapshot.trusted.iter().chain(snapshot.pending.iter()) {
-                hooks.push(
-                    FilterRow::new(format!("hook|trust|{}", hook.source), hook.source.clone())
-                        .cells([
-                            FilterCell::new("name", hook.source.clone()),
-                            FilterCell::new("detail", hook.command.clone()),
-                            FilterCell::new("status", hook.event.clone()),
-                        ]),
-                );
-            }
-        }
-        let query = self.extension_query.trim();
-        let row_matches = |row: &FilterRow| {
-            query.is_empty()
-                || crate::ui::extensions::matches_extension(query, row.label())
-                || row
-                    .all_cells()
-                    .iter()
-                    .any(|cell| crate::ui::extensions::matches_extension(query, cell.value()))
-        };
-        mcp.retain(row_matches);
-        skills.retain(row_matches);
-        plugins.retain(row_matches);
-        hooks.retain(row_matches);
-        let score = |row: &FilterRow| {
-            if query.is_empty() {
-                return 0;
-            }
-            let mut best = crate::ui::extensions::score_extension(query, &[row.label()]);
-            for cell in row.all_cells() {
-                best = best.max(crate::ui::extensions::score_extension(
-                    query,
-                    &[cell.value()],
-                ));
-            }
-            best
-        };
-        mcp.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
-        skills.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
-        plugins.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
-        hooks.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
+        let projected = ExtensionTableRows::new(
+            self.snapshot.surface.as_ref(),
+            &self.snapshot.extensions.snapshot,
+            &self.extension_query,
+            self.snapshot.language,
+        );
+        let [mcp_count, skill_count, plugin_count, hook_count] = projected.counts();
         let filters = [
-            FilterDefinition::new("mcp", self.text(TextKey::Mcp), mcp.len())
+            FilterDefinition::new("mcp", self.text(TextKey::Mcp), mcp_count)
                 .active(tab == ExtensionsTab::Mcp),
-            FilterDefinition::new("skills", self.text(TextKey::Skills), skills.len())
+            FilterDefinition::new("skills", self.text(TextKey::Skills), skill_count)
                 .active(tab == ExtensionsTab::Skills),
-            FilterDefinition::new("plugins", self.text(TextKey::Plugins), plugins.len())
+            FilterDefinition::new("plugins", self.text(TextKey::Plugins), plugin_count)
                 .active(tab == ExtensionsTab::Plugins),
-            FilterDefinition::new("hooks", self.text(TextKey::Hooks), hooks.len())
+            FilterDefinition::new("hooks", self.text(TextKey::Hooks), hook_count)
                 .active(tab == ExtensionsTab::Hooks),
         ];
-        let rows = match tab {
-            ExtensionsTab::Mcp => mcp,
-            ExtensionsTab::Skills => skills,
-            ExtensionsTab::Plugins => plugins,
-            ExtensionsTab::Hooks => hooks,
-        };
+        let rows = projected.into_rows(tab);
         let has_rows = !rows.is_empty();
         let extension_label = self.text(TextKey::Extensions);
         let (name_label, detail_label, status_label) = match self.snapshot.language {
@@ -10552,8 +10443,7 @@ impl DesktopRoot {
         } else {
             true
         };
-        let query = self.extension_query.clone();
-        let matches = |value: &str| crate::ui::extensions::matches_extension(&query, value);
+        let query = self.extension_query.trim();
         // Hooks has its own sheet and is not a tab in the design's
         // Extensions popover/manager.
         let tabs = [
@@ -10614,17 +10504,7 @@ impl DesktopRoot {
                 if let Some(surface) = &self.snapshot.surface {
                     match surface {
                         SurfaceSnapshot::McpServers(servers) => {
-                            let mut matched = servers
-                                .iter()
-                                .filter(|server| matches(&server.name))
-                                .collect::<Vec<_>>();
-                            matched.sort_by_key(|server| {
-                                -crate::ui::extensions::score_extension(
-                                    &query,
-                                    &[&server.name, &server.transport],
-                                )
-                            });
-                            for server in matched {
+                            for server in ranked_mcp_servers(query, servers) {
                                 let name = server.name.clone();
                                 let auth_name = name.clone();
                                 let remove_name = name.clone();
@@ -10720,7 +10600,7 @@ impl DesktopRoot {
                             }
                         }
                         SurfaceSnapshot::McpPrompts(prompts) => {
-                            for prompt in prompts.iter().filter(|prompt| matches(&prompt.name)) {
+                            for prompt in ranked_mcp_prompts(query, prompts) {
                                 if let Some(error) = &prompt.error {
                                     rows.push(
                                         div()
@@ -10979,21 +10859,7 @@ impl DesktopRoot {
                 }
             }
             ExtensionsTab::Plugins => {
-                let mut matched = self
-                    .snapshot
-                    .extensions
-                    .snapshot
-                    .plugins
-                    .iter()
-                    .filter(|plugin| matches(&plugin.name))
-                    .collect::<Vec<_>>();
-                matched.sort_by_key(|plugin| {
-                    -crate::ui::extensions::score_extension(
-                        &query,
-                        &[&plugin.name, &plugin.marketplace],
-                    )
-                });
-                for plugin in matched {
+                for plugin in ranked_plugins(query, &self.snapshot.extensions.snapshot.plugins) {
                     rows.push(
                         h_flex()
                             .justify_between()
@@ -11095,13 +10961,8 @@ impl DesktopRoot {
                     )
                     .into_any_element(),
                 );
-                for marketplace in self
-                    .snapshot
-                    .extensions
-                    .snapshot
-                    .marketplaces
-                    .iter()
-                    .filter(|marketplace| matches(&marketplace.name))
+                for marketplace in
+                    ranked_marketplaces(query, &self.snapshot.extensions.snapshot.marketplaces)
                 {
                     let name = marketplace.name.clone();
                     rows.push(
@@ -11156,20 +11017,7 @@ impl DesktopRoot {
             }
             ExtensionsTab::Hooks => {
                 if let Some(SurfaceSnapshot::Hooks(hooks)) = &self.snapshot.surface {
-                    let mut matched = hooks
-                        .trusted
-                        .iter()
-                        .map(|hook| (hook, false))
-                        .chain(hooks.pending.iter().map(|hook| (hook, true)))
-                        .filter(|(hook, _)| matches(&hook.source))
-                        .collect::<Vec<_>>();
-                    matched.sort_by_key(|(hook, _)| {
-                        -crate::ui::extensions::score_extension(
-                            &query,
-                            &[&hook.source, &hook.command],
-                        )
-                    });
-                    for (hook, pending) in matched {
+                    for (hook, pending) in ranked_hooks(query, hooks) {
                         let source = hook.source.clone();
                         let mut row = v_flex()
                             .gap_0p5()
@@ -13028,16 +12876,6 @@ fn filter_button(
         .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
             this.dispatch(DesktopIntent::SetSessionFilter(filter));
         }))
-}
-
-fn truncate_table_text(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let truncated = chars.by_ref().take(max_chars).collect::<String>();
-    if chars.next().is_some() {
-        format!("{truncated}…")
-    } else {
-        truncated
-    }
 }
 
 /// Truncates a mono label by display columns and reserves the ellipsis width.

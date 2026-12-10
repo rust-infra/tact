@@ -770,7 +770,11 @@ makes the pairing explicit:
 | `ResidentSession` | both halves, so a switch moves one value |
 | `SessionResidence` | the parked residents and their detached close tasks |
 
-`ResidentSession::take` / `install` are the only transfer, and
+`DesktopState` stores its active Session projection in the same
+`SessionUiState` value that `ResidentSession` parks. The state type keeps
+field-style access for existing callers, but `take_session_ui` /
+`put_session_ui` now move that one value instead of rebuilding it from 13
+flat fields. `ResidentSession::take` / `install` are the transfer seam, and
 `drain_parked_events` exchanges residents rather than playing field-by-field
 musical chairs. `parked_drain` still suppresses commits so the visible
 Session's snapshot cannot absorb a parked Session's events.
@@ -797,8 +801,9 @@ surfaces remain progressively extracted from the root.
 Desktop surfaces are extracted the same way: a module owns the decisions a
 surface makes and the styling that serves them; `DesktopRoot` keeps the entities
 it alone owns (child views, input handles) and the intents they emit. Extracted
-so far: `ui::trajectory_pane`, `ui::trajectory`, `ui::command_center`, and the
-row caches behind the transcript in `ui::transcript_cache`.
+so far: `ui::trajectory_pane`, `ui::trajectory`, `ui::command_center`,
+`ui::extensions`, and the row caches behind the transcript in
+`ui::transcript_cache`.
 
 `ui::transcript_cache` keeps what a row entity needs to outlive a frame: the
 row views, assistant selection surfaces, dirty rows, expanded thinking cards,
@@ -817,6 +822,13 @@ module now exposes `is_compact`, `caption`, `hints`, `width`, `summary` and a
 `CommandCenterScene` for `render`; each of the first five is a pure function
 that a test pins without a rendering context. The root arm resolves the scene
 and paints it, so a change to the copy or the breakpoint has exactly one home.
+
+`ui::extensions` owns the search behavior shared by the Extensions popover,
+Skills suggestion list, and manager table. It ranks MCP servers, prompts,
+skills, plugins, marketplaces, and hooks through one fuzzy-search rule, then
+projects manager rows with their stable action ids and localized status cells.
+`DesktopRoot` supplies GPUI rendering and binds the action id back to an
+intent; it no longer reimplements filtering and ranking for each list.
 
 The same rule retires duplicates rather than just moving them: `root.rs` used to
 carry its own "how long ago" formatter for the session manager's timestamp

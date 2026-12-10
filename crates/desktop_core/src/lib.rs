@@ -48,7 +48,7 @@ pub use snapshot::{
     RuntimeView, SectionMask, SessionId, SessionListState, SessionPhase, SessionView, SettingsView,
     StateCommit,
 };
-pub use state::DesktopState;
+pub use state::{DesktopState, SessionUiState};
 /// The thought control's tiers for `model`, read from the installed config.
 ///
 /// Re-exported here so the GPUI shell does not take a dependency on `tact`
@@ -64,9 +64,9 @@ pub use tact_catalog::{CatalogLocale, CommandCatalog, CommandId, LocalizedText};
 pub use tact_host::{DEFAULT_THINKING_BUDGETS, ThoughtKind, ThoughtTiers};
 pub use tact_protocol::{
     BackgroundTaskStatusSnapshot, GoalCriterionStatusSnapshot, GoalPhaseSnapshot,
-    GoalStatusSnapshot, HookItemSnapshot, HookSnapshot, McpServerStatusSnapshot,
-    SubagentStatusSnapshot, SurfaceSnapshot, TRY_AGAIN_PROMPT, TaskStatusSnapshot,
-    UiRequestPurpose,
+    GoalStatusSnapshot, HookItemSnapshot, HookSnapshot, McpPromptSnapshot, McpServerSnapshot,
+    McpServerStatusSnapshot, SubagentStatusSnapshot, SurfaceSnapshot, TRY_AGAIN_PROMPT,
+    TaskStatusSnapshot, UiRequestPurpose,
 };
 pub use trajectory::{
     TrajectoryKind, TrajectoryLane, TrajectoryRecord, TrajectoryRecordId, TrajectorySpan,

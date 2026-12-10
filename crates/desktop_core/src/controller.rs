@@ -1545,11 +1545,13 @@ impl DesktopActor {
             .ok();
             (messages, history)
         };
+        let session_epoch = self.state.session.epoch;
+        let show_hook_output = self.state.show_hook_output;
         self.state.reducer.seed_persisted(
             &messages,
             &crate::ReduceContext {
-                session_epoch: self.state.session.epoch,
-                show_hook_output: self.state.show_hook_output,
+                session_epoch,
+                show_hook_output,
             },
         );
         self.state.composer.history = history

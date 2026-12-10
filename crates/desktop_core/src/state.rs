@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::{Deref, DerefMut},
+    path::Path,
+    sync::Arc,
+};
 
 use chrono::Utc;
 use tact::store::ArchiveFilter;
@@ -19,11 +24,7 @@ pub struct DesktopState {
     pub project: ProjectView,
     pub projects: Vec<ProjectView>,
     pub sessions: SessionListState,
-    pub session: SessionView,
-    pub runtime: RuntimeView,
-    pub(crate) reducer: TranscriptReducer,
-    pub composer: ComposerView,
-    pub inspector: InspectorView,
+    pub(crate) ui: SessionUiState,
     pub catalog: Arc<CommandCatalogView>,
     pub extensions: ExtensionsView,
     pub account: Option<AccountView>,
@@ -32,19 +33,11 @@ pub struct DesktopState {
     pub notifications: bool,
     pub voice_enabled: bool,
     pub voice_missing_api_key: bool,
-    pub failure: Option<FailureView>,
     pub appearance: Appearance,
     pub theme: DesktopTheme,
     pub motion: ReducedMotion,
     pub text_scale: f32,
     pub language: tact_catalog::CatalogLocale,
-    pub tail_following: bool,
-    pub tasks: Vec<TaskView>,
-    pub goals: Vec<GoalView>,
-    pub subagents: Vec<SubagentView>,
-    subagent_meta: HashMap<String, SubagentMetadata>,
-    pub background: Vec<BackgroundTaskView>,
-    pub surface: Option<tact_protocol::SurfaceSnapshot>,
     pub revision: Revision,
     next_epoch: u64,
     settings: crate::SettingsView,
@@ -57,20 +50,34 @@ pub struct DesktopState {
 /// run keeps consuming its own events into this state, and switching back puts
 /// it in place again instead of replaying the transcript from the store.
 #[derive(Default)]
-pub(crate) struct SessionUiState {
+pub struct SessionUiState {
     pub session: SessionView,
     pub runtime: RuntimeView,
-    pub reducer: TranscriptReducer,
+    pub(crate) reducer: TranscriptReducer,
     pub composer: ComposerView,
     pub inspector: InspectorView,
     pub tasks: Vec<TaskView>,
     pub goals: Vec<GoalView>,
     pub subagents: Vec<SubagentView>,
-    pub subagent_meta: HashMap<String, SubagentMetadata>,
+    pub(crate) subagent_meta: HashMap<String, SubagentMetadata>,
     pub background: Vec<BackgroundTaskView>,
     pub failure: Option<FailureView>,
     pub tail_following: bool,
     pub surface: Option<tact_protocol::SurfaceSnapshot>,
+}
+
+impl Deref for DesktopState {
+    type Target = SessionUiState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ui
+    }
+}
+
+impl DerefMut for DesktopState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ui
+    }
 }
 
 /// A model list plus every discovered id it does not already hold.
@@ -156,25 +163,30 @@ impl DesktopState {
             project: ProjectView::default(),
             projects: Vec::new(),
             sessions: SessionListState::default(),
-            session: SessionView::default(),
-            runtime: RuntimeView::default(),
-            reducer: TranscriptReducer::new(),
-            composer: ComposerView {
-                thinking_budget: settings
-                    .as_ref()
-                    .map(|settings| settings.agent.thinking_budget as u32),
-                model: config.host.model.clone().map(Arc::from).unwrap_or_default(),
-                models: models.into(),
-                subagent_model: Arc::from(subagent_model),
-                subagent_models: subagent_models.into(),
-                effort: settings
-                    .as_ref()
-                    .and_then(|settings| settings.agent.reasoning_effort)
-                    .map(|effort| Arc::from(effort.as_str())),
-                permission_mode: config.host.permission_mode,
-                ..ComposerView::default()
+            ui: SessionUiState {
+                session: SessionView::default(),
+                runtime: RuntimeView::default(),
+                reducer: TranscriptReducer::new(),
+                composer: ComposerView {
+                    thinking_budget: settings
+                        .as_ref()
+                        .map(|settings| settings.agent.thinking_budget as u32),
+                    model: config.host.model.clone().map(Arc::from).unwrap_or_default(),
+                    models: models.into(),
+                    subagent_model: Arc::from(subagent_model),
+                    subagent_models: subagent_models.into(),
+                    effort: settings
+                        .as_ref()
+                        .and_then(|settings| settings.agent.reasoning_effort)
+                        .map(|effort| Arc::from(effort.as_str())),
+                    permission_mode: config.host.permission_mode,
+                    ..ComposerView::default()
+                },
+                inspector: InspectorView::default(),
+                failure: None,
+                tail_following: true,
+                ..SessionUiState::default()
             },
-            inspector: InspectorView::default(),
             catalog: Arc::new(CommandCatalogView {
                 recent: Arc::from([]),
                 items: catalog.into(),
@@ -192,19 +204,11 @@ impl DesktopState {
                     && matches!(settings.voice.provider, tact::config::VoiceProvider::OpenAi)
                     && settings.voice.api_key.is_none()
             }),
-            failure: None,
             appearance: config.appearance,
             theme: config.theme,
             motion: config.reduced_motion,
             text_scale: config.text_scale,
             language: config.language,
-            tail_following: true,
-            tasks: Vec::new(),
-            goals: Vec::new(),
-            subagents: Vec::new(),
-            subagent_meta: HashMap::new(),
-            background: Vec::new(),
-            surface: None,
             revision: 0,
             next_epoch: 0,
             settings: crate::snapshot::settings_from(config),
@@ -324,37 +328,11 @@ impl DesktopState {
     /// Moves the parts of the state that belong to one session out of the
     /// shell's visible state, leaving it empty for another session.
     pub(crate) fn take_session_ui(&mut self) -> SessionUiState {
-        SessionUiState {
-            session: std::mem::take(&mut self.session),
-            runtime: std::mem::take(&mut self.runtime),
-            reducer: std::mem::take(&mut self.reducer),
-            composer: std::mem::take(&mut self.composer),
-            inspector: std::mem::take(&mut self.inspector),
-            tasks: std::mem::take(&mut self.tasks),
-            goals: std::mem::take(&mut self.goals),
-            subagents: std::mem::take(&mut self.subagents),
-            subagent_meta: std::mem::take(&mut self.subagent_meta),
-            background: std::mem::take(&mut self.background),
-            failure: self.failure.take(),
-            tail_following: std::mem::take(&mut self.tail_following),
-            surface: self.surface.take(),
-        }
+        std::mem::take(&mut self.ui)
     }
 
     pub(crate) fn put_session_ui(&mut self, ui: SessionUiState) {
-        self.session = ui.session;
-        self.runtime = ui.runtime;
-        self.reducer = ui.reducer;
-        self.composer = ui.composer;
-        self.inspector = ui.inspector;
-        self.tasks = ui.tasks;
-        self.goals = ui.goals;
-        self.subagents = ui.subagents;
-        self.subagent_meta = ui.subagent_meta;
-        self.background = ui.background;
-        self.failure = ui.failure;
-        self.tail_following = ui.tail_following;
-        self.surface = ui.surface;
+        self.ui = ui;
     }
 
     pub(crate) fn mark_disconnected(&mut self, reason: &str) {
@@ -555,27 +533,30 @@ impl DesktopState {
                 let Some(child_id) = subagent_id else {
                     return;
                 };
-                let meta = self.subagent_meta.entry(child_id.clone()).or_default();
-                if let Some(model) = model {
-                    meta.model = Some(Arc::from(model.as_str()));
-                }
-                if let Some(usage) = token_usage {
-                    meta.context = UsageView {
-                        prompt_tokens: usage.prompt,
-                        completion_tokens: usage.completion,
-                        total_tokens: usage.total,
-                        cache_hit_tokens: usage.prompt_cache_hit_tokens,
-                        reasoning_tokens: usage.reasoning_tokens,
-                        context_window: *context_window,
-                    };
-                }
-                meta.last_activity = Some(Arc::from(tool_id.as_str()));
+                let meta = {
+                    let meta = self.subagent_meta.entry(child_id.clone()).or_default();
+                    if let Some(model) = model {
+                        meta.model = Some(Arc::from(model.as_str()));
+                    }
+                    if let Some(usage) = token_usage {
+                        meta.context = UsageView {
+                            prompt_tokens: usage.prompt,
+                            completion_tokens: usage.completion,
+                            total_tokens: usage.total,
+                            cache_hit_tokens: usage.prompt_cache_hit_tokens,
+                            reasoning_tokens: usage.reasoning_tokens,
+                            context_window: *context_window,
+                        };
+                    }
+                    meta.last_activity = Some(Arc::from(tool_id.as_str()));
+                    meta.clone()
+                };
                 if let Some(view) = self
                     .subagents
                     .iter_mut()
                     .find(|view| view.child_id.as_ref() == child_id)
                 {
-                    apply_subagent_meta(view, meta);
+                    apply_subagent_meta(view, &meta);
                 }
             }
             AgentUpdate::RequestSelect { .. } | AgentUpdate::RequestMultiSelect { .. } => {
