@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -14,25 +14,24 @@ use tokio::sync::watch;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    AccountView, Appearance, CatalogLocale, DesktopConfig, DesktopEffect, DesktopEvent,
-    DesktopSnapshot, DesktopTheme, InitialSession, PermissionModeView, ProjectId, ProjectRecord,
-    ProjectRegistry, RequestId, RunPhase, SectionMask, SessionCatalog, SessionEpoch, SessionId,
-    SessionPhase, SessionSummaryView, StateCommit,
+    Appearance, CatalogLocale, DesktopConfig, DesktopEffect, DesktopEvent, DesktopSnapshot,
+    DesktopTheme, InitialSession, PermissionModeView, ProjectId, ProjectRecord, ProjectRegistry,
+    RequestId, RunPhase, SectionMask, SessionCatalog, SessionEpoch, SessionId, SessionPhase,
+    SessionSummaryView, StateCommit,
     commands::{CommandRoute, route_command, route_setting},
     error::{DesktopClosed, DesktopShutdownError, DesktopStartError, FailureKind, FailureView},
     intent::{DesktopIntent, GateResponse, ReaderRef, ReaderRequest, SettingValue, Submission},
     micro_compact_flag,
-    runtime::{HostBackend, HostFactory, RealHostFactory},
-    state::{DesktopState, SessionUiState},
+    runtime::{HostFactory, RealHostFactory},
+    session_residence::{HostPool, LiveSession, ParkedKey, ParkedSession, ResidentSession},
+    state::DesktopState,
+    text::localized,
     transcript::GateResponseError,
 };
 
 const MAX_HOST_EVENTS_PER_DRAIN: usize = 256;
 const SESSION_PRELOAD_PER_PROJECT: usize = 8;
 const SESSION_PRELOAD_MAX: usize = 32;
-const SESSION_WARM_MAX: usize = 6;
-
-type ParkedKey = (ProjectId, String);
 
 fn prefetch_candidates(
     items: &[SessionSummaryView],
@@ -60,57 +59,6 @@ fn prefetch_candidates(
         }
     }
     candidates
-}
-
-fn localized(locale: CatalogLocale, en: &'static str, zh: &'static str) -> &'static str {
-    match locale {
-        CatalogLocale::En => en,
-        CatalogLocale::Zh => zh,
-    }
-}
-
-fn task_status_label(
-    locale: CatalogLocale,
-    status: tact_protocol::TaskStatusSnapshot,
-) -> &'static str {
-    match (locale, status) {
-        (CatalogLocale::En, tact_protocol::TaskStatusSnapshot::Pending) => "Pending",
-        (CatalogLocale::Zh, tact_protocol::TaskStatusSnapshot::Pending) => "待处理",
-        (CatalogLocale::En, tact_protocol::TaskStatusSnapshot::InProgress) => "In progress",
-        (CatalogLocale::Zh, tact_protocol::TaskStatusSnapshot::InProgress) => "进行中",
-        (CatalogLocale::En, tact_protocol::TaskStatusSnapshot::Completed) => "Completed",
-        (CatalogLocale::Zh, tact_protocol::TaskStatusSnapshot::Completed) => "已完成",
-    }
-}
-
-fn background_status_label(
-    locale: CatalogLocale,
-    status: tact_protocol::BackgroundTaskStatusSnapshot,
-) -> &'static str {
-    match (locale, status) {
-        (CatalogLocale::En, tact_protocol::BackgroundTaskStatusSnapshot::Running) => "Running",
-        (CatalogLocale::Zh, tact_protocol::BackgroundTaskStatusSnapshot::Running) => "运行中",
-        (CatalogLocale::En, tact_protocol::BackgroundTaskStatusSnapshot::Completed) => "Completed",
-        (CatalogLocale::Zh, tact_protocol::BackgroundTaskStatusSnapshot::Completed) => "已完成",
-        (CatalogLocale::En, tact_protocol::BackgroundTaskStatusSnapshot::Error) => "Error",
-        (CatalogLocale::Zh, tact_protocol::BackgroundTaskStatusSnapshot::Error) => "错误",
-    }
-}
-
-fn subagent_status_label(
-    locale: CatalogLocale,
-    status: tact_protocol::SubagentStatusSnapshot,
-) -> &'static str {
-    match (locale, status) {
-        (CatalogLocale::En, tact_protocol::SubagentStatusSnapshot::Running) => "Running",
-        (CatalogLocale::Zh, tact_protocol::SubagentStatusSnapshot::Running) => "运行中",
-        (CatalogLocale::En, tact_protocol::SubagentStatusSnapshot::Completed) => "Completed",
-        (CatalogLocale::Zh, tact_protocol::SubagentStatusSnapshot::Completed) => "已完成",
-        (CatalogLocale::En, tact_protocol::SubagentStatusSnapshot::Failed) => "Failed",
-        (CatalogLocale::Zh, tact_protocol::SubagentStatusSnapshot::Failed) => "失败",
-        (CatalogLocale::En, tact_protocol::SubagentStatusSnapshot::Cancelled) => "Cancelled",
-        (CatalogLocale::Zh, tact_protocol::SubagentStatusSnapshot::Cancelled) => "已取消",
-    }
 }
 
 fn start_error_message(error: DesktopStartError) -> String {
@@ -423,13 +371,8 @@ struct DesktopActor {
     /// One lazily opened catalog per registered project, so the session list
     /// can group sessions across projects without reopening every database.
     catalogs: HashMap<ProjectId, Arc<SessionCatalog>>,
-    host: Option<Box<dyn HostBackend>>,
-    /// The event that woke the actor's select, consumed by the next drain.
-    pending_host_event: Option<HostEvent>,
-    /// Set once the host event channel has closed, so the select stops polling
-    /// a receiver that can never yield again.
-    host_events_closed: bool,
-    queue: VecDeque<Submission>,
+    /// The visible Session's Host connection and queue.
+    live: LiveSession,
     request_id: u64,
     last_gate_reconcile: Instant,
     /// When the project's branch and HEAD commit were last re-read from `.git`.
@@ -440,90 +383,20 @@ struct DesktopActor {
     /// ref is a stat and a small read, but doing it on every 33 ms batch would
     /// still be pointless: both are human gestures, not frame-rate events.
     last_git_check: Instant,
-    restore_failure: Option<FailureView>,
     /// Commands for the voice worker task, when voice is configured.
     voice: Option<mpsc::UnboundedSender<tact::voice::VoiceCommand>>,
-    /// Sessions whose run was still alive when another session took the
-    /// window. Their hosts keep running and their events keep landing in
-    /// their own parked state.
-    parked: HashMap<ParkedKey, ParkedSession>,
-    /// True while a parked host's events are being drained into its state.
-    /// The shell is showing another session, so nothing may be published.
-    parked_drain: bool,
+    /// Sessions whose runs outlived the window, plus the Hosts they own.
+    hosts: HostPool,
     /// Store reads for visible idle sessions, keyed by project and session.
     prefetched: HashMap<(ProjectId, String), PrefetchedSession>,
     prefetching: HashSet<(ProjectId, String)>,
-    closing: Vec<ClosingHost>,
     /// Cancels in-flight store reads when the shell asks the controller to stop.
     shutdown: tokio_util::sync::CancellationToken,
-}
-
-/// A running session parked behind the visible one.
-struct ParkedSession {
-    project_id: ProjectId,
-    host: Box<dyn HostBackend>,
-    ui: SessionUiState,
-    queue: VecDeque<Submission>,
-    restore_failure: Option<FailureView>,
-    pending_host_event: Option<HostEvent>,
-    host_events_closed: bool,
-    parked_at: Instant,
-}
-
-struct ClosingHost {
-    project_id: ProjectId,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl ParkedSession {
-    fn is_idle(&self) -> bool {
-        self.queue.is_empty()
-            && self.ui.reducer.pending_gates().is_empty()
-            && self.pending_host_event.is_none()
-            && !self.ui.runtime.current_phase.is_live()
-            && !matches!(
-                self.ui.session.phase,
-                SessionPhase::Running
-                    | SessionPhase::Starting
-                    | SessionPhase::Opening
-                    | SessionPhase::Switching
-            )
-    }
 }
 
 struct PrefetchedSession {
     messages: Vec<AgentMessage>,
     history: Option<Vec<String>>,
-}
-
-/// The keyboard-shortcut reader shown by `/help`.
-///
-/// It is a free function so the shell's off-screen harness can render the same
-/// content without going through the actor's effect channel.
-pub fn help_reader(language: CatalogLocale) -> ReaderRequest {
-    let primary = if cfg!(target_os = "macos") {
-        "Cmd"
-    } else {
-        "Ctrl"
-    };
-    let option = if cfg!(target_os = "macos") {
-        "Option"
-    } else {
-        "Alt"
-    };
-    let title = localized(language, "Keyboard Shortcuts", "键盘快捷键");
-    let markdown = match language {
-        CatalogLocale::En => format!(
-            "# Keyboard Shortcuts\n\n- {primary}+K Command Center\n- {primary}+B Toggle sessions\n- {primary}+Alt+B Toggle inspector\n- {primary}+Enter Send\n- Esc Close/cancel\n- {primary}+. Stop\n- {primary}+1..5 Inspector tabs\n- {option}+Up/Down Queue navigation\n- Space Toggle multi-select\n- Enter Activate focused control\n- Tab / Shift+Tab Traverse controls"
-        ),
-        CatalogLocale::Zh => format!(
-            "# 键盘快捷键\n\n- {primary}+K 命令中心\n- {primary}+B 切换会话栏\n- {primary}+Alt+B 切换检查器\n- {primary}+Enter 发送\n- Esc 关闭/取消\n- {primary}+. 停止\n- {primary}+1..5 检查器标签\n- {option}+Up/Down 队列导航\n- Space 切换多选项\n- Enter 激活当前控件\n- Tab / Shift+Tab 遍历控件"
-        ),
-    };
-    ReaderRequest {
-        title: Arc::from(title),
-        markdown: Arc::from(markdown),
-    }
 }
 
 impl DesktopActor {
@@ -550,20 +423,14 @@ impl DesktopActor {
             project: None,
             catalog: None,
             catalogs: HashMap::new(),
-            host: None,
-            pending_host_event: None,
-            host_events_closed: false,
-            queue: VecDeque::new(),
+            live: LiveSession::default(),
             request_id: 1,
             last_gate_reconcile: Instant::now(),
             last_git_check: Instant::now(),
-            restore_failure: None,
             voice: None,
-            parked: HashMap::new(),
-            parked_drain: false,
+            hosts: HostPool::default(),
             prefetched: HashMap::new(),
             prefetching: HashSet::new(),
-            closing: Vec::new(),
             shutdown,
         };
         if let Some(settings) = tact::config::try_settings()
@@ -659,10 +526,10 @@ impl DesktopActor {
             self.drain_host_events().await;
             self.drain_parked_events().await;
             self.reap_closing_hosts();
-            let host_open = self.host.is_some() && !self.host_events_closed;
+            let host_open = self.live.host.is_some() && !self.live.host_events_closed;
             let wake = {
                 let intents = &mut self.intents;
-                let host = &mut self.host;
+                let host = &mut self.live.host;
                 tokio::select! {
                     message = intents.recv() => Wake::Message(message),
                     event = async {
@@ -681,10 +548,10 @@ impl DesktopActor {
                         break;
                     }
                 }
-                Wake::Host(Some(event)) => self.pending_host_event = Some(event),
+                Wake::Host(Some(event)) => self.live.pending_host_event = Some(event),
                 Wake::Host(None) => {
-                    self.host_events_closed = true;
-                    self.pending_host_event = None;
+                    self.live.host_events_closed = true;
+                    self.live.pending_host_event = None;
                     self.mark_host_disconnected();
                 }
                 Wake::Tick => self.refresh_git_state(),
@@ -818,7 +685,7 @@ impl DesktopActor {
                 // teardown per click, and the app spent the whole time
                 // closing nothing. There is nothing to resume: the session is
                 // already there.
-                if self.host.is_some()
+                if self.live.host.is_some()
                     && self
                         .state
                         .session
@@ -1055,6 +922,7 @@ impl DesktopActor {
             }
             DesktopIntent::SetSkillEnabled { name, enabled } => {
                 let host = self
+                    .live
                     .host
                     .as_ref()
                     .ok_or_else(|| "no active session".to_string())?;
@@ -1151,10 +1019,11 @@ impl DesktopActor {
             };
             if let Some(next) = remaining.first().cloned() {
                 let initial = self
-                    .parked
+                    .hosts
                     .keys()
+                    .into_iter()
                     .find(|(candidate, _)| candidate == &next.id)
-                    .map(|(_, session)| InitialSession::Resume(session.clone()))
+                    .map(|(_, session)| InitialSession::Resume(session))
                     .unwrap_or(InitialSession::ResumeLast);
                 self.open_project(next.root, initial)
                     .await
@@ -1179,21 +1048,21 @@ impl DesktopActor {
     }
 
     fn edit_queued(&mut self, index: usize, text: String) {
-        if let Some(item) = self.queue.get_mut(index) {
+        if let Some(item) = self.live.queue.get_mut(index) {
             item.text = text;
         }
         self.sync_queue();
     }
 
     fn remove_queued(&mut self, index: usize) {
-        self.queue.remove(index);
+        self.live.queue.remove(index);
         self.sync_queue();
     }
 
     fn move_queued(&mut self, from: usize, to: usize) {
-        if from < self.queue.len() && to < self.queue.len() && from != to {
-            if let Some(item) = self.queue.remove(from) {
-                self.queue.insert(to, item);
+        if from < self.live.queue.len() && to < self.live.queue.len() && from != to {
+            if let Some(item) = self.live.queue.remove(from) {
+                self.live.queue.insert(to, item);
             }
             self.sync_queue();
         }
@@ -1201,10 +1070,11 @@ impl DesktopActor {
 
     fn send_queued_now(&mut self, index: usize) -> Result<(), String> {
         let Some(item) = self
+            .live
             .queue
             .get(index)
             .cloned()
-            .and_then(|_| self.queue.remove(index))
+            .and_then(|_| self.live.queue.remove(index))
         else {
             return Ok(());
         };
@@ -1216,12 +1086,14 @@ impl DesktopActor {
         {
             self.state.runtime.queue_paused = false;
             if let Err(error) = self.submit_now(item.clone()) {
-                self.queue.insert(index.min(self.queue.len()), item);
+                self.live
+                    .queue
+                    .insert(index.min(self.live.queue.len()), item);
                 self.sync_queue();
                 return Err(error);
             }
         } else {
-            self.queue.push_front(item);
+            self.live.queue.push_front(item);
         }
         self.sync_queue();
         Ok(())
@@ -1278,10 +1150,8 @@ impl DesktopActor {
             return Ok(());
         }
         if let Some(key) = target
-            && let Some(parked) = self.parked.remove(&key)
+            && self.adopt_session(&key)
         {
-            let session_id = key.1;
-            self.adopt_session(parked, session_id);
             self.publish(true);
             return Ok(());
         }
@@ -1330,14 +1200,12 @@ impl DesktopActor {
         // starting a second host for the same id would collide with the
         // session lock and lose the run.
         if let Some(parked_key) = parked_key
-            && self.parked.contains_key(&parked_key)
+            && self.hosts.contains(&parked_key)
         {
             self.leave_current_session().await?;
-            if let Some(parked) = self.parked.remove(&parked_key) {
-                self.adopt_session(parked, parked_key.1.clone());
-                self.publish(true);
-                return Ok(());
-            }
+            self.adopt_session(&parked_key);
+            self.publish(true);
+            return Ok(());
         }
         self.leave_current_session().await?;
         self.state.begin_session_switch();
@@ -1353,198 +1221,79 @@ impl DesktopActor {
     ///
     /// Running and idle hosts enter the same project-keyed warm pool. Idle
     /// hosts beyond the pool limit close in a detached task so the switch path
-    /// never waits for a host drain.
-    ///
-    /// A host that has not reported `Ready` is closed instead of parked. It is
-    /// still inside `bootstrap_session`, and on this platform that window is
-    /// dominated by MCP connection attempts (`MCP_INIT_TIMEOUT` plus
-    /// `MCP_LIST_TOOLS_TIMEOUT` per server). Parking one would keep an
-    /// abandoned start alive and connecting for as long as it takes, one per
-    /// click, and none of them could ever become usable: the user has already
-    /// left. Switching back re-starts that session from the store.
+    /// never waits for a host drain. A host that has not reported `Ready` is
+    /// closed instead of parked; [`HostPool::leave`] owns that rule.
     async fn leave_current_session(&mut self) -> Result<(), String> {
-        let Some(mut host) = self.host.take() else {
+        if self.live.host.is_none() {
             return Ok(());
-        };
+        }
         let project_id = self
             .project
             .as_ref()
             .map(|project| project.id.clone())
             .ok_or_else(|| "no project open".to_string())?;
-        let session_id = host.session_id().to_string();
-        let ui = self.state.take_session_ui();
-        let queue = std::mem::take(&mut self.queue);
-        let restore_failure = self.restore_failure.take();
-        let pending_host_event = self.pending_host_event.take();
-        let host_events_closed = self.host_events_closed;
-        self.host_events_closed = false;
-
-        if matches!(
-            ui.session.phase,
-            SessionPhase::Opening | SessionPhase::Starting
-        ) {
-            self.closing.push(ClosingHost {
-                project_id,
-                task: tokio::spawn(async move {
-                    let _ = host.close().await;
-                }),
-            });
-            return Ok(());
-        }
-
-        self.parked.insert(
-            (project_id.clone(), session_id),
-            ParkedSession {
-                project_id,
-                host,
-                ui,
-                queue,
-                restore_failure,
-                pending_host_event,
-                host_events_closed,
-                parked_at: Instant::now(),
-            },
-        );
-        // Eviction waits for the next parked drain. That drain folds events
-        // already queued on the host into its state first, so a just-arrived
-        // gate or stream event cannot be mistaken for an idle host and closed.
+        self.hosts
+            .leave(&mut self.live, &mut self.state, project_id);
         Ok(())
     }
 
     fn evict_old_warm_sessions(&mut self) {
-        loop {
-            let idle_count = self
-                .parked
-                .values()
-                .filter(|parked| parked.is_idle())
-                .count();
-            if idle_count <= SESSION_WARM_MAX {
-                return;
-            }
-            let victim = self
-                .parked
-                .iter()
-                .filter(|(_, parked)| parked.is_idle())
-                .min_by_key(|(_, parked)| parked.parked_at)
-                .map(|(key, _)| key.clone());
-            let Some(key) = victim else {
-                return;
-            };
-            let Some(mut parked) = self.parked.remove(&key) else {
-                return;
-            };
-            let project_id = key.0.clone();
-            self.closing.push(ClosingHost {
-                project_id,
-                task: tokio::spawn(async move {
-                    let _ = parked.host.close().await;
-                }),
-            });
-        }
+        self.hosts.evict_idle();
     }
 
-    /// Puts a parked session back in the window. Its epoch moves so stale gate
-    /// responses and commits are rejected; the shell updates cached row views
-    /// in place because the reducer already holds the rows.
-    fn adopt_session(&mut self, parked: ParkedSession, session_id: String) {
-        let ParkedSession {
-            project_id: _,
-            host,
-            mut ui,
-            queue,
-            restore_failure,
-            pending_host_event,
-            host_events_closed,
-            parked_at: _,
-        } = parked;
-        ui.session.epoch = self.state.adopt_session_epoch();
-        self.state.put_session_ui(ui);
-        self.state.sessions.selected = Some(SessionId(session_id));
-        if matches!(
-            self.state.session.phase,
-            SessionPhase::Closing | SessionPhase::Empty | SessionPhase::Switching
-        ) {
-            self.state.session.phase = SessionPhase::Ready;
+    /// Puts a parked session back in the window.
+    ///
+    /// The pool moves the epoch, installs the resident, selects the session,
+    /// and normalizes a finished phase. The actor follows with the queue and
+    /// gate snapshot, which need the newly installed Host.
+    fn adopt_session(&mut self, key: &ParkedKey) -> bool {
+        if self
+            .hosts
+            .adopt(key, &mut self.live, &mut self.state)
+            .is_none()
+        {
+            return false;
         }
-        self.host = Some(host);
-        self.queue = queue;
-        self.restore_failure = restore_failure;
-        self.pending_host_event = pending_host_event;
-        self.host_events_closed = host_events_closed;
         self.sync_queue();
         self.reconcile_gate_snapshot_now();
+        true
     }
 
     /// Drains the events of every parked session into its own state.
     ///
     /// The window belongs to the visible session, so no commit and no effect
     /// leaves here: the parked state is snapshotted again when it is adopted.
+    /// One [`ResidentSession`] exchange replaces the old five-field shuffle,
+    /// and because both halves travel together a drain cannot leave the
+    /// visible Session holding a parked Host or queue.
     async fn drain_parked_events(&mut self) {
-        if self.parked.is_empty() {
+        if self.hosts.is_empty() {
             return;
         }
-        let keys: Vec<ParkedKey> = self.parked.keys().cloned().collect();
+        let keys = self.hosts.keys();
         for key in keys {
-            let Some(parked) = self.parked.remove(&key) else {
+            let Some(parked) = self.hosts.take(&key) else {
                 continue;
             };
-            if parked.host_events_closed {
-                self.parked.insert(key, parked);
+            if parked.resident.live.host_events_closed {
+                self.hosts.park(key, parked);
                 continue;
             }
-            let ParkedSession {
-                project_id,
-                host,
-                ui,
-                queue,
-                restore_failure,
-                pending_host_event,
-                host_events_closed,
-                parked_at,
-            } = parked;
-            let visible_ui = self.state.take_session_ui();
-            let visible_host = self.host.take();
-            let visible_queue = std::mem::take(&mut self.queue);
-            let visible_restore_failure = self.restore_failure.take();
-            let visible_pending = self.pending_host_event.take();
-            let visible_closed =
-                std::mem::replace(&mut self.host_events_closed, host_events_closed);
-
-            self.state.put_session_ui(ui);
-            self.host = Some(host);
-            self.queue = queue;
-            self.restore_failure = restore_failure;
-            self.pending_host_event = pending_host_event;
-            self.parked_drain = true;
+            let visible = ResidentSession::take(&mut self.live, &mut self.state);
+            parked.resident.install(&mut self.live, &mut self.state);
+            self.hosts.begin_parked_drain();
             self.drain_host_events().await;
-            self.parked_drain = false;
+            self.hosts.end_parked_drain();
+            let drained = ResidentSession::take(&mut self.live, &mut self.state);
+            visible.install(&mut self.live, &mut self.state);
 
-            let host = self.host.take();
-            let queue = std::mem::take(&mut self.queue);
-            let restore_failure = self.restore_failure.take();
-            let pending_host_event = self.pending_host_event.take();
-            let host_events_closed =
-                std::mem::replace(&mut self.host_events_closed, visible_closed);
-            let ui = self.state.take_session_ui();
-
-            self.state.put_session_ui(visible_ui);
-            self.host = visible_host;
-            self.queue = visible_queue;
-            self.restore_failure = visible_restore_failure;
-            self.pending_host_event = visible_pending;
-
-            if let Some(host) = host {
-                self.parked.insert(
+            if drained.live.host.is_some() {
+                self.hosts.park(
                     key,
                     ParkedSession {
-                        project_id,
-                        host,
-                        ui,
-                        queue,
-                        restore_failure,
-                        pending_host_event,
-                        host_events_closed,
-                        parked_at,
+                        project_id: parked.project_id,
+                        resident: drained,
+                        parked_at: parked.parked_at,
                     },
                 );
             }
@@ -1571,10 +1320,10 @@ impl DesktopActor {
         self.state.session.id = Some(SessionId(host.session_id().to_string()));
         self.state.sessions.selected = self.state.session.id.clone();
         let session_id = host.session_id().to_string();
-        self.host = Some(host);
-        self.pending_host_event = None;
-        self.host_events_closed = false;
-        self.restore_failure = None;
+        self.live.host = Some(host);
+        self.live.pending_host_event = None;
+        self.live.host_events_closed = false;
+        self.live.restore_failure = None;
         let (messages, history) = if let Some(cached) = self
             .prefetched
             .remove(&(project.id.clone(), session_id.clone()))
@@ -1596,7 +1345,7 @@ impl DesktopActor {
                     retryable: true,
                     retry_label: Some(Arc::from(localized(self.state.language, "Retry", "重试"))),
                 };
-                self.restore_failure = Some(failure.clone());
+                self.live.restore_failure = Some(failure.clone());
                 self.state.failure = Some(failure);
                 self.state.session.phase = SessionPhase::Failed {
                     reason: Arc::from(localized(
@@ -1631,7 +1380,7 @@ impl DesktopActor {
                             "重试",
                         ))),
                     };
-                    self.restore_failure = Some(failure.clone());
+                    self.live.restore_failure = Some(failure.clone());
                     self.state.failure = Some(failure);
                     self.state.session.phase = SessionPhase::Failed {
                         reason: Arc::from(localized(
@@ -1650,11 +1399,13 @@ impl DesktopActor {
             .ok();
             (messages, history)
         };
+        let session_epoch = self.state.session.epoch;
+        let show_hook_output = self.state.show_hook_output;
         self.state.reducer.seed_persisted(
             &messages,
             &crate::ReduceContext {
-                session_epoch: self.state.session.epoch,
-                show_hook_output: self.state.show_hook_output,
+                session_epoch,
+                show_hook_output,
             },
         );
         self.state.composer.history = history
@@ -1710,11 +1461,7 @@ impl DesktopActor {
 
     fn prune_prefetched(&mut self) {
         let current = self.state.session.id.as_ref().map(|id| id.0.clone());
-        let parked: HashSet<String> = self
-            .parked
-            .keys()
-            .map(|(_, session_id)| session_id.clone())
-            .collect();
+        let parked = self.hosts.session_ids();
         let visible: HashSet<(ProjectId, String)> =
             prefetch_candidates(&self.state.sessions.items, current.as_deref(), &parked)
                 .into_iter()
@@ -1725,11 +1472,7 @@ impl DesktopActor {
     fn schedule_session_prefetch(&mut self) {
         self.prune_prefetched();
         let current = self.state.session.id.as_ref().map(|id| id.0.clone());
-        let parked: HashSet<String> = self
-            .parked
-            .keys()
-            .map(|(_, session_id)| session_id.clone())
-            .collect();
+        let parked = self.hosts.session_ids();
         for (project_id, session_id) in
             prefetch_candidates(&self.state.sessions.items, current.as_deref(), &parked)
         {
@@ -1789,7 +1532,7 @@ impl DesktopActor {
             .id
             .as_ref()
             .is_some_and(|id| id.0 == session_id);
-        let parked = self.parked.contains_key(&key);
+        let parked = self.hosts.contains(&key);
         let visible = self.state.sessions.items.iter().any(|session| {
             session.project_id == project_id && session.id == session_id && !session.locked
         });
@@ -1868,9 +1611,9 @@ impl DesktopActor {
             // "open in another window" and be disabled in the session rail;
             // only locks held elsewhere stay flagged.
             let owned: Vec<String> = self
-                .parked
-                .keys()
-                .map(|(_, session_id)| session_id.clone())
+                .hosts
+                .session_ids()
+                .into_iter()
                 .chain(self.state.session.id.iter().map(|id| id.0.clone()))
                 .collect();
             for item in &mut self.state.sessions.items {
@@ -1888,8 +1631,8 @@ impl DesktopActor {
         if submission.text.trim().is_empty() {
             return Ok(());
         }
-        if self.host.is_none() {
-            self.queue.push_back(submission);
+        if self.live.host.is_none() {
+            self.live.queue.push_back(submission);
             self.sync_queue();
             return Ok(());
         }
@@ -1898,12 +1641,12 @@ impl DesktopActor {
             SessionPhase::Ready | SessionPhase::Running
         ) || self.state.runtime.current_phase.is_live()
         {
-            self.queue.push_back(submission);
+            self.live.queue.push_back(submission);
             self.sync_queue();
             return Ok(());
         }
         if let Err(error) = self.submit_now(submission.clone()) {
-            self.queue.push_front(submission);
+            self.live.queue.push_front(submission);
             self.sync_queue();
             return Err(error);
         }
@@ -1997,6 +1740,7 @@ impl DesktopActor {
             }
             CommandRoute::Skill { name, args } => {
                 let host = self
+                    .live
                     .host
                     .as_ref()
                     .ok_or_else(|| "no active session".to_string())?;
@@ -2013,6 +1757,7 @@ impl DesktopActor {
             }
             CommandRoute::Extension(action) => {
                 let host = self
+                    .live
                     .host
                     .as_ref()
                     .ok_or_else(|| "no active session".to_string())?;
@@ -2191,6 +1936,7 @@ impl DesktopActor {
             }
             CommandId::Builtin(tact_catalog::BuiltinCommand::Skill) => {
                 let host = self
+                    .live
                     .host
                     .as_ref()
                     .ok_or_else(|| "no active session".to_string())?;
@@ -2203,6 +1949,7 @@ impl DesktopActor {
             }
             CommandId::Builtin(tact_catalog::BuiltinCommand::Plugin) => {
                 let host = self
+                    .live
                     .host
                     .as_ref()
                     .ok_or_else(|| "no active session".to_string())?;
@@ -2223,6 +1970,7 @@ impl DesktopActor {
                 tact_catalog::CliEntry::PluginList | tact_catalog::CliEntry::MarketplaceList,
             ) => {
                 let host = self
+                    .live
                     .host
                     .as_ref()
                     .ok_or_else(|| "no active session".to_string())?;
@@ -2242,6 +1990,7 @@ impl DesktopActor {
             CommandId::BuiltinPath { root, path } => match (root, path.as_slice()) {
                 (tact_catalog::BuiltinCommand::Skill, ["skill", "reload"]) => {
                     let host = self
+                        .live
                         .host
                         .as_ref()
                         .ok_or_else(|| "no active session".to_string())?;
@@ -2255,6 +2004,7 @@ impl DesktopActor {
                 (tact_catalog::BuiltinCommand::Skill, ["skill", "list"])
                 | (tact_catalog::BuiltinCommand::Plugin, _) => {
                     let host = self
+                        .live
                         .host
                         .as_ref()
                         .ok_or_else(|| "no active session".to_string())?;
@@ -2512,310 +2262,16 @@ impl DesktopActor {
     /// The off-screen harness uses this to render a reader whose content is
     /// controller-owned (for example the keyboard-shortcut help).
     pub fn reader_request(&self, reader: ReaderRef) -> ReaderRequest {
-        let view = self.state.reducer.view();
-        match reader {
-            ReaderRef::ToolOutput(row) | ReaderRef::Diff(row) | ReaderRef::Thinking(row) => {
-                for item in view.iter() {
-                    match (&item.body, item.id == row) {
-                        (crate::RowBody::Thinking(thinking), true) => {
-                            return ReaderRequest {
-                                title: Arc::from(localized(
-                                    self.state.language,
-                                    "Thinking",
-                                    "思考",
-                                )),
-                                markdown: thinking.markdown.clone(),
-                            };
-                        }
-                        (crate::RowBody::Diff(diff), true) => {
-                            return ReaderRequest {
-                                title: Arc::from(diff.path.as_deref().unwrap_or(localized(
-                                    self.state.language,
-                                    "Diff",
-                                    "差异",
-                                ))),
-                                markdown: diff.patch.clone(),
-                            };
-                        }
-                        (crate::RowBody::ToolGroup(group), _) => {
-                            if let Some(tool) = group.items.iter().find_map(|item| match item {
-                                crate::ToolGroupItem::Tool(tool) if tool.id == row => Some(tool),
-                                _ => None,
-                            }) {
-                                return ReaderRequest {
-                                    title: Arc::from(tool.name.as_ref()),
-                                    markdown: tool.output.detail.clone().unwrap_or_default(),
-                                };
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                ReaderRequest {
-                    title: Arc::from(localized(self.state.language, "Reader", "阅读器")),
-                    markdown: Arc::from(localized(
-                        self.state.language,
-                        "Nothing to show.",
-                        "没有可显示的内容。",
-                    )),
-                }
-            }
-            ReaderRef::Help => help_reader(self.state.language),
-            ReaderRef::Stats => ReaderRequest {
-                title: Arc::from(localized(
-                    self.state.language,
-                    "Session Statistics",
-                    "会话统计",
-                )),
-                markdown: Arc::from(format!(
-                    "{}\n\n{}: {}\n{}: {}",
-                    localized(self.state.language, "# Session Statistics", "# 会话统计"),
-                    localized(self.state.language, "Turns", "轮次"),
-                    self.state.runtime.turns_taken,
-                    localized(self.state.language, "Tokens", "Token"),
-                    self.state.runtime.usage.total_tokens
-                )),
-            },
-            ReaderRef::TasksDag => {
-                let mut markdown = format!(
-                    "{}\n\n",
-                    localized(self.state.language, "# Task DAG", "# 任务 DAG")
-                );
-                if self.state.tasks.is_empty() {
-                    markdown.push_str(localized(
-                        self.state.language,
-                        "No tasks in this session.",
-                        "此会话中没有任务。",
-                    ));
-                } else {
-                    for task in &self.state.tasks {
-                        markdown.push_str(&format!(
-                            "- **#{} {}** — {}, {}: {}\n",
-                            task.id,
-                            task.subject,
-                            task_status_label(self.state.language, task.status),
-                            localized(self.state.language, "owner", "负责人"),
-                            task.owner
-                        ));
-                        if !task.blocked_by.is_empty() {
-                            markdown.push_str(&format!(
-                                "  - {}: {}\n",
-                                localized(self.state.language, "blocked by", "阻塞于"),
-                                task.blocked_by
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ));
-                        }
-                    }
-                }
-                ReaderRequest {
-                    title: Arc::from(localized(self.state.language, "Task DAG", "任务 DAG")),
-                    markdown: Arc::from(markdown),
-                }
-            }
-            ReaderRef::History => ReaderRequest {
-                title: Arc::from(localized(self.state.language, "History", "历史")),
-                markdown: Arc::from(match &self.state.surface {
-                    Some(tact_protocol::SurfaceSnapshot::History(entries)) => {
-                        let mut markdown = format!(
-                            "{}\n\n",
-                            localized(self.state.language, "# History", "# 历史")
-                        );
-                        for entry in entries {
-                            markdown.push_str(&format!(
-                                "- **{}** ({}) — {}\n",
-                                entry.task, entry.timestamp, entry.summary
-                            ));
-                        }
-                        markdown
-                    }
-                    _ => localized(
-                        self.state.language,
-                        "History is loading. Run /history again.",
-                        "历史正在加载，请再次运行 /history。",
-                    )
-                    .to_string(),
-                }),
-            },
-            ReaderRef::Balance => ReaderRequest {
-                title: Arc::from(localized(self.state.language, "Account", "账户")),
-                markdown: Arc::from(match &self.state.account {
-                    Some(AccountView::Balance { currency, total }) => {
-                        format!("{total} {currency}")
-                    }
-                    Some(AccountView::UsageQuota { .. }) => {
-                        localized(self.state.language, "Usage quota available", "用量配额可用")
-                            .to_string()
-                    }
-                    Some(AccountView::Error(error)) => error.to_string(),
-                    None => localized(
-                        self.state.language,
-                        "No account snapshot available.",
-                        "暂无账户快照。",
-                    )
-                    .to_string(),
-                }),
-            },
-            ReaderRef::SystemPrompt => ReaderRequest {
-                title: Arc::from(localized(self.state.language, "System prompt", "系统提示")),
-                markdown: Arc::from(match &self.state.surface {
-                    Some(tact_protocol::SurfaceSnapshot::SystemPrompt(prompt)) => prompt.clone(),
-                    _ => localized(
-                        self.state.language,
-                        "System prompt is loading. Run /view-system-prompt again.",
-                        "系统提示正在加载，请再次运行 /view-system-prompt。",
-                    )
-                    .to_string(),
-                }),
-            },
-            ReaderRef::Subagent(child_id) => {
-                let summary = self
-                    .state
-                    .subagents
-                    .iter()
-                    .find(|agent| agent.child_id.as_ref() == child_id)
-                    .map(|agent| {
-                        format!(
-                            "# {} {}\n\n- {}: {}\n- {}: {} ms\n- {}: {}\n",
-                            localized(self.state.language, "Subagent", "子代理"),
-                            agent.child_id,
-                            localized(self.state.language, "Status", "状态"),
-                            subagent_status_label(self.state.language, agent.status),
-                            localized(self.state.language, "Elapsed", "耗时"),
-                            agent.elapsed_ms,
-                            localized(self.state.language, "Summary", "摘要"),
-                            agent.summary
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "# {} {child_id}\n\n{}",
-                            localized(self.state.language, "Subagent", "子代理"),
-                            localized(
-                                self.state.language,
-                                "No status snapshot available.",
-                                "暂无状态快照。"
-                            )
-                        )
-                    });
-                ReaderRequest {
-                    title: Arc::from(format!(
-                        "{} {child_id}",
-                        localized(self.state.language, "Subagent", "子代理")
-                    )),
-                    markdown: Arc::from(summary),
-                }
-            }
-            ReaderRef::Background(task_id) => {
-                let markdown = if task_id.is_empty() {
-                    let mut markdown = format!(
-                        "{}\n\n",
-                        localized(self.state.language, "# Background tasks", "# 后台任务")
-                    );
-                    if self.state.background.is_empty() {
-                        markdown.push_str(localized(
-                            self.state.language,
-                            "No background tasks are running.",
-                            "当前没有运行中的后台任务。",
-                        ));
-                    } else {
-                        for task in &self.state.background {
-                            markdown.push_str(&format!(
-                                "- **{}** `{}` — {}\n",
-                                task.id,
-                                task.command,
-                                background_status_label(self.state.language, task.status)
-                            ));
-                        }
-                    }
-                    markdown
-                } else {
-                    self.state
-                        .background
-                        .iter()
-                        .find(|task| task.id.as_ref() == task_id)
-                        .map(|task| {
-                            format!(
-                                "# {} {}\n\n- {}: `{}`\n- {}: {}\n- {}: {}\n- {}: {}\n- {}: {}\n\n```text\n{}\n```",
-                                localized(self.state.language, "Background", "后台"),
-                                task.id,
-                                localized(self.state.language, "Command", "命令"),
-                                task.command,
-                                localized(self.state.language, "Status", "状态"),
-                                background_status_label(self.state.language, task.status),
-                                localized(self.state.language, "Started", "开始时间"),
-                                task.started_at,
-                                localized(self.state.language, "Finished", "结束时间"),
-                                task.finished_at
-                                    .map(|timestamp| timestamp.to_string())
-                                    .unwrap_or_else(|| "—".to_string()),
-                                localized(self.state.language, "Output path", "输出路径"),
-                                task.output_path.as_deref().unwrap_or("—"),
-                                task.output_tail
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            format!(
-                                "# {} {task_id}\n\n{}",
-                                localized(self.state.language, "Background", "后台"),
-                                localized(
-                                    self.state.language,
-                                    "No task snapshot available.",
-                                    "暂无任务快照。"
-                                )
-                            )
-                        })
-                };
-                ReaderRequest {
-                    title: Arc::from(localized(
-                        self.state.language,
-                        "Background task",
-                        "后台任务",
-                    )),
-                    markdown: Arc::from(markdown),
-                }
-            }
-        }
+        crate::reader::reader_request(&self.state, reader)
     }
 
     fn transcript_markdown(&self) -> String {
-        let mut markdown = String::new();
-        for row in self.state.reducer.view().iter() {
-            match &row.body {
-                crate::RowBody::User(user) => {
-                    markdown.push_str(&format!("# User\n\n{}\n\n", user.text));
-                }
-                crate::RowBody::Assistant(assistant) => {
-                    markdown.push_str(&format!("# Assistant\n\n{}\n\n", assistant.markdown));
-                }
-                crate::RowBody::Thinking(thinking) => {
-                    markdown.push_str(&format!(
-                        "<details><summary>Thinking</summary>\n\n{}\n\n</details>\n\n",
-                        thinking.markdown
-                    ));
-                }
-                crate::RowBody::ToolGroup(group) => {
-                    markdown.push_str("## Tools\n\n");
-                    for item in group.items.iter() {
-                        if let crate::ToolGroupItem::Tool(tool) = item {
-                            markdown.push_str(&format!(
-                                "- `{}` {}: {}\n",
-                                tool.name, tool.arg_summary, tool.output.preview
-                            ));
-                        }
-                    }
-                    markdown.push('\n');
-                }
-                _ => {}
-            }
-        }
-        markdown
+        crate::reader::transcript_markdown(&self.state)
     }
 
     fn sync_queue(&mut self) {
         self.state.composer.queue = self
+            .live
             .queue
             .iter()
             .enumerate()
@@ -2830,222 +2286,90 @@ impl DesktopActor {
     }
 
     fn clear_queue(&mut self) {
-        self.queue.clear();
+        self.live.queue.clear();
         self.state.composer.queue = Arc::from([]);
     }
 
     async fn drain_host_events(&mut self) {
-        let mut agent_updates = Vec::new();
-        let mut account_updates = Vec::new();
-        let mut force_publish = false;
-        let mut run_finished = false;
-        let mut run_cancelled = false;
-        let mut run_failed = false;
-        let mut failed_run_detail: Option<(String, bool)> = None;
-        let mut agent_error_message: Option<String> = None;
-        let mut became_ready = false;
-        let mut gates_hinted = false;
+        use crate::session_machine::{HostBatchContext, HostBatchEffect, SessionStateMachine};
+
+        let mut raw_events = Vec::new();
         let mut drained = 0usize;
         loop {
             if drained >= MAX_HOST_EVENTS_PER_DRAIN {
                 break;
             }
             drained += 1;
-            let event = if let Some(event) = self.pending_host_event.take() {
+            let event = if let Some(event) = self.live.pending_host_event.take() {
                 event
             } else {
-                match self.host.as_mut().map(|host| host.try_next_event()) {
+                match self.live.host.as_mut().map(|host| host.try_next_event()) {
                     Some(TryHostEvent::Available(event)) => event,
                     Some(TryHostEvent::Empty) | None => break,
                     Some(TryHostEvent::Disconnected) => {
-                        self.host_events_closed = true;
+                        self.live.host_events_closed = true;
                         self.mark_host_disconnected();
                         break;
                     }
                 }
             };
-            match event {
-                HostEvent::Agent(update) => {
-                    let update = *update;
-                    gates_hinted |= matches!(
-                        &update,
-                        tact_protocol::AgentUpdate::RequestSelect { .. }
-                            | tact_protocol::AgentUpdate::RequestMultiSelect { .. }
-                    );
-                    if let tact_protocol::AgentUpdate::PopupMarkdown { title, source } = &update
-                        && !self.parked_drain
-                    {
-                        let _ = self.events.urgent.send(DesktopEvent::Effect(
-                            DesktopEffect::OpenReader(ReaderRequest {
-                                title: Arc::from(title.as_str()),
-                                markdown: Arc::from(source.as_str()),
-                            }),
-                        ));
-                    }
-                    run_failed |= matches!(&update, tact_protocol::AgentUpdate::Error(_));
-                    if let tact_protocol::AgentUpdate::Error(error) = &update {
-                        agent_error_message = Some(error.to_string());
-                    }
-                    // The kernel's own terminal failure carries the reason and
-                    // the retry class, so the failure banner can say what went
-                    // wrong instead of only that the run ended. A later `Error`
-                    // update (the driver's own rendering) replaces this with the
-                    // user-facing sentence, which is the more specific of the
-                    // two; both keep the same retry decision.
-                    if let tact_protocol::AgentUpdate::RunFailed {
-                        retryable,
-                        message: Some(message),
-                        ..
-                    } = &update
-                    {
-                        failed_run_detail = Some((message.clone(), *retryable));
-                    }
-                    run_finished |= matches!(
-                        &update,
-                        tact_protocol::AgentUpdate::TaskComplete(_)
-                            | tact_protocol::AgentUpdate::TaskIdle
-                    );
-                    run_cancelled |= matches!(&update, tact_protocol::AgentUpdate::TaskCancelled);
-                    agent_updates.push(update);
+            raw_events.push(event);
+        }
+
+        if raw_events.is_empty() {
+            self.reconcile_gate_snapshot();
+            return;
+        }
+
+        let ctx = HostBatchContext {
+            parked_drain: self.hosts.is_draining_parked(),
+            restore_failure: self.live.restore_failure.clone(),
+            host_permission_mode: self.config.host.permission_mode,
+        };
+        let effects = SessionStateMachine::apply_host_batch(&mut self.state, raw_events, &ctx);
+
+        for effect in effects {
+            match effect {
+                HostBatchEffect::OpenReader(reader) => {
+                    let _ = self
+                        .events
+                        .urgent
+                        .send(DesktopEvent::Effect(DesktopEffect::OpenReader(reader)));
                 }
-                HostEvent::Account(update) => account_updates.push(update),
-                HostEvent::Ready => {
-                    if let Some(failure) = self.restore_failure.clone() {
-                        self.state.failure = Some(failure);
-                        self.state.session.phase = SessionPhase::Failed {
-                            reason: Arc::from(localized(
-                                self.state.language,
-                                "Session restore failed",
-                                "会话恢复失败",
-                            )),
-                        };
-                        self.state.runtime.current_phase = RunPhase::Failed;
-                    } else {
-                        self.state.session.phase = SessionPhase::Ready;
-                        self.state.runtime.current_phase = RunPhase::Idle;
-                        self.state.failure = None;
-                    }
-                    let mode = match self.config.host.permission_mode {
-                        PermissionModeView::Default => PermissionMode::Default,
-                        PermissionModeView::Plan => PermissionMode::Plan,
-                        PermissionModeView::Auto => PermissionMode::Auto,
-                    };
+                HostBatchEffect::SyncReadyHost(mode) => {
                     let _ = self.send_command(UserCommand::SetPermissionMode(mode));
                     let _ = self.send_command(UserCommand::SyncBackgroundTasks);
-                    became_ready = self.restore_failure.is_none();
-                    force_publish = true;
                 }
-                HostEvent::StartupFailed(failure) => {
-                    self.state.session.phase = SessionPhase::Failed {
-                        reason: Arc::from(format!("{failure:?}")),
-                    };
-                    self.state.failure = Some(FailureView::from_host(failure, self.state.language));
-                    self.state.runtime.current_phase = RunPhase::Failed;
-                    force_publish = true;
+                HostBatchEffect::ReconcileGatesImmediate => {
+                    self.reconcile_gate_snapshot_now();
                 }
-                HostEvent::Disconnected => {
-                    if !matches!(self.state.session.phase, SessionPhase::Failed { .. }) {
-                        let reason =
-                            localized(self.state.language, "Runtime disconnected", "运行时已断开")
-                                .to_string();
-                        self.mark_disconnected(&reason);
+                HostBatchEffect::LoadExtensions => {
+                    if let Some(extension_host) =
+                        self.live.host.as_ref().map(|host| host.extension_host())
+                        && let Ok(snapshot) = extension_host.snapshot().await
+                    {
+                        self.state.extensions.snapshot = snapshot;
                     }
-                    force_publish = true;
+                }
+                HostBatchEffect::Publish {
+                    dirty_rows,
+                    sections,
+                } => {
+                    self.publish_rows(dirty_rows, sections);
+                }
+                HostBatchEffect::FlushQueue => {
+                    self.flush_queue();
+                }
+                HostBatchEffect::RefreshSessions => {
+                    let _ = self.refresh_sessions().await;
                 }
             }
-        }
-        let had_agent_updates = !agent_updates.is_empty();
-        let (mut dirty, matched_finished, matched_failed) = if agent_updates.is_empty() {
-            (Vec::new(), false, false)
-        } else {
-            let outcome = self.state.apply_agent_batch(agent_updates);
-            (
-                outcome.dirty_rows,
-                outcome.matched_finished,
-                outcome.matched_failed,
-            )
-        };
-        run_finished |= matched_finished;
-        run_failed |= matched_failed;
-        // Typed snapshots and runtime-only updates do not create transcript
-        // rows. Publish them even when the reducer has no dirty row so the
-        // shell sees the new surface/runtime state.
-        if had_agent_updates && dirty.is_empty() {
-            force_publish = true;
-        }
-        if gates_hinted {
-            self.reconcile_gate_snapshot_now();
-        }
-        if !account_updates.is_empty() {
-            for update in account_updates {
-                self.state.apply_account_update(update);
-            }
-            force_publish = true;
-        }
-        if run_finished || run_cancelled || run_failed {
-            self.state.runtime.current_phase = if run_failed {
-                RunPhase::Failed
-            } else {
-                RunPhase::Idle
-            };
-            self.state.session.phase = SessionPhase::Ready;
-            self.state.runtime.queue_paused |= run_cancelled;
-        }
-        // The banner is the one place a desktop user reads why the run stopped.
-        // Prefer the driver's user-facing sentence (`AgentUpdate::Error`, which
-        // names the provider and the fix) and fall back to the kernel's own
-        // `RunFailed` text, which at least names the failure class.
-        if run_failed {
-            let banner = agent_error_message
-                .as_ref()
-                .map(|message| (message.clone(), false));
-            let banner = banner.or(failed_run_detail);
-            if let Some((message, retryable)) = banner {
-                self.state.failure = Some(FailureView {
-                    kind: FailureKind::Other,
-                    message: Arc::from(message.as_str()),
-                    retryable,
-                    retry_label: retryable
-                        .then(|| Arc::from(localized(self.state.language, "Retry", "重试"))),
-                });
-                force_publish = true;
-            }
-        }
-        if became_ready
-            && let Some(extension_host) = self.host.as_ref().map(|host| host.extension_host())
-            && let Ok(snapshot) = extension_host.snapshot().await
-        {
-            self.state.extensions.snapshot = snapshot;
-            force_publish = true;
-        }
-        if !dirty.is_empty() || force_publish {
-            let sections = if force_publish {
-                SectionMask::SESSION
-                    .union(SectionMask::TRANSCRIPT)
-                    .union(SectionMask::INSPECTOR)
-                    .union(SectionMask::GATES)
-                    .union(SectionMask::COMMANDS)
-                    .union(SectionMask::EXTENSIONS)
-                    .union(SectionMask::FAILURE)
-            } else {
-                SectionMask::TRANSCRIPT
-            };
-            self.publish_rows(std::mem::take(&mut dirty), sections);
-        }
-        if run_finished && !run_cancelled && !run_failed {
-            self.flush_queue();
-        }
-        if became_ready {
-            self.flush_queue();
-        }
-        if run_finished || run_failed {
-            let _ = self.refresh_sessions().await;
         }
         self.reconcile_gate_snapshot();
     }
 
     fn flush_queue(&mut self) {
-        if self.host.is_none()
+        if self.live.host.is_none()
             || self.state.runtime.current_phase.is_live()
             || self.state.runtime.queue_paused
             || !matches!(
@@ -3055,24 +2379,25 @@ impl DesktopActor {
         {
             return;
         }
-        let Some(submission) = self.queue.pop_front() else {
+        let Some(submission) = self.live.queue.pop_front() else {
             return;
         };
         self.sync_queue();
         if let Err(error) = self.submit_now(submission.clone()) {
-            self.queue.push_front(submission);
+            self.live.queue.push_front(submission);
             self.sync_queue();
             self.set_failure(error, true);
         }
     }
 
     async fn close_host(&mut self) -> Result<(), HostCloseError> {
-        if self.host.is_none() {
+        if self.live.host.is_none() {
             return Ok(());
         }
         self.state.session.phase = SessionPhase::Closing;
         self.publish(false);
         let result = self
+            .live
             .host
             .as_mut()
             .expect("host checked above")
@@ -3080,7 +2405,7 @@ impl DesktopActor {
             .await;
         match result {
             Ok(_) => {
-                self.host = None;
+                self.live.host = None;
                 self.state.session.phase = SessionPhase::Empty;
                 self.publish(false);
                 Ok(())
@@ -3116,40 +2441,15 @@ impl DesktopActor {
     /// Closes the sessions parked behind the visible one. Their state is
     /// dropped with the project they belong to.
     async fn close_parked_hosts(&mut self) {
-        let parked = std::mem::take(&mut self.parked);
-        for (_, mut session) in parked {
-            let _ = session.host.close().await;
-        }
-        for closing in std::mem::take(&mut self.closing) {
-            let _ = closing.task.await;
-        }
+        self.hosts.close_all().await;
     }
 
     async fn close_project_parked_hosts(&mut self, project_id: &ProjectId) {
-        let keys: Vec<ParkedKey> = self
-            .parked
-            .keys()
-            .filter(|(parked_project, _)| parked_project == project_id)
-            .cloned()
-            .collect();
-        for key in keys {
-            if let Some(mut parked) = self.parked.remove(&key) {
-                let _ = parked.host.close().await;
-            }
-        }
-        let mut remaining = Vec::new();
-        for closing in std::mem::take(&mut self.closing) {
-            if &closing.project_id == project_id {
-                let _ = closing.task.await;
-            } else {
-                remaining.push(closing);
-            }
-        }
-        self.closing = remaining;
+        self.hosts.close_project(project_id).await;
     }
 
     fn reap_closing_hosts(&mut self) {
-        self.closing.retain(|closing| !closing.task.is_finished());
+        self.hosts.reap();
     }
 
     /// Whether the host still holds the request a gate click is answering.
@@ -3162,7 +2462,7 @@ impl DesktopActor {
         if session_epoch != self.state.session.epoch {
             return false;
         }
-        let Some(host) = self.host.as_ref() else {
+        let Some(host) = self.live.host.as_ref() else {
             return false;
         };
         host.pending_requests().iter().any(|pending| {
@@ -3181,7 +2481,7 @@ impl DesktopActor {
     }
 
     fn send_command(&self, command: UserCommand) -> Result<(), String> {
-        match self.host.as_ref() {
+        match self.live.host.as_ref() {
             Some(host) => host.send(command).map_err(|error| format!("{error:?}")),
             None => Err("no active session".to_string()),
         }
@@ -3220,7 +2520,7 @@ impl DesktopActor {
             return;
         }
         self.last_gate_reconcile = Instant::now();
-        let Some(host) = self.host.as_ref() else {
+        let Some(host) = self.live.host.as_ref() else {
             return;
         };
         let pending = host.pending_requests();
@@ -3256,16 +2556,7 @@ impl DesktopActor {
     }
 
     fn mark_disconnected(&mut self, reason: &str) {
-        self.state.session.phase = SessionPhase::Disconnected {
-            reason: Arc::from(reason),
-        };
-        self.state.runtime.current_phase = RunPhase::Failed;
-        self.state.failure = Some(FailureView {
-            kind: FailureKind::RuntimeDisconnected,
-            message: Arc::from(reason),
-            retryable: true,
-            retry_label: Some(Arc::from(localized(self.state.language, "Retry", "重试"))),
-        });
+        self.state.mark_disconnected(reason);
     }
 
     fn mark_host_disconnected(&mut self) {
@@ -3284,7 +2575,7 @@ impl DesktopActor {
     fn publish_rows(&mut self, dirty: Vec<crate::RowId>, sections: SectionMask) {
         // A parked session keeps its state current while another one owns the
         // window; its commits must never reach the shell's watch.
-        if self.parked_drain {
+        if self.hosts.is_draining_parked() {
             return;
         }
         let commit = self.state.commit(dirty, sections);
@@ -3317,7 +2608,10 @@ impl DesktopActor {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Mutex};
+    use std::{
+        collections::{HashSet, VecDeque},
+        sync::Mutex,
+    };
 
     use async_trait::async_trait;
     use tact::store::{ArchiveFilter, open_sqlite_session_store};
@@ -3330,18 +2624,16 @@ mod tests {
     use tact_protocol::{AgentErrorKind, AgentUpdate, PermissionMode, UserCommand};
 
     use super::*;
-    use crate::{GateResponse, InitialSession, SettingValue, Submission};
+    use crate::{GateResponse, InitialSession, SettingValue, Submission, runtime::HostBackend};
 
     #[test]
-    fn help_reader_lists_the_primary_shortcuts() {
-        let english = help_reader(CatalogLocale::En);
-        assert_eq!(english.title.as_ref(), "Keyboard Shortcuts");
-        assert!(english.markdown.contains("Command Center"));
-        assert!(english.markdown.contains("Inspector tabs"));
-
-        let chinese = help_reader(CatalogLocale::Zh);
-        assert_eq!(chinese.title.as_ref(), "键盘快捷键");
-        assert!(chinese.markdown.contains("命令中心"));
+    fn help_reader_is_exported_from_the_reader_module() {
+        // The content itself is tested in `reader`; this guards the public
+        // re-export the shell and the off-screen harness import.
+        assert_eq!(
+            crate::help_reader(CatalogLocale::En).title.as_ref(),
+            "Keyboard Shortcuts"
+        );
     }
 
     /// The title bar reads `.git` on a timer because a checkout or commit
@@ -4543,6 +3835,90 @@ mod tests {
                 .count(),
             2,
             "the session was reopened instead of resumed: {log:?}"
+        );
+    }
+
+    /// A queued prompt belongs to the Session that accepted it, not to the
+    /// window. The old drain path moved the queue through the visible fields
+    /// and back; `ResidentSession` has to carry it as part of the parked
+    /// value, or switching away can flush one Session's prompt into another.
+    #[tokio::test]
+    async fn a_queued_prompt_stays_with_the_session_it_was_submitted_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let factory = FakeFactory::new();
+        let (controller, _events) =
+            DesktopController::start_with_factory(config(tmp.path()), factory.clone()).unwrap();
+        wait_ready(&controller).await;
+        let running = controller
+            .snapshot()
+            .session
+            .id
+            .clone()
+            .expect("an open session");
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "long task".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(controller.snapshot().session.phase, SessionPhase::Running);
+
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "queued for the running session".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(controller.snapshot().composer.queue.len(), 1);
+
+        controller
+            .dispatch(DesktopIntent::ResumeSession {
+                session_id: SessionId("elsewhere".into()),
+            })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_ne!(
+            controller.snapshot().session.id.as_ref(),
+            Some(&running),
+            "the switch did not land"
+        );
+        assert!(
+            controller.snapshot().composer.queue.is_empty(),
+            "the parked prompt leaked into the new Session's composer"
+        );
+
+        controller
+            .dispatch(DesktopIntent::ResumeSession {
+                session_id: running.clone(),
+            })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        let snapshot = controller.snapshot();
+        assert_eq!(snapshot.session.id.as_ref(), Some(&running));
+        assert_eq!(
+            snapshot.composer.queue.len(),
+            1,
+            "the prompt returned with its Session"
+        );
+        assert_eq!(
+            snapshot.composer.queue[0].text.as_ref(),
+            "queued for the running session"
+        );
+        assert!(
+            !factory
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, UserCommand::SubmitTask(text) if text.contains("queued for the running session"))),
+            "a parked queued prompt must not be sent while its Session is away"
         );
     }
 

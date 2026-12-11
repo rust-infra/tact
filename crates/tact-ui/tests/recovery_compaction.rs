@@ -658,15 +658,14 @@ async fn command_compact_native_responses_success() {
 
     // Committed runtime state: the replacement baseline carries the fixture
     // compaction id and the logical context is unchanged.
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("provider state must be committed after native compaction");
     };
     assert_eq!(state.compaction_id.as_deref(), Some("cmp_native_01"));
     assert!(state.is_compacted);
     assert_eq!(state.input_items.len(), 2);
     assert_eq!(
-        agent.context().len(),
+        agent.transcript().len(),
         2,
         "native compaction keeps the logical context unchanged"
     );
@@ -703,6 +702,7 @@ async fn command_compact_native_responses_failure_keeps_context() {
         Message::new_text(Role::Assistant, "second turn"),
     ];
     agent.replace_context_for_test(original.clone());
+    let committed_before = agent.transcript().to_vec();
 
     let (agent, updates) = drive_compact_command(agent, work_dir, agent_rx).await;
 
@@ -720,12 +720,12 @@ async fn command_compact_native_responses_failure_keeps_context() {
         "no success info after failure, got: {updates:?}"
     );
     assert_eq!(
-        messages_json(agent.context()),
-        messages_json(&original),
+        agent.transcript(),
+        committed_before.as_slice(),
         "failed compaction must leave the logical context unchanged"
     );
     assert!(
-        agent.runtime.provider_state.is_none(),
+        agent.provider_state().is_none(),
         "failed compaction must leave the old committed provider state intact"
     );
 
@@ -760,6 +760,7 @@ async fn vetoed_compact_command_does_not_claim_success() {
         Message::new_text(Role::Assistant, "second turn"),
     ];
     agent.replace_context_for_test(original.clone());
+    let committed_before = agent.transcript().to_vec();
     let agent = agent.with_pre_compact(|_, trigger| {
         assert_eq!(trigger, CompactTrigger::Command);
         Box::pin(async move { Ok(HookControl::Block("no compacting today".into())) })
@@ -785,8 +786,8 @@ async fn vetoed_compact_command_does_not_claim_success() {
         "the host card needs the typed cancelled state, got: {updates:?}"
     );
     assert_eq!(
-        messages_json(agent.context()),
-        messages_json(&original),
+        agent.transcript(),
+        committed_before.as_slice(),
         "a vetoed compaction must leave the context untouched"
     );
 }
@@ -1001,7 +1002,8 @@ async fn native_compact_failure_rolls_back_runtime_and_database() {
     let (mut agent, work_dir) = build_responses_test_agent(&server.uri(), Some(agent_tx));
     agent = agent.with_session("rollback-session".to_string(), Arc::new(store));
     agent.replace_context_for_test(old_messages.clone());
-    agent.runtime.provider_state = Some(old_state.clone());
+    let committed_before = agent.transcript().to_vec();
+    agent.set_provider_state_for_test(Some(old_state.clone()));
 
     let (agent, updates) = drive_compact_command(agent, work_dir, agent_rx).await;
 
@@ -1015,12 +1017,12 @@ async fn native_compact_failure_rolls_back_runtime_and_database() {
 
     // Runtime state rolled back: context and provider state are untouched.
     assert_eq!(
-        messages_json(agent.context()),
-        messages_json(&old_messages),
+        agent.transcript(),
+        committed_before.as_slice(),
         "runtime context must equal the old committed context"
     );
     assert_eq!(
-        agent.runtime.provider_state.as_ref(),
+        agent.provider_state().as_ref(),
         Some(&old_state),
         "runtime provider state must equal the old committed state"
     );

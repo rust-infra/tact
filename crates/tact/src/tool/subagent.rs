@@ -19,7 +19,6 @@ use tracing::warn;
 use crate::{
     Agent, AgentLoopStop, AgentSystemPrompt,
     consts::TactPath,
-    extract_text,
     mcp::MCPToolRouter,
     permission::{PermissionManager, PermissionMode, settings::PermissionSettings},
     store::{SessionLock, open_sqlite_session_store},
@@ -210,7 +209,7 @@ fn extract_summary(subagent: &Agent) -> String {
     match subagent.max_turns {
         Some(max) if subagent.max_turns_reached => {
             let body = last_assistant_text(subagent).unwrap_or_else(|| "(no summary)".to_string());
-            truncated_summary(&body, max, subagent.runtime.session_id.as_deref())
+            truncated_summary(&body, max, subagent.session_id())
         }
         _ => match final_assistant_text(subagent) {
             Some(text) => text,
@@ -234,12 +233,11 @@ pub const EMPTY_SUMMARY: &str = "(ended with an empty turn) the model stopped wi
 /// the ending, not to find something readable.
 fn final_assistant_text(subagent: &Agent) -> Option<String> {
     subagent
-        .runtime
-        .context
+        .transcript()
         .iter()
         .rev()
-        .find(|message| matches!(message.role, Role::Assistant))
-        .map(|message| extract_text(&message.content))
+        .find(|message| message.role == tact_agent_api::AgentRole::Assistant)
+        .map(tact_agent_api::AgentMessage::text_content)
         .filter(|text| !text.trim().is_empty())
 }
 
@@ -248,12 +246,11 @@ fn final_assistant_text(subagent: &Agent) -> Option<String> {
 /// more often than not.
 fn last_assistant_text(subagent: &Agent) -> Option<String> {
     subagent
-        .runtime
-        .context
+        .transcript()
         .iter()
         .rev()
-        .filter(|message| matches!(message.role, Role::Assistant))
-        .map(|message| extract_text(&message.content))
+        .filter(|message| message.role == tact_agent_api::AgentRole::Assistant)
+        .map(tact_agent_api::AgentMessage::text_content)
         .find(|text| !text.is_empty())
 }
 
@@ -1706,25 +1703,18 @@ mod tests {
             store.clone(),
         );
 
-        assert_eq!(child.runtime.session_id.as_deref(), Some(child_id.as_str()));
-        assert_ne!(
-            child.runtime.session_id.as_deref(),
-            ctx.session_id.as_deref()
-        );
+        assert_eq!(child.session_id(), Some(child_id.as_str()));
+        assert_ne!(child.session_id(), ctx.session_id.as_deref());
         assert!(!std::sync::Arc::ptr_eq(
             &child.runtime.cancel_flag,
             &parent_cancel
         ));
         assert!(
             !child
-                .runtime
-                .permission_manager
+                .permission_handle()
                 .shares_manager_with(&parent_permissions)
         );
-        assert_eq!(
-            child.runtime.permission_manager.mode(),
-            PermissionMode::Plan
-        );
+        assert_eq!(child.permission_handle().mode(), PermissionMode::Plan);
 
         let outcome = child
             .agent_loop_detailed(Some(Message::new_text(Role::User, "do the task")))
@@ -1740,10 +1730,7 @@ mod tests {
             "the child must persist through its own session: {rows:?}"
         );
 
-        child
-            .runtime
-            .permission_manager
-            .set_mode(PermissionMode::Auto);
+        child.permission_handle().set_mode(PermissionMode::Auto);
         assert_eq!(parent_permissions.mode(), PermissionMode::Plan);
     }
 
@@ -1754,7 +1741,7 @@ mod tests {
             path: "/tmp/.worktrees/subagent-child-1".into(),
             branch: "wt/subagent-child-1".into(),
             task_id: None,
-            status: "active".into(),
+            status: crate::worktree::WorktreeStatus::Active,
         };
         assert_eq!(
             with_worktree_note("done".to_string(), Some(&wt)),

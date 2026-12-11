@@ -4,7 +4,6 @@ use crate::tool::{
     ArgumentSummaryPolicy, DetailPolicy, PopupPolicy, TaskOperation, ToolDomain, ToolMetadata,
     ToolPresentation,
 };
-use serde_json::{Value, json};
 use tact_protocol::{StepStatus, ToolDetailKind, ToolPopupKind, ToolPresentationInfo};
 
 pub(crate) const MAX_TOOL_ARG_SUMMARY_CHARS: usize = 120;
@@ -133,119 +132,6 @@ pub(crate) fn presentation_for(
     presentation
 }
 
-/// Serialize host presentation policy into provider-neutral tool metadata.
-///
-/// The kernel only transports this object. Explicit tags keep field-bearing
-/// variants such as `InputField` lossless without adding a product protocol
-/// dependency to `tact_agent_api`.
-pub(crate) fn presentation_metadata(presentation: &ToolPresentationInfo) -> Value {
-    json!({
-        "visual_kind": visual_kind_tag(presentation.visual_kind),
-        "display_name": presentation.display_name,
-        "keep_full_live_output": presentation.keep_full_live_output,
-        "detail": detail_metadata(&presentation.detail),
-        "popup": popup_tag(presentation.popup),
-        "compact_result_to_meta": presentation.compact_result_to_meta,
-        "keep_live": presentation.keep_live,
-    })
-}
-
-/// Restore presentation policy at the Tact event boundary.
-pub(crate) fn presentation_from_metadata(
-    default_name: &str,
-    value: Option<&Value>,
-) -> ToolPresentationInfo {
-    let mut presentation = ToolPresentationInfo::generic(default_name);
-    let Some(value) = value else {
-        return presentation;
-    };
-
-    presentation.visual_kind = match value
-        .get("visual_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("generic")
-    {
-        "file_write" => tact_protocol::ToolVisualKind::FileWrite,
-        "file_read" => tact_protocol::ToolVisualKind::FileRead,
-        "file_edit" => tact_protocol::ToolVisualKind::FileEdit,
-        "command" => tact_protocol::ToolVisualKind::Command,
-        "task" => tact_protocol::ToolVisualKind::Task,
-        "subagent" => tact_protocol::ToolVisualKind::Subagent,
-        "sleep" => tact_protocol::ToolVisualKind::Sleep,
-        _ => tact_protocol::ToolVisualKind::Generic,
-    };
-    presentation.display_name = value
-        .get("display_name")
-        .and_then(Value::as_str)
-        .unwrap_or(default_name)
-        .to_string();
-    presentation.keep_full_live_output = value
-        .get("keep_full_live_output")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    presentation.detail = detail_from_metadata(value.get("detail"));
-    presentation.popup = match value.get("popup").and_then(Value::as_str) {
-        Some("subagent_transcript") => ToolPopupKind::SubagentTranscript,
-        _ => ToolPopupKind::None,
-    };
-    presentation.compact_result_to_meta = value
-        .get("compact_result_to_meta")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    presentation.keep_live = value
-        .get("keep_live")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    presentation
-}
-
-fn visual_kind_tag(kind: tact_protocol::ToolVisualKind) -> &'static str {
-    match kind {
-        tact_protocol::ToolVisualKind::Generic => "generic",
-        tact_protocol::ToolVisualKind::FileWrite => "file_write",
-        tact_protocol::ToolVisualKind::FileRead => "file_read",
-        tact_protocol::ToolVisualKind::FileEdit => "file_edit",
-        tact_protocol::ToolVisualKind::Command => "command",
-        tact_protocol::ToolVisualKind::Task => "task",
-        tact_protocol::ToolVisualKind::Subagent => "subagent",
-        tact_protocol::ToolVisualKind::Sleep => "sleep",
-    }
-}
-
-fn detail_metadata(detail: &ToolDetailKind) -> Value {
-    match detail {
-        ToolDetailKind::None => json!({"kind": "none"}),
-        ToolDetailKind::Result => json!({"kind": "result"}),
-        ToolDetailKind::InputField(field) => {
-            json!({"kind": "input_field", "field": field})
-        }
-    }
-}
-
-fn detail_from_metadata(value: Option<&Value>) -> ToolDetailKind {
-    match value
-        .and_then(|value| value.get("kind"))
-        .and_then(Value::as_str)
-    {
-        Some("none") => ToolDetailKind::None,
-        Some("input_field") => ToolDetailKind::InputField(
-            value
-                .and_then(|value| value.get("field"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        ),
-        _ => ToolDetailKind::Result,
-    }
-}
-
-fn popup_tag(popup: ToolPopupKind) -> &'static str {
-    match popup {
-        ToolPopupKind::None => "none",
-        ToolPopupKind::SubagentTranscript => "subagent_transcript",
-    }
-}
-
 /// Detail text for a host-facing presentation policy.
 pub(crate) fn step_detail_for_presentation(
     detail: &ToolDetailKind,
@@ -296,18 +182,5 @@ mod tests {
         );
         assert_eq!(full, "patch: *** Begin Patch");
         assert_eq!(summary, full);
-    }
-
-    #[test]
-    fn presentation_metadata_round_trips_input_field_detail() {
-        let mut source = ToolPresentationInfo::generic("read_file");
-        source.visual_kind = tact_protocol::ToolVisualKind::FileRead;
-        source.detail = ToolDetailKind::InputField("path".into());
-        source.keep_full_live_output = true;
-
-        let metadata = presentation_metadata(&source);
-        let restored = presentation_from_metadata("fallback", Some(&metadata));
-
-        assert_eq!(restored, source);
     }
 }

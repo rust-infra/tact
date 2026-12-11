@@ -1,4 +1,4 @@
-use agent_tui_kit::render::log::OpenTarget;
+use agent_tui_kit::{render::cells::tool::ToolCell, render::log::OpenTarget};
 use arboard::Clipboard;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -147,120 +147,6 @@ impl App {
         self.add_system_message(copied(msgs.copied_internal_tmpl));
     }
 
-    /// True when thinking / tool-diff / code overlay popup is open.
-    pub(crate) fn has_overlay_popup(&self) -> bool {
-        self.thinking().popup.is_some()
-            || self.tools().popup.is_some()
-            || self.code_popup.is_some()
-            || self.mermaid_popup.is_some()
-            || self.task_dag_popup.is_some()
-            || self.system_prompt_popup.is_some()
-    }
-
-    fn overlay_scroll_mut(&mut self) -> Option<&mut u16> {
-        // Each `self.X_mut()` borrows all of `self`; the check borrows
-        // immutably (ends with the condition), the body borrows mutably.
-        if self.thinking().popup.is_some() {
-            return Some(&mut self.thinking_mut().popup.as_mut().unwrap().scroll);
-        }
-        if self.tools().popup.is_some() {
-            return Some(&mut self.tools_mut().popup.as_mut().unwrap().scroll);
-        }
-        if let Some(p) = self.code_popup.as_mut() {
-            return Some(&mut p.scroll);
-        }
-        if let Some(p) = self.mermaid_popup.as_mut() {
-            return Some(&mut p.scroll);
-        }
-        if let Some(p) = self.task_dag_popup.as_mut() {
-            return Some(&mut p.scroll);
-        }
-        if let Some(p) = self.system_prompt_popup.as_mut() {
-            return Some(&mut p.scroll);
-        }
-        None
-    }
-
-    pub(crate) fn overlay_popup_scroll_up(&mut self) {
-        if let Some(scroll) = self.overlay_scroll_mut() {
-            *scroll = scroll.saturating_sub(1);
-        }
-    }
-
-    pub(crate) fn overlay_popup_scroll_down(&mut self) {
-        if let Some(scroll) = self.overlay_scroll_mut() {
-            *scroll = scroll.saturating_add(1);
-        }
-    }
-
-    pub(crate) fn close_overlay_popup(&mut self) {
-        if self.thinking_mut().popup.is_some() {
-            self.close_thinking_popup();
-        } else if self.tools_mut().popup.is_some() {
-            self.close_diff_popup();
-        } else if self.code_popup.is_some() {
-            self.close_code_popup();
-        } else if self.mermaid_popup.is_some() {
-            self.close_mermaid_popup();
-        } else if self.task_dag_popup.is_some() {
-            self.task_dag_popup = None;
-        } else if self.system_prompt_popup.is_some() {
-            self.system_prompt_popup = None;
-        }
-    }
-
-    /// Close the active overlay if the click is outside its area.
-    /// Returns `true` if an overlay was active (click is consumed).
-    pub(crate) fn close_overlay_on_outside_click(&mut self, column: u16, row: u16) -> bool {
-        let area = if self.thinking_mut().popup.is_some() {
-            Some(self.mouse.area(SurfaceId::ThinkingPopup))
-        } else if self.tools_mut().popup.is_some() {
-            Some(self.mouse.area(SurfaceId::DiffPopup))
-        } else if self.code_popup.is_some() {
-            Some(self.mouse.area(SurfaceId::CodePopup))
-        } else if self.mermaid_popup.is_some() {
-            Some(self.mouse.area(SurfaceId::MermaidPopup))
-        } else if self.task_dag_popup.is_some() {
-            Some(self.mouse.area(SurfaceId::TaskDagPopup))
-        } else if self.system_prompt_popup.is_some() {
-            // The read-out popup is opaque on screen and takes no selection, so
-            // a press inside it must be swallowed rather than routed to the Log
-            // underneath: that is what a click on `/goal show` used to do, and
-            // the log text it selected was never what the reader pointed at.
-            Some(self.mouse.area(SurfaceId::SystemPromptPopup))
-        } else {
-            None
-        };
-        let Some(pa) = area else {
-            return false;
-        };
-        if !point_in_rect(column, row, pa) {
-            self.close_overlay_popup();
-        }
-        true
-    }
-
-    pub(crate) fn copy_overlay_popup(&mut self) {
-        if self.thinking_mut().popup.is_some() {
-            self.copy_thinking_popup();
-        } else if self.tools_mut().popup.is_some() {
-            self.copy_diff_popup();
-        } else if self.code_popup.is_some() {
-            self.copy_code_popup();
-        } else if self.mermaid_popup.is_some() {
-            self.copy_mermaid_popup();
-        } else if self.task_dag_popup.is_some() {
-            let src = self
-                .task_dag_popup
-                .as_ref()
-                .map(|p| p.mermaid_source.clone())
-                .unwrap_or_default();
-            self.copy_text(&src);
-        } else if self.system_prompt_popup.is_some() {
-            self.copy_system_prompt_popup();
-        }
-    }
-
     /// Copy the read-out popup's `y` payload: the drag selection when there is
     /// one, else the whole Markdown source it was built from.
     ///
@@ -280,6 +166,7 @@ impl App {
     }
 
     pub(crate) fn open_task_dag_popup(&mut self) {
+        self.activate_overlay(OverlayPopup::TaskDag);
         let (mermaid_source, lines) = render_task_dag_lines(
             &self.task_panel().snapshot,
             &self.theme,
@@ -356,16 +243,10 @@ impl App {
                 expanded_rev: 0,
             });
         self.active_subagent_popup = Some(tool_id.to_string());
-        self.show_subagent_view = true;
-        self.show_history = false;
-        self.show_help = false;
-        // The view is a full-main-area reading surface whose keys (`j`/`k`/`g`/
-        // `G`/`y`/`Enter`) are dispatched by the *Normal* handler, and a fresh
-        // session starts in Insert — where those letters type into the input box
-        // instead and `Esc` (the only way back to Normal) is consumed by the
-        // view itself. Taking keyboard focus on open is what makes the view's
-        // own keymap reachable at all; `close_subagent_popup` hands the box back.
-        self.input_mode = InputMode::Normal;
+        // One assignment, so the trajectory page (or help, or history) can no
+        // longer be left holding the area: this is the opener that used to
+        // forget `show_trajectory`.
+        self.set_main_surface(MainSurface::Subagent);
     }
 
     pub(crate) fn subagent_popup(&self) -> Option<&crate::widgets::state::SubagentPopup> {
@@ -384,7 +265,7 @@ impl App {
 
     /// True when the subagent view is active (visible).
     pub(crate) fn has_subagent_popup(&self) -> bool {
-        self.show_subagent_view
+        self.on_subagent_view()
     }
 
     /// Pin the subagent view to the tail and re-arm following. The one place
@@ -459,13 +340,20 @@ impl App {
     /// and leaving the user in Normal after `Esc` would silently change what
     /// their next keystroke does.
     pub(crate) fn close_subagent_popup(&mut self) {
-        self.show_subagent_view = false;
+        self.set_main_surface(MainSurface::Log);
+        self.close_subagent_view();
+        self.dirty = true;
+    }
+
+    /// Release the view's own pointers and selection state.
+    ///
+    /// Called from [`Self::set_main_surface`] as well, so *any* surface switch
+    /// cleans up — not only the `Esc` path. The popup entry survives: re-opening
+    /// keeps scroll, selection, and which blocks are expanded.
+    pub(crate) fn close_subagent_view(&mut self) {
         self.active_subagent_popup = None;
-        self.input_mode = InputMode::Insert;
         self.mouse.clear_area(SurfaceId::SubagentPopup);
-        self.mouse.subagent_back_area = Rect::default();
-        self.mouse.subagent_scroll_back_area = Rect::default();
-        self.mouse.subagent_block_toggles.clear();
+        self.mouse.chrome.clear_subagent();
         self.mouse.popup_text_body_area = Rect::default();
         self.mouse.popup_text_hit_rows.clear();
         self.mouse.popup_text_drag_origin = None;
@@ -590,6 +478,7 @@ impl App {
     /// already consumed the input line: leaving a select/insert mode active
     /// would put keystrokes into the popup's shadow.
     pub(crate) fn open_markdown_popup(&mut self, title: String, source: String) {
+        self.activate_overlay(OverlayPopup::ReadOut);
         self.system_prompt_popup = Some(SystemPromptPopup::new(title, source));
         self.input_mode = InputMode::Normal;
     }
@@ -616,16 +505,6 @@ impl App {
     ) {
         self.log.extend_msgs(lines, raw_lines, kind);
         self.note_log_rows_appended();
-    }
-
-    pub(crate) fn insert_msg(
-        &mut self,
-        idx: usize,
-        line: Line<'static>,
-        raw: String,
-        kind: LogItemKind,
-    ) {
-        self.log.insert_msg(idx, line, raw, kind);
     }
 
     pub(crate) fn splice_msgs(
@@ -721,6 +600,7 @@ impl App {
         } else {
             msgs.thinking_title_done
         };
+        self.activate_overlay(OverlayPopup::Thinking);
         self.thinking_mut().popup = Some(ThinkingPopup::new(
             block_id.to_string(),
             phys_idx,
@@ -729,11 +609,11 @@ impl App {
     }
 
     pub(crate) fn close_thinking_popup(&mut self) {
-        self.thinking_mut().popup = None;
-        self.mouse.clear_area(SurfaceId::ThinkingPopup);
-        self.mouse.popup_text_body_area = Rect::default();
-        self.mouse.popup_text_hit_rows.clear();
-        self.mouse.popup_text_drag_origin = None;
+        if self.overlay_popup() == Some(OverlayPopup::Thinking) {
+            self.close_overlay_popup();
+        } else {
+            self.thinking_mut().popup = None;
+        }
     }
 
     /// Find the code block containing the given logical line number.
@@ -933,7 +813,7 @@ impl App {
                     git_diff_path: None,
                     workspace_dir: None,
                     inline_content: output.detail_full.clone(),
-                    lang: crate::render::popups::diff_popup::popup_lang_for_path(
+                    lang: crate::render::overlays::popup_lang_for_path(
                         if output.arg_full.is_empty() {
                             &output.arg_summary
                         } else {
@@ -961,7 +841,7 @@ impl App {
                     git_diff_path: Some(path.clone()),
                     workspace_dir: Some(self.work_dir.to_string_lossy().to_string()),
                     inline_content: output.detail_full.clone(),
-                    lang: crate::render::popups::diff_popup::popup_lang_for_path(&path),
+                    lang: crate::render::overlays::popup_lang_for_path(&path),
                     use_diff_gutter: false,
                     is_diff: true,
                     scroll: 0,
@@ -1035,6 +915,7 @@ impl App {
         if let Some(output) = output
             && let Some(popup) = self.popup_from_tool_output(output)
         {
+            self.activate_overlay(OverlayPopup::Diff);
             self.tools_mut().popup = Some(popup);
         }
     }
@@ -1063,8 +944,8 @@ impl App {
     ///
     /// Two shapes are clickable, and only on what the user can actually see:
     /// a drawn detail card (its whole rectangle) and a collapsed command's
-    /// collapsed command's `[󰜼 Open]` button — not its parameter row, and not the
-    /// meta row's earlier text (success mark, duration, line count) either.
+    /// `[󰜼 Open]` button — not its parameter row, and not the meta row's earlier
+    /// text (success mark, duration, line count) either.
     pub(crate) fn open_diff_popup_at_physical_index(
         &mut self,
         phys_idx: usize,
@@ -1074,11 +955,47 @@ impl App {
         let Some(output) = self.tool_output_at(phys_idx) else {
             return;
         };
-        // The hint is measured from the row the cell draws, which is rendered in
-        // the *current* language — so the hit test must read the same locale.
-        let msgs = self.msgs();
         if output.layout.detail_collapsed {
-            if output.hits_collapsed_action(relative_row, col, &msgs) {
+            // Reuse the cell's frame layout rather than asking the render spec
+            // to reconstruct the button's columns independently.
+            let theme = &self.theme;
+            let msgs = self.msgs();
+            let started_at = self
+                .tools()
+                .active
+                .iter()
+                .find(|active| active.phys_idx == phys_idx)
+                .map(|active| active.started_at);
+            let cell = ToolCell::from_borrowed(
+                output,
+                started_at,
+                agent_tui_kit::widgets::tool_widget::TOOL_RUNNING_SPINNER[0],
+                false,
+                theme.accent,
+                theme.bg,
+                theme.fg,
+                theme.muted,
+                theme.success,
+                theme.warning,
+                theme.error,
+                theme.block_border_type(),
+                &msgs,
+            );
+            let area = Rect::new(
+                0,
+                0,
+                self.log_scroll.width,
+                output.visual_rows(false) as u16,
+            );
+            let hit = cell.hits(area, 0).collapsed_action;
+            let clicked = hit.is_some_and(|rect| {
+                u16::try_from(col).is_ok_and(|col| {
+                    col >= rect.x
+                        && col < rect.x.saturating_add(rect.width)
+                        && relative_row == rect.y as usize
+                })
+            });
+            if clicked {
                 self.open_diff_popup_by_physical_index(phys_idx);
             }
             return;
@@ -1089,19 +1006,9 @@ impl App {
         let card_height = output.visual_rows(true);
         let total_height = output.visual_rows(false);
         let detail_card_start = total_height - card_height;
-        if relative_row < detail_card_start || relative_row >= total_height {
-            return;
+        if relative_row >= detail_card_start && relative_row < total_height {
+            self.open_diff_popup_by_physical_index(phys_idx);
         }
-        self.open_diff_popup_by_physical_index(phys_idx);
-    }
-
-    /// Close the file content popup.
-    pub(crate) fn close_diff_popup(&mut self) {
-        self.tools_mut().popup = None;
-        self.mouse.clear_area(SurfaceId::DiffPopup);
-        self.mouse.popup_text_body_area = Rect::default();
-        self.mouse.popup_text_hit_rows.clear();
-        self.mouse.popup_text_drag_origin = None;
     }
 
     /// Copy the popup content to the clipboard.
@@ -1154,22 +1061,28 @@ impl App {
     }
 
     pub(crate) fn open_code_popup_by_id(&mut self, block_id: &str) {
-        if let Some(block) = self
+        let popup = self
             .code_blocks
             .iter()
             .find(|block| block.block_id == block_id)
-        {
-            self.code_popup = Some(CodePopup {
+            .map(|block| CodePopup {
                 block_id: block_id.to_string(),
                 lang: block.lang.clone(),
                 scroll: 0,
             });
+        if let Some(popup) = popup {
+            self.activate_overlay(OverlayPopup::Code);
+            self.code_popup = Some(popup);
         }
     }
 
     /// Close the code block popup.
     pub(crate) fn close_code_popup(&mut self) {
-        self.code_popup = None;
+        if self.overlay_popup() == Some(OverlayPopup::Code) {
+            self.close_overlay_popup();
+        } else {
+            self.code_popup = None;
+        }
     }
 
     /// Copy the popup code content to the clipboard.
@@ -1213,6 +1126,7 @@ impl App {
             .find(|block| block.block_id == block_id)
             .is_some_and(|block| !block.source.is_empty())
         {
+            self.activate_overlay(OverlayPopup::Mermaid);
             self.mermaid_popup = Some(MermaidPopup::new(block_id.to_string()));
         }
     }
@@ -1225,12 +1139,6 @@ impl App {
             // would land past the end; the renderer clamps, so just re-anchor.
             popup.scroll = 0;
         }
-    }
-
-    /// Close the Mermaid source popup.
-    pub(crate) fn close_mermaid_popup(&mut self) {
-        self.mermaid_popup = None;
-        self.mouse.clear_area(SurfaceId::MermaidPopup);
     }
 
     /// Copy the Mermaid fence body to the clipboard.
@@ -1279,10 +1187,6 @@ fn human_size(bytes: usize) -> String {
     }
 }
 
-fn point_in_rect(column: u16, row: u16, area: Rect) -> bool {
-    column >= area.x && column < area.x + area.width && row >= area.y && row < area.y + area.height
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1298,7 +1202,7 @@ mod tests {
         render::test_harness::make_app,
         widgets::{
             state::{
-                App, CodeBlock, DiffPopup, InputMode, PopupHitRow, PopupTextHit,
+                App, CodeBlock, DiffPopup, InputMode, OverlayPopup, PopupHitRow, PopupTextHit,
                 PopupTextSelection, SubagentPopup, SurfaceId, ThinkingPopup,
             },
             tool_widget::{ToolPhase, ToolWidget},
@@ -1360,6 +1264,7 @@ mod tests {
     #[test]
     fn close_diff_popup_clears_mouse_state_before_reopen() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Diff);
         app.tools_mut().popup = Some(inline_popup("old"));
         app.mouse
             .set_area(SurfaceId::DiffPopup, Rect::new(5, 5, 20, 10));
@@ -1373,7 +1278,8 @@ mod tests {
         }];
         app.mouse.popup_text_drag_origin = Some(PopupTextHit::new(0, 1));
 
-        app.close_diff_popup();
+        app.close_overlay_popup();
+        app.activate_overlay(OverlayPopup::Diff);
         app.tools_mut().popup = Some(inline_popup("new"));
 
         assert_eq!(app.mouse.area(SurfaceId::DiffPopup), Rect::default());
@@ -1423,6 +1329,7 @@ mod tests {
     #[test]
     fn copying_a_stale_code_popup_is_a_noop() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Code);
         app.code_popup = Some(crate::widgets::state::CodePopup {
             block_id: "missing-code".into(),
             lang: "rust".into(),
@@ -1434,6 +1341,7 @@ mod tests {
     #[test]
     fn copying_a_stale_mermaid_popup_is_a_noop() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Mermaid);
         app.mermaid_popup = Some(crate::widgets::state::MermaidPopup::new(
             "missing-mermaid".into(),
         ));
@@ -1457,6 +1365,7 @@ mod tests {
     #[test]
     fn close_thinking_popup_clears_selectable_mouse_state() {
         let mut app = make_app();
+        app.activate_overlay(OverlayPopup::Thinking);
         app.thinking_mut().popup = Some(thinking_popup(Some(PopupTextSelection::new(0, 5))));
         app.mouse
             .set_area(SurfaceId::ThinkingPopup, Rect::new(5, 5, 20, 10));
@@ -1659,7 +1568,7 @@ mod tests {
         let phys = push_subagent_card(&mut app, "kb-tool");
 
         app.open_subagent_popup_at_physical_index(phys);
-        assert!(app.show_subagent_view);
+        assert!(app.on_subagent_view());
         assert!(
             matches!(app.input_mode, InputMode::Normal),
             "the view must take focus, got {:?}",

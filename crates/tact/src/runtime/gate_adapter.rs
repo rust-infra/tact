@@ -3,14 +3,13 @@
 use std::{fmt::Display, future::Future, sync::Arc};
 
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde_json::Value;
 use tact_agent_api::{
-    AgentContentBlock, CancelToken, GateDecision, ResolvedToolCall, ToolCall, ToolExecutionError,
-    ToolExecutionErrorKind, ToolExecutionResult, ToolExecutionStatus, ToolGate, ToolGateContext,
-    ToolGateError, ToolResolver,
+    AgentContentBlock, AgentMessage, CancelToken, GateDecision, ResolvedToolCall, ToolCall,
+    ToolExecutionError, ToolExecutionErrorKind, ToolExecutionResult, ToolExecutionStatus, ToolGate,
+    ToolGateContext, ToolGateError, ToolPermissionPrompt, ToolResolver, ToolSensitive,
+    ToolSensitiveTier,
 };
-use tact_llm::Message;
 use tact_protocol::StepStatus;
 
 use super::{
@@ -106,7 +105,7 @@ pub(crate) struct TactToolGate {
     services: Arc<TactSharedServices>,
     ui: UiResponder,
     hooks: TactToolHooks,
-    transcript: Option<Vec<Message>>,
+    transcript: Option<Vec<AgentMessage>>,
     model: ModelIdentity,
     session_start_source: SessionStartSource,
     is_subagent: bool,
@@ -117,7 +116,7 @@ impl TactToolGate {
         services: Arc<TactSharedServices>,
         ui: UiResponder,
         hooks: &[Hook],
-        transcript: Option<Vec<Message>>,
+        transcript: Option<Vec<AgentMessage>>,
         model: ModelIdentity,
         session_start_source: SessionStartSource,
         is_subagent: bool,
@@ -203,17 +202,17 @@ impl TactToolGate {
 
     fn classify(
         resolved: ResolvedToolCall,
-    ) -> Result<Result<(ResolvedToolCall, ToolPolicy), GateDecision>, ToolGateError> {
-        let policy = ToolPolicy::from_resolved(&resolved)?;
+    ) -> Result<Result<(ResolvedToolCall, GatePolicy), GateDecision>, ToolGateError> {
+        let policy = GatePolicy::from_resolved(&resolved)?;
         if policy
             .sensitive
             .as_ref()
-            .is_some_and(ToolPolicy::is_credential)
+            .is_some_and(GatePolicy::is_credential)
         {
             let sensitive = policy.sensitive.as_ref().expect("checked above");
             return Ok(Err(Self::deny(refusal_text_for(
                 &sensitive.matched,
-                &sensitive.kind,
+                sensitive.kind.as_str(),
             ))));
         }
         Ok(Ok((resolved, policy)))
@@ -222,7 +221,7 @@ impl TactToolGate {
     async fn resolve_and_classify(
         call: &ToolCall,
         resolver: &dyn ToolResolver,
-    ) -> Result<Result<(ResolvedToolCall, ToolPolicy), GateDecision>, ToolGateError> {
+    ) -> Result<Result<(ResolvedToolCall, GatePolicy), GateDecision>, ToolGateError> {
         let resolved = match resolver.resolve(call) {
             Ok(resolved) => resolved,
             Err(error) if error.kind == tact_agent_api::ToolErrorKind::UnknownTool => {
@@ -418,7 +417,7 @@ impl ToolGate for TactToolGate {
             Ok(classified) => classified,
             Err(denied) => return Ok(denied),
         };
-        let original_risk = original_policy.risk()?;
+        let original_risk = original_policy.risk;
 
         let mut tool = Self::tool_use(&call);
         let pre_control = self.run_pre_tool(context, &mut tool, &cancel).await?;
@@ -434,7 +433,7 @@ impl ToolGate for TactToolGate {
             Err(denied) => return Ok(denied),
         };
 
-        let risk = policy.risk()?;
+        let risk = policy.risk;
         if matches!(pre_control, HookControl::Allow) && !Self::risk_escalates(original_risk, risk) {
             return Ok(GateDecision::Allow {
                 call: Box::new(resolved),
@@ -492,7 +491,7 @@ impl ToolGate for TactToolGate {
             Err(denied) => return Ok(denied),
         };
 
-        let prompt_risk = policy.risk()?;
+        let prompt_risk = policy.risk;
         if matches!(permission_control, HookControl::Allow)
             && !Self::risk_escalates(permission_original_risk, prompt_risk)
         {
@@ -524,7 +523,7 @@ impl ToolGate for TactToolGate {
             PermissionBehavior::Ask => {}
         }
 
-        let prompt_policy = policy.prompt_policy()?;
+        let prompt_policy = policy.permission_prompt;
         let notification = NotificationContext {
             notification_type: "permission_prompt".to_string(),
             title: policy.stable_name.clone(),
@@ -598,7 +597,7 @@ impl ToolGate for TactToolGate {
             return Err(ToolGateError::Cancelled);
         }
 
-        let policy = ToolPolicy::from_resolved(call)?;
+        let policy = GatePolicy::from_resolved(call)?;
         let original_text = content_text(&result.outcome.content);
         let original_error = result.error.clone();
         let original_status = result.status;
@@ -729,7 +728,7 @@ fn replace_text_content(text: String, original: &[AgentContentBlock]) -> Vec<Age
 
 fn redact_result(
     mut result: ToolExecutionResult,
-    policy: &ToolPolicy,
+    policy: &GatePolicy,
     permissions: &PermissionAuthority,
 ) -> ToolExecutionResult {
     let redaction = permissions.security_config().redaction;
@@ -771,88 +770,71 @@ where
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ToolPolicy {
+#[derive(Debug)]
+struct GatePolicy {
     stable_name: String,
-    risk: String,
-    permission_prompt: Value,
-    #[serde(default)]
-    sensitive: Option<SensitiveMetadata>,
-    #[serde(default)]
+    risk: CapabilityRisk,
+    permission_prompt: PermissionPromptPolicy,
+    sensitive: Option<ToolSensitive>,
     redaction_target: Option<String>,
-    #[serde(default)]
     auto_approved: bool,
 }
 
-impl ToolPolicy {
+impl GatePolicy {
     fn from_resolved(call: &ResolvedToolCall) -> Result<Self, ToolGateError> {
-        serde_json::from_value(call.descriptor.metadata.clone()).map_err(|error| {
-            ToolGateError::Failed(format!("invalid tool policy metadata: {error}"))
+        let policy = &call.descriptor.policy;
+        let risk = match policy.risk {
+            tact_agent_api::ToolRisk::Read => CapabilityRisk::Read,
+            tact_agent_api::ToolRisk::Write => CapabilityRisk::Write,
+            tact_agent_api::ToolRisk::High => CapabilityRisk::High,
+        };
+        Ok(Self {
+            stable_name: if policy.stable_name.is_empty() {
+                call.descriptor.name.clone()
+            } else {
+                policy.stable_name.clone()
+            },
+            risk: if policy.sensitive.is_some() {
+                CapabilityRisk::High
+            } else {
+                risk
+            },
+            permission_prompt: prompt_policy(&policy.permission_prompt)?,
+            sensitive: policy.sensitive.clone(),
+            redaction_target: policy.redaction_target.clone(),
+            auto_approved: policy.auto_approved,
         })
     }
 
-    fn risk(&self) -> Result<CapabilityRisk, ToolGateError> {
-        let risk = match self.risk.as_str() {
-            "read" => CapabilityRisk::Read,
-            "write" => CapabilityRisk::Write,
-            "high" => CapabilityRisk::High,
-            other => {
-                return Err(ToolGateError::Failed(format!("invalid tool risk {other}")));
-            }
-        };
-        Ok(if self.sensitive.is_some() {
-            CapabilityRisk::High
-        } else {
-            risk
-        })
-    }
-
-    fn prompt_policy(&self) -> Result<PermissionPromptPolicy, ToolGateError> {
-        let kind = self
-            .permission_prompt
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                ToolGateError::Failed("tool policy metadata has no permission prompt kind".into())
-            })?;
-        let field = |name: &str| {
-            self.permission_prompt
-                .get(name)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        match kind {
-            "json" => Ok(PermissionPromptPolicy::Json),
-            "question" => Ok(PermissionPromptPolicy::Question {
-                field: static_prompt_field(kind, field("field"))?,
-            }),
-            "command" => Ok(PermissionPromptPolicy::Command {
-                field: static_prompt_field(kind, field("field"))?,
-            }),
-            "path" => Ok(PermissionPromptPolicy::Path {
-                field: static_prompt_field(kind, field("field"))?,
-            }),
-            "patch_target" => Ok(PermissionPromptPolicy::PatchTarget {
-                patch_field: static_prompt_field(kind, field("patch_field"))?,
-            }),
-            other => Err(ToolGateError::Failed(format!(
-                "unknown permission prompt kind {other}"
-            ))),
-        }
-    }
-
-    fn is_credential(sensitive: &SensitiveMetadata) -> bool {
-        sensitive.tier == "credential"
+    fn is_credential(sensitive: &ToolSensitive) -> bool {
+        sensitive.tier == ToolSensitiveTier::Credential
     }
 }
 
 // PermissionPromptPolicy owns &'static fields because it describes built-in
 // tool metadata. The adapter accepts only the fields those built-ins declare.
-fn static_prompt_field(kind: &str, field: Option<String>) -> Result<&'static str, ToolGateError> {
-    let field = field.ok_or_else(|| {
-        ToolGateError::Failed("tool policy metadata has no permission prompt field".into())
-    })?;
-    match (kind, field.as_str()) {
+fn prompt_policy(prompt: &ToolPermissionPrompt) -> Result<PermissionPromptPolicy, ToolGateError> {
+    match prompt {
+        ToolPermissionPrompt::Json => Ok(PermissionPromptPolicy::Json),
+        ToolPermissionPrompt::Question { field } => Ok(PermissionPromptPolicy::Question {
+            field: static_prompt_field("question", field)?,
+        }),
+        ToolPermissionPrompt::Command { field } => Ok(PermissionPromptPolicy::Command {
+            field: static_prompt_field("command", field)?,
+        }),
+        ToolPermissionPrompt::Path { field } => Ok(PermissionPromptPolicy::Path {
+            field: static_prompt_field("path", field)?,
+        }),
+        ToolPermissionPrompt::PatchTarget { patch_field } => {
+            Ok(PermissionPromptPolicy::PatchTarget {
+                patch_field: static_prompt_field("patch_target", patch_field)?,
+            })
+        }
+    }
+}
+
+fn static_prompt_field(kind: &str, field: &str) -> Result<&'static str, ToolGateError> {
+    match (kind, field) {
         ("question", "question") => Ok("question"),
         ("command", "command") => Ok("command"),
         ("path", "path") => Ok("path"),
@@ -861,13 +843,6 @@ fn static_prompt_field(kind: &str, field: Option<String>) -> Result<&'static str
             "unknown {kind} permission prompt field {field}"
         ))),
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct SensitiveMetadata {
-    tier: String,
-    kind: String,
-    matched: String,
 }
 
 #[cfg(test)]

@@ -8,8 +8,8 @@ use super::test_harness::{buffer_text, make_app, render_app_text, render_main_ar
 use crate::handle_mouse_event;
 use crate::test_fixtures::StepCall;
 use crate::widgets::state::{
-    App, CodeBlock, CodePopup, DiffPopup, InputMode, LogItemKind, PopupTextSelection, SurfaceId,
-    ThinkingBlock, ThinkingPopup,
+    App, CodeBlock, CodePopup, DiffPopup, InputMode, LogItemKind, OverlayPopup, PopupTextSelection,
+    SurfaceId, ThinkingBlock, ThinkingPopup,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use tact_protocol::{
@@ -18,6 +18,7 @@ use tact_protocol::{
 };
 
 fn seed_diff_popup(app: &mut App) {
+    app.activate_overlay(OverlayPopup::Diff);
     app.tools_mut().popup = Some(DiffPopup {
         title: "read_file".into(),
         tool_name: Some("read_image".into()),
@@ -53,9 +54,7 @@ fn render_thinking_popup_terminal(app: &mut App, width: u16, height: u16) -> Ter
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("terminal");
     terminal
-        .draw(|frame| {
-            super::popups::thinking_popup::render_thinking_popup(frame, frame.area(), app)
-        })
+        .draw(|frame| super::overlays::render_overlays(frame, frame.area(), app))
         .expect("draw");
     terminal
 }
@@ -69,6 +68,7 @@ fn seed_code_popup(app: &mut App) {
         content: "fn main() {}".into(),
         styled: vec![Line::from("fn main() {}")],
     });
+    app.activate_overlay(OverlayPopup::Code);
     app.code_popup = Some(CodePopup {
         block_id: "test-code".into(),
         lang: "rust".into(),
@@ -91,6 +91,7 @@ fn seed_thinking_popup(app: &mut App) {
         elapsed: Duration::from_millis(10),
         span: None,
     });
+    app.activate_overlay(OverlayPopup::Thinking);
     app.thinking_mut().popup = Some(ThinkingPopup {
         block_id: "test-thinking".into(),
         phys_idx: 0,
@@ -1107,6 +1108,7 @@ fn completed_thinking_popup_separates_adjacent_ordered_list_items() {
         elapsed: Duration::ZERO,
         span: None,
     });
+    app.activate_overlay(OverlayPopup::Thinking);
     app.thinking_mut().popup = Some(ThinkingPopup {
         block_id: "test-thinking".into(),
         phys_idx: 0,
@@ -1472,6 +1474,7 @@ fn diff_popup_renders_unified_diff_markers() {
 +fn yet_another() {}
 ";
     let mut app = make_app();
+    app.activate_overlay(OverlayPopup::Diff);
     app.tools_mut().popup = Some(DiffPopup {
         tool_name: None,
         title: "edit_file".into(),
@@ -1524,6 +1527,7 @@ fn diff_popup_renders_unified_diff_markers() {
 #[test]
 fn diff_popup_no_diff_mode_shows_line_numbers_and_syntax() {
     let mut app = make_app();
+    app.activate_overlay(OverlayPopup::Diff);
     app.tools_mut().popup = Some(DiffPopup {
         tool_name: None,
         title: "read_file".into(),
@@ -2155,7 +2159,7 @@ fn subagent_view_shows_a_back_to_bottom_pill_only_when_scrolled_away() {
     // Open following, as a fresh view is: no pill.
     render_subagent_view_terminal(&mut app, 100, 40);
     assert!(
-        app.mouse.subagent_scroll_back_area.is_empty(),
+        app.mouse.chrome.subagent_scroll_back().is_empty(),
         "a following view must not offer the pill"
     );
 
@@ -2170,7 +2174,7 @@ fn subagent_view_shows_a_back_to_bottom_pill_only_when_scrolled_away() {
         text.contains("Back to bottom"),
         "scrolled away, the pill must say so:\n{text}"
     );
-    let hit = app.mouse.subagent_scroll_back_area;
+    let hit = app.mouse.chrome.subagent_scroll_back();
     assert!(!hit.is_empty(), "the pill must record its hit rect");
 
     // Clicking it returns to the tail and re-arms following.
@@ -2317,12 +2321,12 @@ fn closing_the_view_clears_its_hit_rects_and_active_id() {
     let mut app = make_app();
     seed_subagent_popup(&mut app);
     let _ = render_subagent_view_terminal(&mut app, 100, 40);
-    assert!(!app.mouse.subagent_back_area.is_empty());
+    assert!(!app.mouse.chrome.subagent_back().is_empty());
 
     app.close_subagent_popup();
     assert!(!app.has_subagent_popup());
-    assert!(app.mouse.subagent_back_area.is_empty());
-    assert!(app.mouse.subagent_scroll_back_area.is_empty());
+    assert!(app.mouse.chrome.subagent_back().is_empty());
+    assert!(app.mouse.chrome.subagent_scroll_back().is_empty());
 
     // With the view closed, a transcript update must not resurrect its state.
     app.handle_agent_update(AgentUpdate::ToolTranscriptStream {
@@ -2711,14 +2715,15 @@ fn subagent_view_reports_the_overflow_row_as_a_click_target() {
 
     let (key, rect) = app
         .mouse
-        .subagent_block_toggles
+        .chrome
+        .subagent_block_toggles()
         .first()
         .cloned()
         .expect("a capped block draws a toggle row");
     assert_eq!(key, "c1");
     assert_eq!(rect.height, 1, "a toggle is one row");
     assert!(
-        rect.y > app.mouse.subagent_back_area.y,
+        rect.y > app.mouse.chrome.subagent_back().y,
         "it lives in the body, not on the breadcrumb"
     );
     let drawn: String = (rect.x..rect.right())
@@ -2758,7 +2763,7 @@ fn subagent_view_breadcrumb_blank_cells_carry_the_theme_background() {
     seed_subagent_popup(&mut app);
     let terminal = render_subagent_view_terminal(&mut app, 100, 40);
     let buf = terminal.backend().buffer();
-    let row = app.mouse.subagent_back_area;
+    let row = app.mouse.chrome.subagent_back();
     assert!(!row.is_empty(), "the back affordance must be recorded");
     assert_eq!(row.height, 1, "it is exactly the breadcrumb row");
 

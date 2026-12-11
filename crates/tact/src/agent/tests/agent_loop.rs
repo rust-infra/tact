@@ -36,7 +36,7 @@ async fn agent_loop_completes_with_end_turn_response() {
         result.err()
     );
     assert!(
-        agent.runtime.context.len() >= 2,
+        agent.transcript().len() >= 2,
         "context should have at least user + assistant messages"
     );
 }
@@ -68,7 +68,7 @@ async fn kernel_activation_uses_direct_facade_context_mutations() {
             .unwrap(),
         AgentSystemPrompt::Static("test".to_string()),
     );
-    agent.runtime.context = vec![Message::new_text(Role::User, DIRECT)];
+    agent.replace_context_for_test(vec![Message::new_text(Role::User, DIRECT)]);
 
     let outcome = agent
         .agent_loop_detailed(Some(Message::new_text(Role::User, "next turn")))
@@ -83,8 +83,7 @@ async fn kernel_activation_uses_direct_facade_context_mutations() {
     drop(seen);
     assert!(
         agent
-            .runtime
-            .context
+            .context()
             .iter()
             .any(|message| crate::extract_text(&message.content) == DIRECT),
         "the facade context must survive activation restore"
@@ -158,8 +157,7 @@ async fn kernel_composition_uses_current_facade_model_and_sink_each_activation()
     );
     assert!(
         agent
-            .runtime
-            .context
+            .context()
             .iter()
             .any(|message| crate::extract_text(&message.content) == "second model")
     );
@@ -170,7 +168,7 @@ async fn kernel_composition_uses_current_facade_model_and_sink_each_activation()
             .any(|update| matches!(update, AgentUpdate::TurnStats { .. }))
     );
     assert!(
-        agent.runtime.events.has_ui(),
+        agent.events().has_ui(),
         "the replacement answering sink must remain available"
     );
 }
@@ -219,7 +217,7 @@ async fn empty_facade_context_loads_sqlite_history_before_kernel_transfer() {
         AgentSystemPrompt::Static("test".to_string()),
     )
     .with_session("session-1".to_string(), store);
-    assert!(agent.runtime.context.is_empty());
+    assert!(agent.transcript().is_empty());
 
     agent
         .agent_loop_detailed(Some(Message::new_text(Role::User, "new turn")))
@@ -314,7 +312,7 @@ async fn agent_loop_goal_request_input_yields_without_second_model_call() {
         "needs_user event should be persisted: {events:?}"
     );
     assert_eq!(
-        tool_result_for(&agent.runtime.context, "goal-input-1").as_deref(),
+        tool_result_for(&agent.context(), "goal-input-1").as_deref(),
         Some("User input requested; yield to Runner.")
     );
 }
@@ -477,7 +475,7 @@ async fn agent_loop_max_tokens_goal_request_input_yields_without_continuation() 
         Some(GoalYieldReason::NeedsUser)
     );
     assert_eq!(
-        tool_result_for(&agent.runtime.context, "goal-max-1").as_deref(),
+        tool_result_for(&agent.context(), "goal-max-1").as_deref(),
         Some("User input requested; yield to Runner.")
     );
 }
@@ -559,7 +557,7 @@ async fn max_tokens_yield_suppresses_later_tool_waves_before_continuation() {
         "a call from a later wave must not execute after YieldToHost"
     );
     assert_eq!(
-        tool_result_for(&agent.runtime.context, "later-wave").as_deref(),
+        tool_result_for(&agent.context(), "later-wave").as_deref(),
         Some("Not executed: the run yielded to the host")
     );
 }
@@ -834,7 +832,7 @@ async fn agent_loop_respects_max_turns_cap() {
         .agent_loop(Some(Message::new_text(Role::User, "hi")))
         .await
         .unwrap();
-    assert_eq!(agent.turns_taken, 1);
+    assert_eq!(agent.turns_taken(), 1);
     assert!(
         !agent.max_turns_reached,
         "a child that answered inside its cap did not hit it: the summary must \
@@ -953,7 +951,8 @@ async fn agent_loop_max_turns_zero_stops_immediately() {
         .await
         .unwrap();
     assert_eq!(
-        agent.turns_taken, 0,
+        agent.turns_taken(),
+        0,
         "the cap is checked before the counter advances: no model call happened"
     );
     assert!(
@@ -962,7 +961,7 @@ async fn agent_loop_max_turns_zero_stops_immediately() {
          loop that stopped it has to set it"
     );
     // Only the user message is present — the cap stopped before any reply.
-    assert_eq!(agent.runtime.context.len(), 1);
+    assert_eq!(agent.transcript().len(), 1);
 }
 
 #[tokio::test]
@@ -1051,7 +1050,7 @@ async fn agent_loop_detailed_reports_turns_as_activation_delta() {
         .agent_loop_detailed(Some(Message::new_text(Role::User, "two")))
         .await
         .expect("second activation completes");
-    assert_eq!(agent.turns_taken, 2, "the agent keeps a running total");
+    assert_eq!(agent.turns_taken(), 2, "the agent keeps a running total");
     assert_eq!(
         second.turns, 1,
         "the outcome must report the activation delta, not the running total"
@@ -1519,8 +1518,7 @@ async fn agent_loop_drains_pending_subagent_results() {
     );
 
     agent
-        .runtime
-        .pending_subagent_results
+        .pending_subagent_results()
         .lock()
         .unwrap()
         .push_back(SubagentResult {
@@ -1535,8 +1533,7 @@ async fn agent_loop_drains_pending_subagent_results() {
         .unwrap();
 
     let text = agent
-        .runtime
-        .context
+        .context()
         .iter()
         .map(|m| crate::extract_text(&m.content))
         .collect::<Vec<_>>()
@@ -1598,9 +1595,8 @@ async fn agent_loop_injects_session_start_context_as_its_own_message() {
         .await
         .unwrap();
 
-    let injected = agent
-        .runtime
-        .context
+    let context = agent.context();
+    let injected = context
         .first()
         .expect("the injected context leads the conversation");
     assert!(
@@ -1629,10 +1625,7 @@ async fn agent_loop_injects_session_start_context_as_its_own_message() {
     );
 
     // The turn's own message still follows it.
-    assert!(matches!(
-        agent.runtime.context.get(1).map(|m| m.role),
-        Some(Role::User)
-    ));
+    assert!(matches!(context.get(1).map(|m| m.role), Some(Role::User)));
 
     // The TUI is told what was injected, without the framing.
     let mut notices = Vec::new();
@@ -1683,11 +1676,8 @@ async fn session_start_context_survives_the_pre_turn_compaction() {
     agent.agent_settings.max_tokens = 100;
 
     // A restored history large enough to trip the pre-turn compaction.
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "x".repeat(300_000)));
-    assert!(agent.auto_compact_due(0), "the fixture must compact");
+    agent.push_context_for_test(Message::new_text(Role::User, "x".repeat(300_000)));
+    assert!(auto_compact_due(&agent, 0), "the fixture must compact");
 
     agent.dispatch_session_start_hooks().await.unwrap();
     agent
@@ -1695,9 +1685,8 @@ async fn session_start_context_survives_the_pre_turn_compaction() {
         .await
         .unwrap();
 
-    let brief = agent
-        .runtime
-        .context
+    let context = agent.context();
+    let brief = context
         .iter()
         .find(|message| message.is_hook_context())
         .expect("the briefing must outlive the compaction it arrived with");
@@ -1758,11 +1747,8 @@ async fn session_start_hooks_rerun_as_compact_after_a_compaction() {
     agent.agent_settings.max_tokens = 100;
 
     // A restored history large enough to trip the pre-turn compaction.
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "x".repeat(300_000)));
-    assert!(agent.auto_compact_due(0), "the fixture must compact");
+    agent.push_context_for_test(Message::new_text(Role::User, "x".repeat(300_000)));
+    assert!(auto_compact_due(&agent, 0), "the fixture must compact");
 
     agent
         .agent_loop(Some(Message::new_text(Role::User, "hi")))
@@ -1792,8 +1778,7 @@ async fn session_start_hooks_rerun_as_compact_after_a_compaction() {
         "the re-queued hooks run with `compact` on the next turn"
     );
     let briefings: Vec<String> = agent
-        .runtime
-        .context
+        .context()
         .iter()
         .filter(|message| message.is_hook_context())
         .map(|message| crate::extract_text(&message.content))
@@ -1897,9 +1882,9 @@ async fn session_start_stop_skips_the_turn() {
         .unwrap();
 
     assert!(
-        agent.runtime.context.is_empty(),
+        agent.transcript().is_empty(),
         "the turn must not run: {:?}",
-        agent.runtime.context.len()
+        agent.transcript().len()
     );
     let mut notice = None;
     while let Ok(update) = rx.try_recv() {
@@ -1934,8 +1919,7 @@ async fn agent_loop_records_tool_hook_context() {
         AgentSystemPrompt::Static("test".to_string()),
     );
     agent
-        .runtime
-        .pending_hook_context
+        .pending_hook_context()
         .lock()
         .unwrap()
         .push_back(HookContextChunk::new(Some("plugin demo"), "pre context"));
@@ -1946,8 +1930,7 @@ async fn agent_loop_records_tool_hook_context() {
         .unwrap();
 
     let injected: Vec<String> = agent
-        .runtime
-        .context
+        .context()
         .iter()
         .filter(|message| message.is_hook_context())
         .map(|message| crate::extract_text(&message.content))

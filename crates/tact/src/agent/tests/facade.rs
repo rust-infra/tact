@@ -313,20 +313,19 @@ async fn responses_agent_loop_passes_and_commits_provider_state() {
         .expect("agent loop should complete");
 
     // The logical context got user + assistant messages.
-    assert_eq!(agent.runtime.context.len(), 2);
+    assert_eq!(agent.transcript().len(), 2);
 
     // The response committed a provider state covering the request
     // messages plus the pushed assistant message (the protocol baseline
     // already contains the terminal output), so the anchor is the
     // post-assistant logical context.
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("agent loop must commit provider state after the LLM response");
     };
     assert_eq!(state.logical_message_count, 2);
     assert_eq!(
         state.logical_context_hash,
-        wire_context_hash(&agent.runtime.context),
+        wire_context_hash(&agent.context()),
         "committed anchor must cover the post-assistant logical context"
     );
     assert!(!state.is_compacted);
@@ -401,7 +400,7 @@ async fn kernel_activation_uses_direct_facade_provider_state_mutations() {
         .await;
 
     let mut agent = responses_test_agent("direct_provider_state", &server.uri());
-    agent.runtime.provider_state = Some(ProviderConversationState::OpenAiResponses(
+    agent.set_provider_state_for_test(Some(ProviderConversationState::OpenAiResponses(
         tact_llm::ResponsesConversationState {
             version: 1,
             provider: "openai_responses".to_string(),
@@ -420,7 +419,7 @@ async fn kernel_activation_uses_direct_facade_provider_state_mutations() {
             logical_message_count: 0,
             logical_context_hash: tact_llm::context_hash(&[]).unwrap(),
         },
-    ));
+    )));
 
     agent
         .agent_loop_detailed(Some(Message::new_text(Role::User, "new turn")))
@@ -463,8 +462,8 @@ async fn cancellation_restores_direct_facade_context_and_provider_state() {
             logical_message_count: 0,
             logical_context_hash: tact_llm::context_hash(&[]).unwrap(),
         });
-    agent.runtime.context = vec![Message::new_text(Role::User, DIRECT_CONTEXT)];
-    agent.runtime.provider_state = Some(provider_state);
+    agent.replace_context_for_test(vec![Message::new_text(Role::User, DIRECT_CONTEXT)]);
+    agent.set_provider_state_for_test(Some(provider_state));
     agent.runtime.cancel_flag.cancel();
 
     let outcome = agent
@@ -476,13 +475,11 @@ async fn cancellation_restores_direct_facade_context_and_provider_state() {
     assert!(agent.kernel_activations_for_test() >= 1);
     assert!(
         agent
-            .runtime
-            .context
+            .context()
             .iter()
             .any(|message| crate::extract_text(&message.content) == DIRECT_CONTEXT)
     );
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("direct provider state must survive cancellation");
     };
     assert_eq!(state.compaction_id.as_deref(), Some("cancel-state"));
@@ -516,8 +513,8 @@ async fn kernel_error_restores_direct_facade_state_without_mid_run_fallback() {
             logical_message_count: 0,
             logical_context_hash: tact_llm::context_hash(&[]).unwrap(),
         });
-    agent.runtime.context = vec![Message::new_text(Role::User, DIRECT_CONTEXT)];
-    agent.runtime.provider_state = Some(provider_state);
+    agent.replace_context_for_test(vec![Message::new_text(Role::User, DIRECT_CONTEXT)]);
+    agent.set_provider_state_for_test(Some(provider_state));
 
     let error = agent
         .agent_loop_detailed(Some(Message::new_text(Role::User, "fail")))
@@ -527,13 +524,11 @@ async fn kernel_error_restores_direct_facade_state_without_mid_run_fallback() {
     assert!(agent.kernel_activations_for_test() >= 1);
     assert!(
         agent
-            .runtime
-            .context
+            .context()
             .iter()
             .any(|message| crate::extract_text(&message.content) == DIRECT_CONTEXT)
     );
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("direct provider state must survive the error");
     };
     assert_eq!(state.compaction_id.as_deref(), Some("error-state"));
@@ -673,21 +668,20 @@ async fn responses_agent_loop_two_turns_never_duplicates_assistant_tool_items() 
 
     // Logical context: user, assistant (tool call), user (tool result),
     // assistant (final).
-    assert_eq!(agent.runtime.context.len(), 4);
+    assert_eq!(agent.transcript().len(), 4);
 
     // The committed anchor covers the full post-assistant logical context.
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("agent loop must commit provider state after the LLM response");
     };
     assert_eq!(
         state.logical_message_count,
-        agent.runtime.context.len(),
+        agent.transcript().len(),
         "committed anchor must match the post-assistant logical context"
     );
     assert_eq!(
         state.logical_context_hash,
-        wire_context_hash(&agent.runtime.context)
+        wire_context_hash(&agent.context())
     );
     assert_eq!(
         state.input_items.len(),
@@ -856,8 +850,7 @@ async fn responses_agent_loop_automatic_compaction_stays_single_stream_call() {
 
     // The compaction item committed to the provider state without a
     // separate HTTP call.
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("agent loop must commit provider state after the LLM response");
     };
     assert!(

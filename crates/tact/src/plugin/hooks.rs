@@ -3316,7 +3316,7 @@ mod tests {
         .0;
         // The payload's `hook_event_name` carries the live session so a plugin
         // can correlate runs; callers used to pass an empty string.
-        agent.runtime.session_id = Some("sess-1".to_string());
+        agent.runtime.state.session = Some(tact_agent_api::SessionRef::new("sess-1"));
 
         agent
             .agent_loop(Some(tact_llm::Message::new_text(
@@ -3483,7 +3483,7 @@ mod tests {
         )?;
 
         let collected: Vec<HookContextChunk> = {
-            let mut queue = agent.runtime.pending_hook_context.lock().unwrap();
+            let mut queue = agent.pending_hook_context().lock().unwrap();
             queue.drain(..).collect()
         };
         assert_eq!(

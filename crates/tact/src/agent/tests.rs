@@ -21,6 +21,26 @@ fn make_text_block(content: &str) -> ContentBlock {
     }
 }
 
+/// Exercise the real `TactContextPolicy::auto_compact_due` against an `Agent`'s state.
+fn auto_compact_due(agent: &Agent, incoming_tokens: usize) -> bool {
+    let session = SessionRef::new(agent.session_id().unwrap_or_default());
+    let model_snapshot = agent.active_model_snapshot();
+    let capabilities = agent.model_capabilities(model_snapshot.as_ref());
+    let turns_taken = agent.turns_taken();
+    let view = ContextView {
+        session: &session,
+        transcript: agent.transcript(),
+        cursor: agent.runtime.state.cursor.as_ref(),
+        total_turns: turns_taken,
+        max_total_turns: agent.max_turns,
+        last_token_total: agent.runtime.state.last_token_total,
+        pending_inputs: &[],
+        capabilities: &capabilities,
+        remaining_turns: agent.max_turns.map(|max| max.saturating_sub(turns_taken)),
+    };
+    crate::runtime::context_adapter::TactContextPolicy::auto_compact_due(&view, incoming_tokens)
+}
+
 /// Hash the canonical message shape the kernel sends to the provider.
 fn wire_context_hash(messages: &[Message]) -> String {
     let canonical = messages

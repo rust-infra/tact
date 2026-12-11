@@ -10,8 +10,8 @@ use std::{
 use async_trait::async_trait;
 use tact_agent_api::{
     CancelToken, ResolvedToolCall, ResourceAccess, ToolCall, ToolDescriptor, ToolError,
-    ToolErrorKind, ToolExecutionContext, ToolExecutionResult, ToolPort, ToolResolver, ToolSnapshot,
-    ToolSpec,
+    ToolErrorKind, ToolExecutionContext, ToolExecutionResult, ToolPolicy, ToolPort, ToolResolver,
+    ToolSnapshot, ToolSpec,
 };
 
 use crate::ToolSetError;
@@ -192,6 +192,7 @@ impl ToolResolver for ToolSet {
             descriptor: ToolDescriptor {
                 name: entry.spec.name.clone(),
                 description: entry.spec.description.clone(),
+                policy: ToolPolicy::generic(entry.spec.name.clone()),
                 metadata: entry.metadata.clone(),
             },
         })

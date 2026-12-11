@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::{Deref, DerefMut},
+    path::Path,
+    sync::Arc,
+};
 
 use chrono::Utc;
 use tact::store::ArchiveFilter;
@@ -19,11 +24,7 @@ pub struct DesktopState {
     pub project: ProjectView,
     pub projects: Vec<ProjectView>,
     pub sessions: SessionListState,
-    pub session: SessionView,
-    pub runtime: RuntimeView,
-    pub(crate) reducer: TranscriptReducer,
-    pub composer: ComposerView,
-    pub inspector: InspectorView,
+    pub(crate) ui: SessionUiState,
     pub catalog: Arc<CommandCatalogView>,
     pub extensions: ExtensionsView,
     pub account: Option<AccountView>,
@@ -32,28 +33,14 @@ pub struct DesktopState {
     pub notifications: bool,
     pub voice_enabled: bool,
     pub voice_missing_api_key: bool,
-    pub failure: Option<FailureView>,
     pub appearance: Appearance,
     pub theme: DesktopTheme,
     pub motion: ReducedMotion,
     pub text_scale: f32,
     pub language: tact_catalog::CatalogLocale,
-    pub tail_following: bool,
-    pub tasks: Vec<TaskView>,
-    pub goals: Vec<GoalView>,
-    pub subagents: Vec<SubagentView>,
-    subagent_meta: HashMap<String, SubagentMetadata>,
-    pub background: Vec<BackgroundTaskView>,
-    pub surface: Option<tact_protocol::SurfaceSnapshot>,
     pub revision: Revision,
     next_epoch: u64,
     settings: crate::SettingsView,
-    /// A kernel activation that has not produced a turn yet. Compaction and
-    /// Goal activations emit `RunStarted`; only a following `TurnStats`
-    /// promotes it into a visible run.
-    pending_run: Option<String>,
-    /// The activation that owns the current `RuntimeView` timer.
-    active_run: Option<String>,
 }
 
 /// The part of the published state that belongs to one session.
@@ -62,22 +49,35 @@ pub struct DesktopState {
 /// `HostSession`: the shell keeps publishing the visible session, the parked
 /// run keeps consuming its own events into this state, and switching back puts
 /// it in place again instead of replaying the transcript from the store.
-pub(crate) struct SessionUiState {
+#[derive(Default)]
+pub struct SessionUiState {
     pub session: SessionView,
     pub runtime: RuntimeView,
-    pub reducer: TranscriptReducer,
+    pub(crate) reducer: TranscriptReducer,
     pub composer: ComposerView,
     pub inspector: InspectorView,
     pub tasks: Vec<TaskView>,
     pub goals: Vec<GoalView>,
     pub subagents: Vec<SubagentView>,
-    pub subagent_meta: HashMap<String, SubagentMetadata>,
+    pub(crate) subagent_meta: HashMap<String, SubagentMetadata>,
     pub background: Vec<BackgroundTaskView>,
     pub failure: Option<FailureView>,
     pub tail_following: bool,
     pub surface: Option<tact_protocol::SurfaceSnapshot>,
-    pub pending_run: Option<String>,
-    pub active_run: Option<String>,
+}
+
+impl Deref for DesktopState {
+    type Target = SessionUiState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ui
+    }
+}
+
+impl DerefMut for DesktopState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ui
+    }
 }
 
 /// A model list plus every discovered id it does not already hold.
@@ -163,25 +163,30 @@ impl DesktopState {
             project: ProjectView::default(),
             projects: Vec::new(),
             sessions: SessionListState::default(),
-            session: SessionView::default(),
-            runtime: RuntimeView::default(),
-            reducer: TranscriptReducer::new(),
-            composer: ComposerView {
-                thinking_budget: settings
-                    .as_ref()
-                    .map(|settings| settings.agent.thinking_budget as u32),
-                model: config.host.model.clone().map(Arc::from).unwrap_or_default(),
-                models: models.into(),
-                subagent_model: Arc::from(subagent_model),
-                subagent_models: subagent_models.into(),
-                effort: settings
-                    .as_ref()
-                    .and_then(|settings| settings.agent.reasoning_effort)
-                    .map(|effort| Arc::from(effort.as_str())),
-                permission_mode: config.host.permission_mode,
-                ..ComposerView::default()
+            ui: SessionUiState {
+                session: SessionView::default(),
+                runtime: RuntimeView::default(),
+                reducer: TranscriptReducer::new(),
+                composer: ComposerView {
+                    thinking_budget: settings
+                        .as_ref()
+                        .map(|settings| settings.agent.thinking_budget as u32),
+                    model: config.host.model.clone().map(Arc::from).unwrap_or_default(),
+                    models: models.into(),
+                    subagent_model: Arc::from(subagent_model),
+                    subagent_models: subagent_models.into(),
+                    effort: settings
+                        .as_ref()
+                        .and_then(|settings| settings.agent.reasoning_effort)
+                        .map(|effort| Arc::from(effort.as_str())),
+                    permission_mode: config.host.permission_mode,
+                    ..ComposerView::default()
+                },
+                inspector: InspectorView::default(),
+                failure: None,
+                tail_following: true,
+                ..SessionUiState::default()
             },
-            inspector: InspectorView::default(),
             catalog: Arc::new(CommandCatalogView {
                 recent: Arc::from([]),
                 items: catalog.into(),
@@ -199,24 +204,14 @@ impl DesktopState {
                     && matches!(settings.voice.provider, tact::config::VoiceProvider::OpenAi)
                     && settings.voice.api_key.is_none()
             }),
-            failure: None,
             appearance: config.appearance,
             theme: config.theme,
             motion: config.reduced_motion,
             text_scale: config.text_scale,
             language: config.language,
-            tail_following: true,
-            tasks: Vec::new(),
-            goals: Vec::new(),
-            subagents: Vec::new(),
-            subagent_meta: HashMap::new(),
-            background: Vec::new(),
-            surface: None,
             revision: 0,
             next_epoch: 0,
             settings: crate::snapshot::settings_from(config),
-            pending_run: None,
-            active_run: None,
         }
     }
 
@@ -304,8 +299,6 @@ impl DesktopState {
             ..SessionView::default()
         };
         self.runtime = RuntimeView::default();
-        self.pending_run = None;
-        self.active_run = None;
         self.reducer.reset_for_session();
         // The session catalog belongs to the project, not to the session that
         // owns the window. A switch keeps the rail's rows mounted; the new
@@ -335,41 +328,28 @@ impl DesktopState {
     /// Moves the parts of the state that belong to one session out of the
     /// shell's visible state, leaving it empty for another session.
     pub(crate) fn take_session_ui(&mut self) -> SessionUiState {
-        SessionUiState {
-            session: std::mem::take(&mut self.session),
-            runtime: std::mem::take(&mut self.runtime),
-            reducer: std::mem::take(&mut self.reducer),
-            composer: std::mem::take(&mut self.composer),
-            inspector: std::mem::take(&mut self.inspector),
-            tasks: std::mem::take(&mut self.tasks),
-            goals: std::mem::take(&mut self.goals),
-            subagents: std::mem::take(&mut self.subagents),
-            subagent_meta: std::mem::take(&mut self.subagent_meta),
-            background: std::mem::take(&mut self.background),
-            failure: self.failure.take(),
-            tail_following: std::mem::take(&mut self.tail_following),
-            surface: self.surface.take(),
-            pending_run: self.pending_run.take(),
-            active_run: self.active_run.take(),
-        }
+        std::mem::take(&mut self.ui)
     }
 
     pub(crate) fn put_session_ui(&mut self, ui: SessionUiState) {
-        self.session = ui.session;
-        self.runtime = ui.runtime;
-        self.reducer = ui.reducer;
-        self.composer = ui.composer;
-        self.inspector = ui.inspector;
-        self.tasks = ui.tasks;
-        self.goals = ui.goals;
-        self.subagents = ui.subagents;
-        self.subagent_meta = ui.subagent_meta;
-        self.background = ui.background;
-        self.failure = ui.failure;
-        self.tail_following = ui.tail_following;
-        self.surface = ui.surface;
-        self.pending_run = ui.pending_run;
-        self.active_run = ui.active_run;
+        self.ui = ui;
+    }
+
+    pub(crate) fn mark_disconnected(&mut self, reason: &str) {
+        let retry_label = match self.language {
+            CatalogLocale::En => "Retry",
+            CatalogLocale::Zh => "重试",
+        };
+        self.session.phase = SessionPhase::Disconnected {
+            reason: Arc::from(reason),
+        };
+        self.runtime.current_phase = RunPhase::Failed;
+        self.failure = Some(FailureView {
+            kind: crate::FailureKind::RuntimeDisconnected,
+            message: Arc::from(reason),
+            retryable: true,
+            retry_label: Some(Arc::from(retry_label)),
+        });
     }
 
     pub fn refresh_settings(&mut self, config: &crate::DesktopConfig) {
@@ -382,43 +362,44 @@ impl DesktopState {
         self.sessions.error = None;
     }
 
-    pub fn apply_agent_update(&mut self, mut update: AgentUpdate) -> Vec<RowId> {
-        self.localize_agent_update(&mut update);
-        self.observe_agent_update(&update);
-        let context = crate::ReduceContext {
-            session_epoch: self.session.epoch,
-            show_hook_output: self.show_hook_output,
-        };
-        let delta = self.reducer.apply_agent_update(update, &context);
-        delta.dirty_rows
+    pub fn apply_agent_update(&mut self, update: AgentUpdate) -> Vec<RowId> {
+        self.apply_agent_batch(vec![update]).dirty_rows
     }
 
+    /// Single-pass reduction of an `AgentUpdate` batch across runtime views and
+    /// `TranscriptReducer`, reading `TranscriptReducer::active_run_id()` as the
+    /// sole run-activation authority.
     pub(crate) fn apply_agent_batch(&mut self, mut updates: Vec<AgentUpdate>) -> AgentBatchOutcome {
         for update in &mut updates {
             self.localize_agent_update(update);
         }
-        let mut outcome = AgentBatchOutcome::default();
-        for update in &updates {
-            match update {
-                AgentUpdate::RunFinished { run_id }
-                    if self.active_run.as_deref() == Some(run_id.as_str()) =>
-                {
-                    outcome.matched_finished = true;
-                }
-                AgentUpdate::RunFailed { run_id, .. }
-                    if self.active_run.as_deref() == Some(run_id.as_str()) =>
-                {
-                    outcome.matched_failed = true;
-                }
-                _ => {}
-            }
-            self.observe_agent_update(update);
-        }
         let context = crate::ReduceContext {
             session_epoch: self.session.epoch,
             show_hook_output: self.show_hook_output,
         };
-        outcome.dirty_rows = self.reducer.apply_batch(updates, &context).dirty_rows;
+        let mut outcome = AgentBatchOutcome::default();
+        for update in crate::session_machine::coalesce_agent_updates(updates) {
+            let was_active_run = match &update {
+                AgentUpdate::RunFinished { run_id } => {
+                    let matched = self.reducer.active_run_id() == Some(run_id.as_str());
+                    outcome.matched_finished |= matched;
+                    matched
+                }
+                AgentUpdate::RunFailed { run_id, .. } => {
+                    let matched = self.reducer.active_run_id() == Some(run_id.as_str());
+                    outcome.matched_failed |= matched;
+                    matched
+                }
+                _ => false,
+            };
+            self.observe_agent_update(&update, was_active_run);
+            let delta = self.reducer.apply_agent_update(update, &context);
+            for row in delta.dirty_rows {
+                if !outcome.dirty_rows.contains(&row) {
+                    outcome.dirty_rows.push(row);
+                }
+            }
+        }
         outcome
     }
 
@@ -470,14 +451,8 @@ impl DesktopState {
         }
     }
 
-    fn observe_agent_update(&mut self, update: &AgentUpdate) {
+    fn observe_agent_update(&mut self, update: &AgentUpdate, was_active_run: bool) {
         match update {
-            AgentUpdate::RunStarted { run_id } => {
-                // Pending boundary: compaction and Goal activations emit this
-                // too. Do not start the visible run or its timer until a turn
-                // follows.
-                self.pending_run = Some(run_id.clone());
-            }
             AgentUpdate::MessageStarted { .. } | AgentUpdate::StreamChunk(_) => {
                 self.runtime.current_phase = RunPhase::Streaming;
             }
@@ -485,11 +460,7 @@ impl DesktopState {
             | AgentUpdate::ThinkingChunk(tact_protocol::ThinkingChunk::Delta(_)) => {
                 self.runtime.current_phase = RunPhase::Thinking;
             }
-            AgentUpdate::TurnStats {
-                run_id,
-                turns_taken,
-                ..
-            } => {
+            AgentUpdate::TurnStats { turns_taken, .. } => {
                 if self.runtime.run_started_at.is_none() {
                     self.runtime.run_started_at = Some(Utc::now());
                 }
@@ -498,21 +469,10 @@ impl DesktopState {
                 {
                     self.runtime.turn_started_at = Some(Utc::now());
                 }
-                let run_id = run_id
-                    .clone()
-                    .or_else(|| self.pending_run.take())
-                    .or_else(|| self.active_run.clone());
-                if let Some(run_id) = run_id {
-                    self.pending_run = None;
-                    self.active_run = Some(run_id);
-                }
                 self.runtime.turns_taken = *turns_taken;
                 self.runtime.current_phase = RunPhase::RunningTools;
             }
             AgentUpdate::StepQueued { .. } | AgentUpdate::StepStarted { .. } => {
-                // The chip itself lives on the reducer, which owns the
-                // transcript row and therefore its lifecycle status; the
-                // snapshot reads it back below.
                 self.runtime.current_phase = RunPhase::RunningTools;
             }
             AgentUpdate::TokenUsage(usage) => self.apply_token_usage(usage),
@@ -528,33 +488,13 @@ impl DesktopState {
             AgentUpdate::TaskCancelled => {
                 self.runtime.current_phase = RunPhase::Cancelling;
             }
-            AgentUpdate::RunFinished { run_id } => {
-                let finished_pending = self.pending_run.as_deref() == Some(run_id.as_str());
-                let finished_active = self.active_run.as_deref() == Some(run_id.as_str());
-                if finished_pending {
-                    self.pending_run = None;
+            AgentUpdate::RunFinished { .. } => {
+                if was_active_run && self.runtime.current_phase != RunPhase::Cancelling {
+                    self.runtime.current_phase = RunPhase::Complete;
                 }
-                if finished_active {
-                    self.active_run = None;
-                    if self.runtime.current_phase != RunPhase::Cancelling {
-                        self.runtime.current_phase = RunPhase::Complete;
-                    }
-                }
-                // A compaction activation that never saw `TurnStats` leaves the
-                // previous phase and timer untouched.
             }
-            AgentUpdate::RunFailed {
-                run_id,
-                retryable: _,
-                message: _,
-            } => {
-                let failed_pending = self.pending_run.as_deref() == Some(run_id.as_str());
-                let failed_active = self.active_run.as_deref() == Some(run_id.as_str());
-                if failed_pending {
-                    self.pending_run = None;
-                }
-                if failed_active {
-                    self.active_run = None;
+            AgentUpdate::RunFailed { .. } => {
+                if was_active_run {
                     self.runtime.current_phase = RunPhase::Failed;
                 }
             }
@@ -593,27 +533,30 @@ impl DesktopState {
                 let Some(child_id) = subagent_id else {
                     return;
                 };
-                let meta = self.subagent_meta.entry(child_id.clone()).or_default();
-                if let Some(model) = model {
-                    meta.model = Some(Arc::from(model.as_str()));
-                }
-                if let Some(usage) = token_usage {
-                    meta.context = UsageView {
-                        prompt_tokens: usage.prompt,
-                        completion_tokens: usage.completion,
-                        total_tokens: usage.total,
-                        cache_hit_tokens: usage.prompt_cache_hit_tokens,
-                        reasoning_tokens: usage.reasoning_tokens,
-                        context_window: *context_window,
-                    };
-                }
-                meta.last_activity = Some(Arc::from(tool_id.as_str()));
+                let meta = {
+                    let meta = self.subagent_meta.entry(child_id.clone()).or_default();
+                    if let Some(model) = model {
+                        meta.model = Some(Arc::from(model.as_str()));
+                    }
+                    if let Some(usage) = token_usage {
+                        meta.context = UsageView {
+                            prompt_tokens: usage.prompt,
+                            completion_tokens: usage.completion,
+                            total_tokens: usage.total,
+                            cache_hit_tokens: usage.prompt_cache_hit_tokens,
+                            reasoning_tokens: usage.reasoning_tokens,
+                            context_window: *context_window,
+                        };
+                    }
+                    meta.last_activity = Some(Arc::from(tool_id.as_str()));
+                    meta.clone()
+                };
                 if let Some(view) = self
                     .subagents
                     .iter_mut()
                     .find(|view| view.child_id.as_ref() == child_id)
                 {
-                    apply_subagent_meta(view, meta);
+                    apply_subagent_meta(view, &meta);
                 }
             }
             AgentUpdate::RequestSelect { .. } | AgentUpdate::RequestMultiSelect { .. } => {
@@ -978,7 +921,7 @@ mod tests {
         ]);
         assert!(!outcome.matched_finished);
         assert!(!outcome.matched_failed);
-        assert_eq!(state.active_run.as_deref(), Some("run-active"));
+        assert_eq!(state.reducer.active_run_id(), Some("run-active"));
         assert_eq!(state.runtime.current_phase, RunPhase::RunningTools);
     }
 

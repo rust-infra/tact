@@ -1175,7 +1175,9 @@ impl GoalRunner {
             // plain assignment after the call, which the `Err` arm skipped; that
             // was harmless only because the caller drops the agent on error
             // (2026-10-21).
-            let cap = agent.turns_taken.saturating_add(self.remaining_turns(run));
+            let cap = agent
+                .turns_taken()
+                .saturating_add(self.remaining_turns(run));
             let activation = self
                 .activate_once(agent, injected, cap, previous_max_turns)
                 .await;
@@ -1822,21 +1824,23 @@ mod tests {
         let runner = GoalRunner::new(manager.clone(), GoalLimits::default());
         runner.run_once(&mut agent, &goal.id).await.unwrap();
 
-        let injected = agent
-            .context()
+        let context = agent.context();
+        let injected = context
             .iter()
             .find(|message| message.is_goal_context())
             .expect("the activation context is in the conversation");
-        let text = match &injected.content {
-            tact_llm::MessageContent::Text { content } => content.clone(),
-            other => panic!("the injected context is plain text, got {other:?}"),
-        };
+        let text = tact::extract_text(&injected.content);
+        assert!(
+            !text.is_empty(),
+            "the injected context carries text, got {:?}",
+            injected.content
+        );
         assert!(
             tact::goal::is_goal_context_text(&text),
             "the marker text is what a reload has to work from: {text}"
         );
         assert!(
-            !tact::compact::collect_user_messages(agent.context())
+            !tact::compact::collect_user_messages(&context)
                 .iter()
                 .any(|message| message.is_goal_context()),
             "the injected context must not survive a compaction rebuild as a user turn"
@@ -2163,7 +2167,7 @@ mod tests {
         let goal = drive_status(&manager, goal, &[GoalStatus::Queued, GoalStatus::Running]).await;
 
         // A session that has already run far past one activation's budget.
-        agent.turns_taken = 500;
+        agent.set_turns_taken_for_test(500);
 
         let runner = GoalRunner::new(manager.clone(), GoalLimits::default());
         let outcome = runner.run_once(&mut agent, &goal.id).await.unwrap();

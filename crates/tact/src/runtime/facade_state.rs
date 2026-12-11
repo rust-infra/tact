@@ -1,59 +1,8 @@
-//! Product-owned state transferred across one kernel activation.
-//!
-//! The kernel owns the logical transcript and cursor for a bounded run. Tact
-//! keeps the rest of the facade's behavioral state here so an activation can
-//! move it out and restore it through one guard, including on cancellation and
-//! unwind.
+//! Opaque store receipts tracked across one kernel activation.
 
 use std::sync::{Arc, Mutex};
 
-use tact_agent_api::{AgentMessage, AgentRole, AgentState, MessageRange};
-
-use crate::{
-    compact::CompactState,
-    hook::{HookContextChunk, SessionStartSource},
-    recovery::RecoveryState,
-    tool::GoalYieldReason,
-};
-
-/// The two authorities moved across a kernel activation.
-pub(crate) struct FacadeActivationState {
-    pub state: AgentState,
-    pub sidecar: FacadeSidecar,
-    /// Original facade transcript shapes. The kernel works with neutral
-    /// messages, so an unchanged transcript would otherwise turn legacy text
-    /// shorthand into one-text-block messages on the way back.
-    pub original_context: Vec<tact_llm::Message>,
-}
-
-/// Facade-only state that must survive a kernel run.
-///
-/// Shared queues, stats, the permission authority, the MCP catalog, and the
-/// cancel flag deliberately stay outside this envelope.
-pub(crate) struct FacadeSidecar {
-    pub first_message_db_id: i64,
-    pub last_message_db_id: i64,
-    pub llm_call_last_message_id: i64,
-    pub compact_state: CompactState,
-    pub recovery_state: RecoveryState,
-    pub goal_yield_reason: Option<GoalYieldReason>,
-    pub max_turns_reached: bool,
-    pub tool_use_counter: usize,
-    pub interrupt_hooks_fired: bool,
-    pub session_start_hooks_pending: bool,
-    pub session_start_source: SessionStartSource,
-    pub pending_session_context: Vec<HookContextChunk>,
-    pub cached_dir_snapshot: Option<String>,
-    pub cached_agents_md: Option<String>,
-}
-
-impl FacadeSidecar {
-    pub(crate) fn apply_receipts(&mut self, receipts: FacadeReceipts) {
-        self.first_message_db_id = receipts.first_message_db_id;
-        self.last_message_db_id = receipts.last_message_db_id;
-        self.llm_call_last_message_id = receipts.llm_call_last_message_id;
-    }
-}
+use tact_agent_api::{AgentMessage, AgentRole, MessageRange};
 
 /// Opaque store coordinates retained by the facade.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

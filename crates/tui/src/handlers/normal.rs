@@ -12,13 +12,13 @@ pub(crate) fn handle_normal_mode(
 ) {
     // Trajectory page: the reader is auditing, so every key belongs to the
     // ledger and none of them may fall through to the log's keymap.
-    if app.show_trajectory {
+    if app.on_trajectory_page() {
         handle_trajectory_keys(app, key);
         return;
     }
     // Subagent view mode: j/k/G/g/y/Esc scroll / copy / close the view, and
     // Enter raises the cap on the tool blocks.
-    if app.show_subagent_view {
+    if app.on_subagent_view() {
         match key.code {
             // Scrolling up is a decision to stop following the child's tail
             // (the pill then offers the way back, exactly like the log's);
@@ -87,7 +87,7 @@ pub(crate) fn handle_normal_mode(
             app.input_mode = InputMode::Insert;
         }
         KeyCode::Char('y') => {
-            if app.show_subagent_view {
+            if app.on_subagent_view() {
                 return;
             }
             // Prefer a virtual-card selection, then character-level log selection,
@@ -318,11 +318,11 @@ mod tests {
         ));
         app.input_mode = InputMode::Normal;
 
-        let before = app.tools().state().fold_rev;
+        let before = app.tools().fold_rev;
         handle_normal_mode(&mut app, key(KeyCode::Char('z')), &tx);
         assert_eq!(
             before,
-            app.tools().state().fold_rev,
+            app.tools().fold_rev,
             "a log with no run must not bump the fold generation"
         );
     }
@@ -679,7 +679,7 @@ mod tests {
              the reader already is:\n{text}"
         );
         assert!(
-            app.scroll_back_area.is_empty(),
+            app.mouse.chrome.log_scroll_back().is_empty(),
             "and must not leave a click target behind"
         );
     }

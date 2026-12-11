@@ -133,7 +133,7 @@ impl App {
                 self.skills_description = snapshot.description;
                 self.skills_data = snapshot.data;
                 // Skill list affects log highlighting; force visual-cache rebuild.
-                self.log_scroll.visual_cache_ver = 0;
+                self.log_scroll.invalidate_visual_cache();
                 if source == SkillsReloadSource::Command {
                     let msgs = self.msgs();
                     let msg = msgs.skill_reloaded_tmpl.replace("{}", &count.to_string());
@@ -178,8 +178,7 @@ impl App {
         let now = std::time::Instant::now();
         let expired = self.background_panel_mut().prune_finished(now);
         let running =
-            agent_tui_kit::state::background_panel::running_background_tasks(self.tools().state())
-                .len();
+            agent_tui_kit::state::background_panel::running_background_tasks(self.tools()).len();
         let changed = self.background_panel_mut().apply_running(running);
         // `expired` matters on its own: dropping the last lingering row has to
         // hide the strip even though the running count did not move.
@@ -191,14 +190,13 @@ impl App {
     /// Remember a task that just ended so its sticky row lingers for
     /// [`agent_tui_kit::state::background_panel::BACKGROUND_LINGER`].
     ///
-    /// The component has already moved the card into `ToolState::blocks` (the
-    /// tool-event outbox is applied before the shell tail) and the finalized
+    /// The session has already moved the card into `ToolState::blocks` (the
+    /// session applies the whole update, card rows included) and the finalized
     /// block keeps the task id and the command, which is everything the row
     /// needs.
     pub(crate) fn note_finished_background(&mut self, tool_id: &str, success: bool) {
         let found = self
             .tools()
-            .state()
             .blocks
             .iter()
             .rev()

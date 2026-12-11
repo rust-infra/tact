@@ -6,17 +6,17 @@ use tact_agent_api::{
     EventPort, ModelCallOptions, ModelCapabilities, ModelPort, ToolPort, TranscriptStore, UsageSink,
 };
 use tact_agent_core::{AgentKernel, KernelDeps};
-use tact_llm::LlmProvider;
+use tact_llm::{LlmProvider, ProviderModel};
 use tact_protocol::UpdateSink;
 
 use super::{
     activation_view::ModelIdentity,
     compaction_adapter::TactCompactor,
-    context_adapter::TactContextPolicy,
+    context_adapter::{SessionStartState, TactContextPolicy},
     event_adapter::TactEventBridge,
     facade_state::FacadeReceiptTracker,
     gate_adapter::TactToolGate,
-    model_adapter::{ActiveModelSnapshot, StatsModelPort, TactModelPort},
+    model_adapter::{ActiveModelSnapshot, StatsModelPort},
     noop_transcript::NoopTranscriptStore,
     prompt_adapter::{PromptCaches, SystemPromptAssembler},
     services::TactSharedServices,
@@ -38,6 +38,7 @@ pub(crate) struct TactKernelConfig {
     pub model_snapshot: Option<ActiveModelSnapshot>,
     pub prompt: Arc<SystemPromptAssembler>,
     pub compactor: Arc<TactCompactor>,
+    pub session_start: Arc<SessionStartState>,
     pub model_options: ModelCallOptions,
     pub model: ModelIdentity,
     pub session_id: String,
@@ -74,7 +75,7 @@ impl TactKernelComposition {
             .model_snapshot
             .map(|snapshot| snapshot.model)
             .unwrap_or_else(|| {
-                Arc::new(TactModelPort::from_provider(
+                Arc::new(ProviderModel::from_provider(
                     config.provider,
                     config.capabilities,
                 ))
@@ -100,7 +101,7 @@ impl TactKernelComposition {
             &config.hooks,
             None,
             config.model.clone(),
-            config.compactor.session_start_source(),
+            config.session_start.source(),
             config.is_subagent,
         ));
         let context = Arc::new(TactContextPolicy::new(
@@ -108,6 +109,7 @@ impl TactKernelComposition {
             config.session_id.clone(),
             config.prompt.clone(),
             config.compactor.clone() as Arc<dyn super::compaction_adapter::Compactor>,
+            config.session_start,
             config.model,
             config.initial_session_context,
             &config.hooks,
@@ -204,6 +206,10 @@ mod tests {
         ));
         let context = tool_context();
         let prompt = Arc::new(SystemPromptAssembler::static_text("system"));
+        let session_start = Arc::new(SessionStartState::new(
+            false,
+            crate::hook::SessionStartSource::Startup,
+        ));
         let compactor = Arc::new(TactCompactor::new(
             services.clone(),
             prompt.clone(),
@@ -216,8 +222,7 @@ mod tests {
             Vec::new(),
             ProviderKind::OpenAi,
             false,
-            false,
-            crate::hook::SessionStartSource::Startup,
+            session_start.clone(),
             crate::compact::CompactState::default(),
             &[],
         ));
@@ -238,6 +243,7 @@ mod tests {
             model_snapshot: None,
             prompt,
             compactor,
+            session_start,
             model_options: ModelCallOptions::default(),
             model: ModelIdentity {
                 name: "mock".into(),

@@ -6,6 +6,7 @@
 pub mod account;
 pub mod activity_region;
 pub mod background_panel;
+pub mod chrome_hits;
 pub mod filtered_list;
 pub mod goal_panel;
 pub mod log;
@@ -14,6 +15,7 @@ pub mod mouse_state;
 pub mod plan_panel;
 pub mod select_popup;
 pub mod selection;
+pub mod session_log;
 pub mod status_bar_state;
 pub mod sticky_panel;
 pub mod stream_parser;
@@ -30,14 +32,19 @@ pub mod ui_types;
 pub use account::AccountState;
 pub use activity_region::ActivityRegion;
 pub use background_panel::BackgroundPanelState;
+pub use chrome_hits::{ChromeAction, ChromeHits, SubagentChromeAction};
 pub use filtered_list::{FilteredList, clamp_step, contains_ignore_case};
 pub use goal_panel::GoalPanelState;
 pub use log::{LogCoordinator, LogItem, LogItemKind, SystemMsgStyle, log_indent_at};
-pub use log_scroll::LogScroll;
-pub use mouse_state::{LogSelection, MouseState, PopupHitRow, PopupTextHit, TextPosition};
+pub use log_scroll::{LogGeneration, LogScroll, VisualCacheKey};
+pub use mouse_state::{
+    FrameHitRegistry, LogHitMap, LogSelection, LogTarget, MouseState, PopupHitRow, PopupTextHit,
+    TextPosition,
+};
 pub use plan_panel::PlanPanel;
 pub use select_popup::SelectPopup;
 pub use selection::PopupTextSelection;
+pub use session_log::{RowShift, SessionEffects, TuiSessionLog};
 pub use status_bar_state::StatusBarState;
 pub use stream_parser::StreamEvent;
 pub use stream_state::StreamState;

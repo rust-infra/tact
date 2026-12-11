@@ -7,10 +7,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
@@ -28,18 +25,13 @@ use tact_protocol::AgentUpdate;
 
 use super::{
     activation_view::{ModelIdentity, SessionIdentity, TactActivationView},
+    context_adapter::SessionStartState,
     host_neutral_token_usage,
     prompt_adapter::SystemPromptAssembler,
     services::TactSharedServices,
 };
 use crate::{
     ToolSpec,
-    agent::{
-        COMPACT_SUMMARY_HEADROOM_PERCENT, COMPACT_SUMMARY_INSTRUCTIONS, COMPACT_SUMMARY_MAX_TOKENS,
-        COMPACT_SUMMARY_OUTPUT_PERCENT, compact_effort_reserve_tokens, compact_summary_effort,
-        compact_summary_envelope_ceiling, compact_summary_server_default_effort,
-        effort_after_provider_fold, next_compaction_reserve,
-    },
     compact::{
         CompactState, CompactTrigger, approx_text_tokens, build_compacted_history,
         collect_user_messages, compact_rebuild_headroom_tokens, estimate_context_tokens,
@@ -47,12 +39,115 @@ use crate::{
     },
     config::AgentSettings,
     consts::TactPath,
-    hook::{Hook, HookControl, PostCompactFn, PreCompactFn, SessionStartSource},
+    hook::{Hook, HookControl, PostCompactFn, PreCompactFn},
     recovery::{
         FailureKind, MAX_COMPACT_SUMMARY_ATTEMPTS, MAX_COMPACT_SUMMARY_RETRY_ATTEMPTS,
         backoff_delay, classify_model_error, continuation_message, error_summary,
     },
 };
+
+pub(crate) const COMPACT_SUMMARY_MAX_TOKENS: u32 = 2_000;
+pub(crate) const COMPACT_SUMMARY_OUTPUT_PERCENT: usize = 20;
+pub(crate) const COMPACT_SUMMARY_HEADROOM_PERCENT: usize = 10;
+pub(crate) const COMPACT_SUMMARY_INSTRUCTIONS: &str = "Summarize this coding-agent conversation so another agent can continue the work.\n\
+The conversation appears below as a JSON array of messages; tool results and attachments may be elided or truncated. Ground the summary only in that content and do not invent details.\n\
+Preserve:\n\
+1. The current goal and what has been accomplished\n\
+2. Important findings, decisions, and architectural insights\n\
+3. Files read or changed, with key code structures (types, signatures, APIs)\n\
+4. Remaining work and next steps\n\
+5. User constraints and preferences\n\
+6. Any errors encountered and their causes\n\
+Output a compact, structured handoff. Keep exact file paths, function names, type signatures, commands, and error text when they matter for continuing; never paraphrase identifiers.";
+
+/// The effort a provider reasons at **by server default** when the request
+/// omits `reasoning_effort`.
+pub(crate) fn compact_summary_server_default_effort(
+    provider_kind: &ProviderKind,
+) -> Option<OpenAiReasoningEffort> {
+    match provider_kind {
+        ProviderKind::DeepSeek | ProviderKind::Kimi => Some(OpenAiReasoningEffort::High),
+        _ => None,
+    }
+}
+
+/// Ceiling for the summarizer's wire `max_tokens` on a given window.
+pub(crate) fn compact_summary_envelope_ceiling(model_context_window: usize) -> u32 {
+    if model_context_window == 0 {
+        return u32::MAX;
+    }
+    let headroom = model_context_window
+        .saturating_mul(COMPACT_SUMMARY_HEADROOM_PERCENT)
+        .div_ceil(100);
+    u32::try_from(
+        model_context_window
+            .saturating_sub(headroom)
+            .saturating_sub(approx_text_tokens(COMPACT_SUMMARY_INSTRUCTIONS)),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The effort a provider really runs at when it is handed `effort`.
+pub(crate) fn effort_after_provider_fold(
+    provider_kind: &ProviderKind,
+    effort: OpenAiReasoningEffort,
+) -> OpenAiReasoningEffort {
+    match provider_kind {
+        ProviderKind::DeepSeek => match effort {
+            OpenAiReasoningEffort::Minimal => OpenAiReasoningEffort::Low,
+            OpenAiReasoningEffort::Medium | OpenAiReasoningEffort::Xhigh => {
+                OpenAiReasoningEffort::High
+            }
+            other => other,
+        },
+        _ => effort,
+    }
+}
+
+/// Initial reasoning reserve, in tokens, for an explicit effort tier.
+pub(crate) fn compact_effort_reserve_tokens(effort: OpenAiReasoningEffort) -> u32 {
+    match effort {
+        OpenAiReasoningEffort::None => 0,
+        OpenAiReasoningEffort::Minimal | OpenAiReasoningEffort::Low => 2_000,
+        OpenAiReasoningEffort::Medium => 4_000,
+        OpenAiReasoningEffort::High => 8_000,
+        OpenAiReasoningEffort::Xhigh | OpenAiReasoningEffort::Max => 16_000,
+    }
+}
+
+/// Reasoning effort for a compaction-summary ladder stage.
+pub(crate) fn compact_summary_effort(
+    provider_kind: &ProviderKind,
+    session_effort: Option<OpenAiReasoningEffort>,
+    stage: u32,
+) -> Option<OpenAiReasoningEffort> {
+    if stage == 0 {
+        return session_effort;
+    }
+    match provider_kind {
+        ProviderKind::DeepSeek | ProviderKind::Kimi => Some(OpenAiReasoningEffort::Low),
+        ProviderKind::OpenAi => session_effort.map(|_| OpenAiReasoningEffort::None),
+        ProviderKind::Anthropic | ProviderKind::Custom(_) => None,
+    }
+}
+
+/// Next reasoning reserve for an adaptive compaction attempt.
+pub(crate) fn next_compaction_reserve(
+    effort_implied: u32,
+    text_budget: u32,
+    prev_reserve: u32,
+    observed_think: usize,
+) -> u32 {
+    let floor = prev_reserve.max(effort_implied).max(text_budget / 4);
+    let cap = floor.saturating_mul(2);
+    let observed = u32::try_from(observed_think).unwrap_or(u32::MAX);
+    let target = if observed == 0 {
+        floor.saturating_mul(2)
+    } else {
+        observed.saturating_add(observed / 4)
+    };
+    target.clamp(floor, cap)
+}
 
 /// How many recent tool results survive micro compaction intact; every older
 /// result longer than [`MICRO_COMPACT_STUB_CHARS`] is replaced with
@@ -172,8 +267,7 @@ pub(crate) struct TactCompactor {
     tool_specs: Vec<ToolSpec>,
     provider_kind: ProviderKind,
     native_compaction: bool,
-    session_start_pending: Arc<AtomicBool>,
-    session_start_source: Arc<Mutex<SessionStartSource>>,
+    session_start: Arc<SessionStartState>,
     compact_state: Mutex<CompactState>,
     pre_compact_hooks: Vec<Arc<dyn PreCompactFn>>,
     post_compact_hooks: Vec<Arc<dyn PostCompactFn>>,
@@ -192,8 +286,7 @@ impl TactCompactor {
         tool_specs: Vec<ToolSpec>,
         provider_kind: ProviderKind,
         native_compaction: bool,
-        session_start_pending: bool,
-        session_start_source: SessionStartSource,
+        session_start: Arc<SessionStartState>,
         compact_state: CompactState,
         hooks: &[Hook],
     ) -> Self {
@@ -208,28 +301,12 @@ impl TactCompactor {
             tool_specs,
             provider_kind,
             native_compaction,
-            session_start_pending: Arc::new(AtomicBool::new(session_start_pending)),
-            session_start_source: Arc::new(Mutex::new(session_start_source)),
+            session_start,
             compact_state: Mutex::new(compact_state),
             pre_compact_hooks,
             post_compact_hooks,
             pending_commit: Mutex::new(None),
         }
-    }
-
-    pub(crate) fn session_start_pending(&self) -> bool {
-        self.session_start_pending.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn take_session_start_pending(&self) -> bool {
-        self.session_start_pending.swap(false, Ordering::AcqRel)
-    }
-
-    pub(crate) fn session_start_source(&self) -> SessionStartSource {
-        *self
-            .session_start_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn compact_state(&self) -> CompactState {
@@ -383,7 +460,7 @@ impl TactCompactor {
     }
 
     fn activation_view<'a>(&'a self, state: &'a ContextView<'_>) -> TactActivationView<'a> {
-        TactActivationView::new_with_agent_messages(
+        TactActivationView::new(
             self.services.as_ref(),
             Some(state.transcript),
             SessionIdentity {
@@ -392,7 +469,7 @@ impl TactCompactor {
             self.model.clone(),
             state.total_turns,
             state.remaining_turns,
-            self.session_start_source(),
+            self.session_start.source(),
         )
     }
 
@@ -914,11 +991,7 @@ impl TactCompactor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.compactions = stats.compactions.saturating_add(1);
         }
-        self.session_start_pending.store(true, Ordering::Release);
-        *self
-            .session_start_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionStartSource::Compact;
+        self.session_start.mark_compact_requeue();
     }
 }
 
@@ -942,18 +1015,6 @@ impl Compactor for TactCompactor {
         TactCompactor::commit_pending(self, state, request).await
     }
 
-    fn session_start_pending(&self) -> bool {
-        TactCompactor::session_start_pending(self)
-    }
-
-    fn take_session_start_pending(&self) -> bool {
-        TactCompactor::take_session_start_pending(self)
-    }
-
-    fn session_start_source(&self) -> SessionStartSource {
-        TactCompactor::session_start_source(self)
-    }
-
     fn micro_compaction_enabled(&self) -> bool {
         TactCompactor::micro_compaction_enabled(self)
     }
@@ -975,12 +1036,6 @@ pub(crate) trait Compactor: Send + Sync {
         state: &ContextView<'_>,
         request: &CompactionRequest,
     ) -> Result<(), ContextError>;
-
-    fn session_start_pending(&self) -> bool;
-
-    fn take_session_start_pending(&self) -> bool;
-
-    fn session_start_source(&self) -> SessionStartSource;
 
     fn micro_compaction_enabled(&self) -> bool;
 }

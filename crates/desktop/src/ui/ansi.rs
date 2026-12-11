@@ -271,7 +271,9 @@ pub fn element(id: &'static str, lines: &[AnsiLine], dark: bool) -> AnyElement {
             if text.is_empty() {
                 continue;
             }
-            let mut run = div().font_family("Lilex").text_size(px(11.5));
+            let mut run = div()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(11.5));
             let ink = span.style.fg.map(Rgb::hex).unwrap_or(default_ink);
             run = run.text_color(gpui::rgb(ink));
             if let Some(background) = span.style.bg {

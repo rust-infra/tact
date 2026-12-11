@@ -54,7 +54,11 @@ async fn the_desktop_backend_opens_a_session_against_the_real_agent() {
 
     let started = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        tact_desktop_core::acp_host::session_id_for_test(&config, project.path()),
+        tact_desktop_core::acp_client::session_id_for_test(
+            tact_desktop_core::acp_client::AcpTransport::Subprocess,
+            &config,
+            project.path(),
+        ),
     )
     .await;
 

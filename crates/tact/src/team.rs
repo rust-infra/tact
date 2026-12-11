@@ -17,11 +17,76 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::team_store::{SqliteTeamStore, TeamStore};
 
+/// The persisted lifecycle state of a teammate.
+///
+/// Spawning is the only transition implemented today, so `Idle` is the only
+/// state. Making it an enum keeps the `teammates.status` column from accepting
+/// arbitrary strings and leaves a home for future states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeammateStatus {
+    Idle,
+}
+
+impl TeammateStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+        }
+    }
+}
+
+impl std::str::FromStr for TeammateStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "idle" => Ok(Self::Idle),
+            other => anyhow::bail!("unknown teammate status {other:?}"),
+        }
+    }
+}
+
+/// The closed set of inbox message kinds written by the team tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxMessageKind {
+    Message,
+    PlanApproval,
+    ShutdownRequest,
+    ShutdownResponse,
+}
+
+impl InboxMessageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::PlanApproval => "plan_approval",
+            Self::ShutdownRequest => "shutdown_request",
+            Self::ShutdownResponse => "shutdown_response",
+        }
+    }
+}
+
+impl std::str::FromStr for InboxMessageKind {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "message" => Ok(Self::Message),
+            "plan_approval" => Ok(Self::PlanApproval),
+            "shutdown_request" => Ok(Self::ShutdownRequest),
+            "shutdown_response" => Ok(Self::ShutdownResponse),
+            other => anyhow::bail!("unknown inbox message kind {other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeammateRecord {
     pub name: String,
     pub role: String,
-    pub status: String,
+    pub status: TeammateStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +94,7 @@ pub struct InboxMessage {
     pub from: String,
     pub to: String,
     pub body: String,
-    pub kind: String,
+    pub kind: InboxMessageKind,
     pub created_at: DateTime<Utc>,
 }
 
@@ -63,7 +128,7 @@ impl TeammateManager {
         let record = TeammateRecord {
             name,
             role,
-            status: "idle".to_string(),
+            status: TeammateStatus::Idle,
         };
         serde_json::to_string_pretty(&record).context("failed to serialize teammate")
     }
@@ -76,21 +141,34 @@ impl TeammateManager {
         teammates.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(teammates
             .into_iter()
-            .map(|teammate| format!("{} [{}] {}", teammate.name, teammate.role, teammate.status))
+            .map(|teammate| {
+                format!(
+                    "{} [{}] {}",
+                    teammate.name,
+                    teammate.role,
+                    teammate.status.as_str()
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n"))
     }
 
     pub async fn send_message(&self, from: String, to: String, body: String) -> Result<String> {
-        self.deliver(from, &to, "message", body).await?;
+        self.deliver(from, &to, InboxMessageKind::Message, body)
+            .await?;
         Ok(format!("sent message to {to}"))
     }
 
     pub async fn broadcast(&self, from: String, body: String) -> Result<String> {
         let teammates = self.store.list_teammates().await?;
         for teammate in &teammates {
-            self.deliver(from.clone(), &teammate.name, "message", body.clone())
-                .await?;
+            self.deliver(
+                from.clone(),
+                &teammate.name,
+                InboxMessageKind::Message,
+                body.clone(),
+            )
+            .await?;
         }
         Ok(format!("broadcast to {} teammates", teammates.len()))
     }
@@ -107,20 +185,26 @@ impl TeammateManager {
         &self,
         from: String,
         to: String,
-        kind: String,
+        kind: InboxMessageKind,
         body: String,
     ) -> Result<String> {
-        self.deliver(from, &to, &kind, body).await?;
+        self.deliver(from, &to, kind, body).await?;
         Ok(format!("sent protocol request to {to}"))
     }
 
     /// Builds an inbox message and appends it to the recipient's inbox.
-    async fn deliver(&self, from: String, to: &str, kind: &str, body: String) -> Result<()> {
+    async fn deliver(
+        &self,
+        from: String,
+        to: &str,
+        kind: InboxMessageKind,
+        body: String,
+    ) -> Result<()> {
         let message = InboxMessage {
             from,
             to: to.to_string(),
             body,
-            kind: kind.to_string(),
+            kind,
             created_at: Utc::now(),
         };
         self.store.append_message(to, &message).await
@@ -158,9 +242,31 @@ impl SharedTeammateManager {
         &self,
         from: String,
         to: String,
-        kind: String,
+        kind: InboxMessageKind,
         body: String,
     ) -> Result<String> {
         self.inner.protocol_request(from, to, kind, body).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_enums_keep_their_wire_strings() {
+        assert_eq!(
+            serde_json::to_string(&TeammateStatus::Idle).unwrap(),
+            "\"idle\""
+        );
+        for (kind, wire) in [
+            (InboxMessageKind::Message, "message"),
+            (InboxMessageKind::PlanApproval, "plan_approval"),
+            (InboxMessageKind::ShutdownRequest, "shutdown_request"),
+            (InboxMessageKind::ShutdownResponse, "shutdown_response"),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{wire}\""));
+            assert_eq!(wire.parse::<InboxMessageKind>().unwrap(), kind);
+        }
     }
 }

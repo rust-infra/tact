@@ -1,4 +1,5 @@
-use ratatui::{text::Line, widgets::ScrollbarState};
+use agent_tui_kit::state::SessionEffects;
+use ratatui::widgets::ScrollbarState;
 
 /// What `z` flips: a mixed activity region or a tool-only run.
 ///
@@ -115,8 +116,8 @@ impl App {
                 || agent_tui_kit::state::activity_region::is_folded(
                     &self.tools().blocks,
                     region,
-                    &self.tools().state().folded_regions,
-                    &self.tools().state().unfolded_regions,
+                    &self.tools().folded_regions,
+                    &self.tools().unfolded_regions,
                 )
             {
                 continue;
@@ -142,7 +143,7 @@ impl App {
                 || agent_tui_kit::state::tool_group::is_folded(
                     &self.tools().blocks,
                     run,
-                    self.tools().state(),
+                    self.tools(),
                 )
             {
                 continue;
@@ -158,7 +159,7 @@ impl App {
         if folded > 0 {
             // One generation bump for the whole sweep: the layout caches key on
             // it, and per-fold bumps would only rebuild them repeatedly.
-            self.tools_mut().state_mut().fold_rev = self.tools().state().fold_rev.wrapping_add(1);
+            self.tools_mut().fold_rev = self.tools().fold_rev.wrapping_add(1);
             self.dirty = true;
         }
         folded
@@ -173,7 +174,7 @@ impl App {
     /// turns fuse into one summary. Handing the answer in keeps the rule honest
     /// about what the guarantee rests on.
     pub(crate) fn is_turn_boundary_row(&self, phys: usize) -> bool {
-        self.log_scroll.turn_boundary_rows.contains(&phys)
+        self.log_scroll.projection().is_turn_boundary(phys)
     }
 
     /// Runs of narration rows in the log, or empty when the switch is off.
@@ -191,73 +192,11 @@ impl App {
         // Rows a card owns are blank too, and they are **not** narration:
         // absorbing one would make a run overlap a tool block or a card and the
         // region builder would drop the whole stretch.
-        let owned = self.card_owned_rows();
+        let owned = self.session.card_owned_rows();
 
         agent_tui_kit::state::activity_region::commentary_runs(&self.log.items, |phys| {
             owned.contains(&phys)
         })
-    }
-
-    /// The rows each card owns, as `(first_phys_row, rows)` pairs.
-    ///
-    /// A *card* is a tool block or a thinking card, live or finished. This is
-    /// the one place that knows how many rows each kind occupies: the fold's
-    /// narration scan needs the set (a card's blank rows are not narration) and
-    /// the renderer needs the pairs (to know which rows a card paints). They
-    /// must agree — two copies drifted once and a narration run swallowed a
-    /// card's rows, which made the region builder drop the whole stretch.
-    ///
-    /// Tool blocks first, then thinking cards, in log order within each group.
-    pub(crate) fn card_row_spans(&self) -> Vec<(usize, usize)> {
-        let mut spans = self.tool_row_spans();
-        spans.extend(self.thinking_row_spans());
-        spans
-    }
-
-    /// [`Self::card_row_spans`], tool blocks only.
-    pub(crate) fn tool_row_spans(&self) -> Vec<(usize, usize)> {
-        self.tools()
-            .blocks
-            .iter()
-            .map(|block| (block.phys_idx, block.output.visual_rows(false).max(1)))
-            .chain(
-                self.tools()
-                    .active
-                    .iter()
-                    .map(|active| (active.phys_idx, active.output.visual_rows(false).max(1))),
-            )
-            .collect()
-    }
-
-    /// [`Self::card_row_spans`], thinking cards only.
-    pub(crate) fn thinking_row_spans(&self) -> Vec<(usize, usize)> {
-        let mut spans: Vec<(usize, usize)> = self
-            .thinking()
-            .blocks
-            .iter()
-            .map(|block| {
-                (
-                    block.phys_idx,
-                    crate::render::cells::thinking::COMPLETED_THINKING_ROWS,
-                )
-            })
-            .collect();
-        if let Some(active) = &self.thinking().state().active {
-            spans.push((
-                active.phys_idx,
-                crate::render::cells::thinking::thinking_visual_rows(active.body_line_count()),
-            ));
-        }
-        spans
-    }
-
-    /// The rows a card owns, as a set — [`Self::card_row_spans`] expanded.
-    pub(crate) fn card_owned_rows(&self) -> std::collections::BTreeSet<usize> {
-        let mut owned = std::collections::BTreeSet::new();
-        for (phys, rows) in self.card_row_spans() {
-            owned.extend(phys..phys + rows);
-        }
-        owned
     }
 
     /// Every activity region of this log, with this log's turn boundaries.
@@ -266,9 +205,24 @@ impl App {
     ) -> Vec<agent_tui_kit::state::activity_region::ActivityRegion> {
         let commentary = self.commentary_runs();
         self.tools()
-            .activity_regions(self.thinking().state(), &commentary, |phys| {
+            .activity_regions(self.thinking(), &commentary, |phys| {
                 self.is_turn_boundary_row(phys)
             })
+    }
+
+    /// The whole fold layout, derived in one ordered pass.
+    ///
+    /// Turn boundaries, card spans, narration runs, then the fold table: each
+    /// depends on the one before it. Splitting them across frames is what let a
+    /// turn that had just ended fold as if it were still open.
+    pub(crate) fn log_projection(&self) -> agent_tui_kit::render::projection::LogProjection {
+        agent_tui_kit::render::projection::LogProjection::capture(
+            &self.log.items,
+            &self.tools().blocks,
+            self.thinking(),
+            self.tools(),
+            self.fold_commentary,
+        )
     }
 
     /// The first foldable fold that has any row inside the viewport.
@@ -283,7 +237,7 @@ impl App {
         if regions.is_empty() && runs.is_empty() {
             return None;
         }
-        let (top_logical, bottom_logical) = if self.log_scroll.visual_start.is_empty() {
+        let (top_logical, bottom_logical) = if self.log_scroll.visual_starts().is_empty() {
             (0, usize::MAX)
         } else {
             let top = self.log_scroll.offset as usize;
@@ -383,8 +337,8 @@ impl App {
         let folding = if agent_tui_kit::state::activity_region::is_folded(
             &self.tools().blocks,
             &region,
-            &self.tools().state().folded_regions,
-            &self.tools().state().unfolded_regions,
+            &self.tools().folded_regions,
+            &self.tools().unfolded_regions,
         ) {
             None
         } else {
@@ -432,7 +386,7 @@ impl App {
     /// comparing positions must treat `None` as "say nothing", never as zero.
     fn visual_line_of_phys(&self, phys: usize) -> Option<usize> {
         let logical = self.phys_to_logical_fast(phys)?;
-        self.log_scroll.visual_start.get(logical).copied()
+        self.log_scroll.visual_start_at(logical)
     }
 
     /// Map a logical line number to the physical index in messages.
@@ -440,10 +394,12 @@ impl App {
     /// (meaning it's an incomplete streaming line).
     pub(crate) fn visible_message_index(&self, logical_idx: usize) -> Option<usize> {
         // Prefer the per-frame cache built by render_log_panel (O(1)).
-        if self.log_scroll.visible_indices_ver == self.log.items.len()
-            && self.log_scroll.visible_indices_fold_rev == self.tools().state().fold_rev
-        {
-            return self.log_scroll.visible_indices.get(logical_idx).copied();
+        let generation = agent_tui_kit::state::LogGeneration {
+            items: self.log.items.len(),
+            fold_rev: self.tools().fold_rev,
+        };
+        if self.log_scroll.indices_cache_matches(generation) {
+            return self.log_scroll.visible_index(logical_idx);
         }
         let mut visible_count = 0;
         for idx in 0..self.log.items.len() {
@@ -543,7 +499,7 @@ impl App {
         let phys_idx = self.visible_message_index(logical_idx)?;
         let raw_text = &self.log.items.get(phys_idx)?.raw;
         let wrap_width = self.mouse.area(SurfaceId::Log).width.saturating_sub(2) as usize;
-        let vis_start = self.log_scroll.visual_start.get(logical_idx).copied()?;
+        let vis_start = self.log_scroll.visual_start_at(logical_idx)?;
         let visual_line_in_row = visual_row.saturating_sub(vis_start);
         let indent = self.nested_log_indent(phys_idx) as usize;
         // A task-stats row carries a centering pad inside its line (baked by the
@@ -570,11 +526,102 @@ impl App {
     /// O(1) version: uses the cache mapping built by render_log_panel.
     /// Returns None if the physical index is not visible or cache hasn't been built yet.
     pub(crate) fn phys_to_logical_fast(&self, phys_idx: usize) -> Option<usize> {
-        self.log_scroll
-            .phys_to_logical_cache
-            .get(phys_idx)
-            .copied()
-            .flatten()
+        self.log_scroll.logical_index_for_phys(phys_idx)
+    }
+
+    /// Rebuild the logical ranges every clickable card owns.
+    ///
+    /// This is the one registration pass: the pointer path looks up a target
+    /// here instead of scanning thinking, tool, code, and Mermaid collections
+    /// with four different range conventions.
+    pub(crate) fn build_log_hit_map(&self) -> agent_tui_kit::state::LogHitMap {
+        let mut map = agent_tui_kit::state::LogHitMap::default();
+        if let Some(active) = self.thinking().active.as_ref()
+            && let Some(start) = self.phys_to_logical_fast(active.phys_idx)
+        {
+            map.push(
+                start
+                    ..start
+                        + crate::render::cells::thinking::thinking_visual_rows(
+                            active.body_line_count(),
+                        ),
+                agent_tui_kit::state::LogTarget::Thinking {
+                    block_id: active.block_id.clone(),
+                    phys_idx: active.phys_idx,
+                },
+            );
+        }
+        for block in &self.thinking().blocks {
+            if let Some(start) = self.phys_to_logical_fast(block.phys_idx) {
+                map.push(
+                    start..start + crate::render::cells::thinking::COMPLETED_THINKING_ROWS,
+                    agent_tui_kit::state::LogTarget::Thinking {
+                        block_id: block.block_id.clone(),
+                        phys_idx: block.phys_idx,
+                    },
+                );
+            }
+        }
+
+        let tools = self.tools();
+        for (index, active) in tools.active.iter().enumerate() {
+            if let Some(start) = self.phys_to_logical_fast(active.phys_idx) {
+                let rows = active.output.visual_rows(false);
+                map.push(
+                    start..start + rows,
+                    agent_tui_kit::state::LogTarget::Tool {
+                        index,
+                        phys_idx: active.phys_idx,
+                        logical_start: start,
+                    },
+                );
+            }
+        }
+        for (offset, block) in tools.blocks.iter().enumerate() {
+            if let Some(start) = self.phys_to_logical_fast(block.phys_idx) {
+                let rows = block.output.visual_rows(false);
+                map.push(
+                    start..start + rows,
+                    agent_tui_kit::state::LogTarget::Tool {
+                        index: tools.active.len() + offset,
+                        phys_idx: block.phys_idx,
+                        logical_start: start,
+                    },
+                );
+            }
+        }
+
+        for (index, block) in self.code_blocks.iter().enumerate() {
+            let Some(start) = self.phys_to_logical_fast(block.start_idx) else {
+                continue;
+            };
+            let Some(end) = self.phys_to_logical_fast(block.end_idx) else {
+                continue;
+            };
+            map.push(
+                start..end,
+                agent_tui_kit::state::LogTarget::Code {
+                    index,
+                    block_id: block.block_id.clone(),
+                },
+            );
+        }
+        for (index, block) in self.mermaid_blocks.iter().enumerate() {
+            let Some(start) = self.phys_to_logical_fast(block.start_idx) else {
+                continue;
+            };
+            let Some(end) = self.phys_to_logical_fast(block.end_idx) else {
+                continue;
+            };
+            map.push(
+                start..end,
+                agent_tui_kit::state::LogTarget::Mermaid {
+                    index,
+                    block_id: block.block_id.clone(),
+                },
+            );
+        }
+        map
     }
 
     /// Find the tool block (active or completed) containing a logical log line.
@@ -635,22 +682,31 @@ impl App {
     }
 
     /// Map a visual line number (mouse click row) back to a logical line number.
-    /// Depends on the log_scroll.visual_start prefix array updated each frame
+    /// Depends on the log_scroll.visual_start_cache prefix array updated each frame
     /// by render_log_panel.
     pub(crate) fn logical_from_visual(&self, visual_row: usize) -> usize {
-        if self.log_scroll.visual_start.is_empty() {
+        if self.log_scroll.visual_starts().is_empty() {
             return visual_row;
         }
-        match self.log_scroll.visual_start.binary_search(&visual_row) {
+        match self.log_scroll.visual_starts().binary_search(&visual_row) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         }
     }
 
     /// Total logical line count of the current Log area (fixed messages + incomplete streaming lines).
+    ///
+    /// The visible-index cache is keyed on both the row count **and** the fold
+    /// generation: folding changes how many logical rows exist without changing
+    /// how many physical rows there are, so a count alone would report the
+    /// pre-fold total for one frame after every toggle.
     pub(crate) fn total_log_lines(&self) -> usize {
-        let visible_count = if self.log_scroll.visible_indices_ver == self.log.items.len() {
-            self.log_scroll.visible_indices.len()
+        let generation = agent_tui_kit::state::LogGeneration {
+            items: self.log.items.len(),
+            fold_rev: self.tools().fold_rev,
+        };
+        let visible_count = if self.log_scroll.indices_cache_matches(generation) {
+            self.log_scroll.visible_len()
         } else {
             (0..self.log.items.len())
                 .filter(|&idx| self.is_message_visible(idx))
@@ -791,18 +847,22 @@ impl App {
             crate::render::cells::thinking::thinking_visual_rows(active.body_line_count());
         if active.is_blank() {
             let start = active.phys_idx;
-            let end = start.saturating_add(old_rows);
-            if start < self.log.items.len() && end <= self.log.items.len() {
-                self.drain_msgs(start..end);
-                self.shift_phys_indices_from(end, -(old_rows as isize));
-                // A card that never received content also never earns the gap
-                // it opened with; leaving the gap behind would put a blank line
-                // in the middle of whatever surrounds it.
-                if active.preceded_by_gap && start > 0 {
-                    self.drain_msgs(start - 1..start);
-                    self.shift_phys_indices_from(start, -1);
-                }
-            }
+            let preceded_by_gap = active.preceded_by_gap;
+            let mut effects = SessionEffects::default();
+            self.session
+                .remove_rows(&mut self.log, start, old_rows, &mut effects);
+            // A card that never received content also never earns the gap it
+            // opened with; leaving the gap behind would put a blank line in
+            // the middle of whatever surrounds it.
+            let gap_removed = if preceded_by_gap && start > 0 && self.log.items.len() > start - 1 {
+                self.log.drain_msgs(start - 1..start);
+                effects.shift(start, -1);
+                true
+            } else {
+                false
+            };
+            let _ = gap_removed;
+            self.apply_session_effects(effects, false);
             return;
         }
 
@@ -815,7 +875,15 @@ impl App {
             .to_string();
         let (cached_markdown, _) = render_markdown_tui(&active.content, &self.theme);
         let new_rows = crate::render::cells::thinking::COMPLETED_THINKING_ROWS;
-        self.resize_thinking_placeholder_rows(active.phys_idx, old_rows, new_rows);
+        let mut effects = SessionEffects::default();
+        self.session.resize_thinking_rows(
+            &mut self.log,
+            active.phys_idx,
+            old_rows,
+            new_rows,
+            &mut effects,
+        );
+        self.apply_session_effects(effects, false);
         let elapsed = active.started_at.elapsed();
         let span = agent_tui_kit::state::ToolSpan {
             started_at: active.started_at,
@@ -843,7 +911,7 @@ impl App {
             return;
         }
         let gap = self.ensure_gap_before_thinking();
-        let phys_idx = self.push_thinking_placeholder_rows(1);
+        let phys_idx = self.session.allocate_thinking_rows(&mut self.log, 1);
         let mut active = ActiveThinkingBlock::new(phys_idx, std::time::Instant::now());
         active.preceded_by_gap = gap;
         self.thinking_mut().active = Some(active);
@@ -864,7 +932,15 @@ impl App {
             None
         };
         if let Some((phys_idx, old_rows, new_rows)) = resize {
-            self.resize_thinking_placeholder_rows(phys_idx, old_rows, new_rows);
+            let mut effects = SessionEffects::default();
+            self.session.resize_thinking_rows(
+                &mut self.log,
+                phys_idx,
+                old_rows,
+                new_rows,
+                &mut effects,
+            );
+            self.apply_session_effects(effects, false);
             self.refresh_thinking_log_scroll();
         }
     }
@@ -876,90 +952,9 @@ impl App {
         }
     }
 
-    fn last_visible_phys_idx(&self) -> Option<usize> {
-        (0..self.log.items.len())
-            .rev()
-            .find(|&idx| self.is_message_visible(idx))
-    }
-
-    fn phys_idx_in_tool_block(&self, phys: usize) -> bool {
-        // An active card that the shell has not backfilled yet carries
-        // `phys_idx: 0` (see `ToolEvent::Started`). Treating that as "the card
-        // owns row 0 and everything below it" made `ensure_gap_before_tools`
-        // believe the row it was looking at was already inside a card, so it
-        // skipped the gap and the folded summary landed flush against the
-        // user's prompt. A card is only placed once the shell has told it
-        // where it goes.
-        let placed = |phys_idx: usize| self.placement_is_known(phys_idx);
-        self.tools().active.iter().any(|active| {
-            placed(active.phys_idx)
-                && phys >= active.phys_idx
-                && phys <= active.phys_idx + active.output.message_placeholder_rows()
-        }) || self.tools().blocks.iter().any(|block| {
-            phys >= block.phys_idx
-                && phys <= block.phys_idx + block.output.message_placeholder_rows()
-        })
-    }
-
-    /// Whether `phys_idx` was written by the shell rather than left at the
-    /// zero initialiser.
-    ///
-    /// `0` is both the unset marker and a legitimate row, so the two are told
-    /// apart by the log: the very first item is never a tool card (the log
-    /// opens with the session banner), so a card claiming row 0 while the log
-    /// has any item at all has not been placed.
-    fn placement_is_known(&self, phys_idx: usize) -> bool {
-        phys_idx != 0 || self.log.items.is_empty()
-    }
-
-    /// Whether `phys` is one of the rows a thinking card draws.
-    fn phys_idx_in_thinking_card(&self, phys: usize) -> bool {
-        let rows_for =
-            |body_lines: usize| crate::render::cells::thinking::thinking_visual_rows(body_lines);
-        if let Some(active) = self.thinking().active.as_ref()
-            && phys >= active.phys_idx
-            && phys < active.phys_idx + rows_for(active.body_line_count())
-        {
-            return true;
-        }
-        self.thinking().blocks.iter().any(|block| {
-            phys >= block.phys_idx
-                && phys < block.phys_idx + crate::render::cells::thinking::COMPLETED_THINKING_ROWS
-        })
-    }
-
-    /// Whether `phys` is a row some card paints, rather than a plain text row.
-    ///
-    /// Cards sit on placeholder rows whose `raw` text is empty, exactly like
-    /// the blank line that separates two blocks. So "the last row is blank"
-    /// cannot tell the two apart, and the spacing rules have to ask this
-    /// instead — otherwise the blank line after a card reads as "already
-    /// spaced" and the next block butts against the card.
-    ///
-    /// It also answers "is the previous row part of the card run", which is
-    /// what keeps cards and tool blocks stacked without gaps between them.
-    fn phys_idx_owned_by_card(&self, phys: usize) -> bool {
-        self.phys_idx_in_tool_block(phys) || self.phys_idx_in_thinking_card(phys)
-    }
-
-    /// Whether `phys` is the blank line between two blocks.
-    fn phys_idx_is_separator(&self, phys: usize) -> bool {
-        self.log
-            .items
-            .get(phys)
-            .is_some_and(|item| item.raw.is_empty())
-            && !self.phys_idx_owned_by_card(phys)
-    }
-
     /// Blank line before assistant stream content when it follows a tool card.
     pub(crate) fn ensure_gap_after_tools(&mut self) {
-        let Some(phys) = self.last_visible_phys_idx() else {
-            return;
-        };
-        if !self.phys_idx_in_tool_block(phys) {
-            return;
-        }
-        self.append_blank(LogItemKind::AssistantMarkdown);
+        self.session.ensure_gap_after_tools(&mut self.log);
     }
 
     /// Blank line before assistant stream content when it follows a thinking
@@ -968,60 +963,12 @@ impl App {
     /// The card no longer has a border or a blank row of its own, so nothing
     /// else separates its last reasoning line from the reply that answers it.
     pub(crate) fn ensure_gap_after_thinking(&mut self) {
-        let Some(phys) = self.last_visible_phys_idx() else {
-            return;
-        };
-        if !self.phys_idx_in_thinking_card(phys) {
-            return;
-        }
-        self.append_blank(LogItemKind::AssistantMarkdown);
-    }
-
-    /// Blank line before a system message when it follows a card.
-    ///
-    /// A system message is appended straight to the log and runs none of the
-    /// streaming path's gap checks, so without this a note lands flush against
-    /// the card's status row. The rule is the same one the reply path uses: a
-    /// card's status row is a block of its own, and ordinary content under it
-    /// stays one blank row away.
-    pub(crate) fn ensure_gap_before_system_message(&mut self) {
-        let Some(phys) = self.last_visible_phys_idx() else {
-            return;
-        };
-        if !self.phys_idx_owned_by_card(phys) || self.phys_idx_is_separator(phys) {
-            return;
-        }
-        self.append_blank(LogItemKind::AssistantMarkdown);
+        self.session.ensure_gap_after_thinking(&mut self.log);
     }
 
     /// Blank line before assistant stream content when it follows a user message.
     pub(crate) fn ensure_gap_after_user_message(&mut self) {
-        let Some(phys) = self.last_visible_phys_idx() else {
-            return;
-        };
-        if self
-            .log
-            .items
-            .get(phys)
-            .is_some_and(|item| item.kind.is_user())
-        {
-            self.append_blank(LogItemKind::AssistantMarkdown);
-        }
-    }
-
-    /// Blank line before a tool block when it follows ordinary content.
-    ///
-    /// Nothing is inserted when the block above is already a card or another
-    /// tool block: tool blocks and thinking cards stack directly, so a run of
-    /// work reads as one continuous region rather than as a table of gaps.
-    pub(crate) fn ensure_gap_before_tools(&mut self) {
-        let Some(phys) = self.last_visible_phys_idx() else {
-            return;
-        };
-        if self.phys_idx_owned_by_card(phys) || self.phys_idx_is_separator(phys) {
-            return;
-        }
-        self.append_blank(LogItemKind::SystemTool);
+        self.session.ensure_gap_after_user_message(&mut self.log);
     }
 
     /// Blank line before a thinking card when it follows ordinary content.
@@ -1034,14 +981,7 @@ impl App {
     /// Returns whether it inserted the gap, so the card can remove it again if
     /// the card itself turns out to be empty.
     pub(crate) fn ensure_gap_before_thinking(&mut self) -> bool {
-        let Some(phys) = self.last_visible_phys_idx() else {
-            return false;
-        };
-        if self.phys_idx_owned_by_card(phys) || self.phys_idx_is_separator(phys) {
-            return false;
-        }
-        self.append_blank(LogItemKind::Thinking);
-        true
+        self.session.ensure_gap_before_thinking(&mut self.log)
     }
 
     /// Flush residual content from the streaming buffer into the message list.
@@ -1171,121 +1111,12 @@ impl App {
         }
     }
 
-    pub(crate) fn push_tool_placeholder_rows(&mut self, rows: usize) -> usize {
-        self.ensure_gap_before_tools();
-
-        self.log
-            .push_placeholder_rows(LogItemKind::SystemTool, rows)
-    }
-
-    pub(crate) fn push_thinking_placeholder_rows(&mut self, body_lines: usize) -> usize {
-        self.log.push_placeholder_rows(
-            LogItemKind::Thinking,
-            crate::render::cells::thinking::thinking_visual_rows(body_lines),
-        )
-    }
-
-    pub(crate) fn resize_thinking_placeholder_rows(
-        &mut self,
-        phys_idx: usize,
-        old_rows: usize,
-        new_rows: usize,
-    ) {
-        if new_rows > old_rows {
-            let insert_at = phys_idx + old_rows;
-            for _ in 0..(new_rows - old_rows) {
-                self.insert_msg(
-                    insert_at,
-                    Line::from(""),
-                    String::new(),
-                    LogItemKind::Thinking,
-                );
-            }
-            self.shift_phys_indices_from(insert_at, (new_rows - old_rows) as isize);
-        } else if new_rows < old_rows {
-            self.drain_msgs(phys_idx + new_rows..phys_idx + old_rows);
-            self.shift_phys_indices_from(phys_idx + new_rows, -((old_rows - new_rows) as isize));
-        }
-    }
-
     pub(crate) fn refresh_thinking_log_scroll(&mut self) {
         self.log_scroll.state = ScrollbarState::new(self.total_log_lines().saturating_sub(1));
         // A thinking block growing above the viewport moves the tail, but adds
         // nothing at the end: re-pin a following reader, never badge one who
         // scrolled away.
         self.keep_log_tail_pinned();
-    }
-
-    pub(crate) fn shift_phys_indices_from(&mut self, at: usize, delta: isize) {
-        if delta == 0 {
-            return;
-        }
-        let adjust = |idx: &mut usize| {
-            if *idx >= at {
-                *idx = (*idx as isize + delta).max(0) as usize;
-            }
-        };
-        for block in &mut self.tools_mut().blocks {
-            adjust(&mut block.phys_idx);
-        }
-        for active in &mut self.tools_mut().active {
-            adjust(&mut active.phys_idx);
-        }
-        for block in &mut self.code_blocks {
-            if block.start_idx >= at {
-                block.start_idx = (block.start_idx as isize + delta).max(0) as usize;
-                block.end_idx = (block.end_idx as isize + delta).max(0) as usize;
-            }
-        }
-        for block in &mut self.mermaid_blocks {
-            if block.start_idx >= at {
-                block.start_idx = (block.start_idx as isize + delta).max(0) as usize;
-                block.end_idx = (block.end_idx as isize + delta).max(0) as usize;
-            }
-        }
-        for block in &mut self.thinking_mut().blocks {
-            if block.phys_idx >= at {
-                block.phys_idx = (block.phys_idx as isize + delta).max(0) as usize;
-            }
-        }
-        if let Some(active) = self.thinking_mut().active.as_mut()
-            && active.phys_idx >= at
-        {
-            active.phys_idx = (active.phys_idx as isize + delta).max(0) as usize;
-        }
-        if let Some(ref mut idx) = self.loading_idx
-            && *idx >= at
-        {
-            *idx = (*idx as isize + delta).max(0) as usize;
-        }
-        if let Some(ref mut start) = self.stream_mut().code_block_start_idx
-            && *start >= at
-        {
-            *start = (*start as isize + delta).max(0) as usize;
-        }
-    }
-
-    pub(crate) fn resize_tool_placeholder_rows(
-        &mut self,
-        phys_idx: usize,
-        old_rows: usize,
-        new_rows: usize,
-    ) {
-        if new_rows > old_rows {
-            let insert_at = phys_idx + old_rows;
-            for _ in 0..(new_rows - old_rows) {
-                self.insert_msg(
-                    insert_at,
-                    Line::from(""),
-                    String::new(),
-                    LogItemKind::SystemTool,
-                );
-            }
-            self.shift_phys_indices_from(insert_at, (new_rows - old_rows) as isize);
-        } else if new_rows < old_rows {
-            self.drain_msgs(phys_idx + new_rows..phys_idx + old_rows);
-            self.shift_phys_indices_from(phys_idx + new_rows, -((old_rows - new_rows) as isize));
-        }
     }
 
     pub(crate) fn refresh_tool_log_scroll(&mut self) {

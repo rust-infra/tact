@@ -326,7 +326,7 @@ impl ThinkingCell {
     /// The `⏷` in the header's gutter as a screen rect, for the same
     /// `(area, skip_lines)` the renderer draws the cell with.
     ///
-    /// Deliberately the **glyph only**, unlike `ToolCell::run_toggle_rect`, which
+    /// Deliberately the **glyph only**, unlike `ToolCell::run_toggle_hit`, which
     /// claims the whole title row: a card's title row is also where a drag
     /// starts a card selection, and a full-width fold target would swallow it —
     /// a click meant to select would fold the region instead. The glyph is the

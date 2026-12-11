@@ -69,11 +69,14 @@ impl SqliteTeamStore {
 }
 
 fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<InboxMessage> {
+    let kind: String = row.try_get("kind")?;
     Ok(InboxMessage {
         from: row.try_get("from_name")?,
         to: row.try_get("to_name")?,
         body: row.try_get("body")?,
-        kind: row.try_get("kind")?,
+        kind: kind
+            .parse()
+            .with_context(|| format!("invalid inbox message kind {kind:?}"))?,
         created_at: from_millis(row.try_get("created_at")?),
     })
 }
@@ -105,7 +108,10 @@ impl TeamStore for SqliteTeamStore {
                 Ok(TeammateRecord {
                     name: row.try_get("name")?,
                     role: row.try_get("role")?,
-                    status: row.try_get("status")?,
+                    status: row
+                        .try_get::<String, _>("status")?
+                        .parse()
+                        .context("invalid teammate status")?,
                 })
             })
             .collect()
@@ -120,7 +126,7 @@ impl TeamStore for SqliteTeamStore {
         .bind(&message.from)
         .bind(&message.to)
         .bind(&message.body)
-        .bind(&message.kind)
+        .bind(message.kind.as_str())
         .bind(message.created_at.timestamp_millis())
         .execute(&*self.pool)
         .await
@@ -143,6 +149,7 @@ impl TeamStore for SqliteTeamStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::team::{InboxMessageKind, TeammateStatus};
     use chrono::Utc;
 
     fn temp_db(name: &str) -> std::path::PathBuf {
@@ -154,7 +161,7 @@ mod tests {
             from: "lead".to_string(),
             to: "alice".to_string(),
             body: body.to_string(),
-            kind: "message".to_string(),
+            kind: InboxMessageKind::Message,
             created_at: Utc::now(),
         }
     }
@@ -171,7 +178,7 @@ mod tests {
         assert_eq!(teammates.len(), 1);
         assert_eq!(teammates[0].name, "alice");
         assert_eq!(teammates[0].role, "reviewer");
-        assert_eq!(teammates[0].status, "idle");
+        assert_eq!(teammates[0].status, TeammateStatus::Idle);
     }
 
     #[tokio::test]
@@ -211,7 +218,7 @@ mod tests {
         assert_eq!(inbox[0].body, "first");
         assert_eq!(inbox[1].body, "second");
         assert_eq!(inbox[0].from, "lead");
-        assert_eq!(inbox[0].kind, "message");
+        assert_eq!(inbox[0].kind, InboxMessageKind::Message);
         assert_eq!(inbox[0].to, "alice");
 
         // Unknown owner reads empty.

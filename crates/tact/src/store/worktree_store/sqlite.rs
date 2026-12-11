@@ -70,12 +70,15 @@ impl SqliteWorktreeStore {
 }
 
 fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<WorktreeRecord> {
+    let status: String = row.try_get("status")?;
     Ok(WorktreeRecord {
         name: row.try_get("name")?,
         path: row.try_get("path")?,
         branch: row.try_get("branch")?,
         task_id: row.try_get("task_id")?,
-        status: row.try_get("status")?,
+        status: status
+            .parse()
+            .with_context(|| format!("invalid worktree status {status:?}"))?,
     })
 }
 
@@ -90,7 +93,7 @@ impl WorktreeStore for SqliteWorktreeStore {
         .bind(&record.path)
         .bind(&record.branch)
         .bind(record.task_id.map(|id| id as i64))
-        .bind(&record.status)
+        .bind(record.status.as_str())
         .bind(session_id)
         .bind(now_millis())
         .execute(&*self.pool)
@@ -152,6 +155,7 @@ impl WorktreeStore for SqliteWorktreeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worktree::WorktreeStatus;
 
     fn temp_db(name: &str) -> std::path::PathBuf {
         crate::store::test_support::temp_db("tact-wtstore-test", name)
@@ -163,7 +167,7 @@ mod tests {
             path: format!("/tmp/{name}"),
             branch: format!("wt/{name}"),
             task_id,
-            status: "active".to_string(),
+            status: WorktreeStatus::Active,
         }
     }
 

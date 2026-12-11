@@ -176,32 +176,25 @@ impl MockShell {
         self.log_scroll.height = height;
         let max_width = area.width.saturating_sub(2).max(1) as usize;
 
-        // Phase 0: visible indices.
-        let stale = self.log_scroll.visible_indices_ver != self.log.items.len();
-        if stale {
-            self.log_scroll.visible_indices.clear();
-            self.log_scroll.phys_to_logical_cache.clear();
-            self.log_scroll
-                .phys_to_logical_cache
-                .resize(self.log.items.len(), None);
-            for phys in 0..self.log.items.len() {
-                self.log_scroll.visible_indices.push(phys);
-                self.log_scroll.phys_to_logical_cache[phys] = Some(phys);
-            }
-            self.log_scroll.visible_indices_ver = self.log.items.len();
-        }
+        let generation = agent_tui_kit::state::LogGeneration {
+            items: self.log.items.len(),
+            fold_rev: self.log_scroll.projection().rev,
+        };
+        self.log_scroll
+            .rebuild_visible_indices(generation, self.log.items.len(), |_| false);
 
         // Phase 1: logical → visual wrap cache.
-        let cache_valid = self.log_scroll.visual_cache_ver == self.log.items.len()
-            && self.log_scroll.visual_cache_width == max_width as u16
-            && self.log_scroll.visual_cache_theme == self.theme.name;
-        if !cache_valid {
-            self.log_scroll.visual_cache.clear();
-            self.log_scroll.visual_start_cache.clear();
-            self.log_scroll.visual_start_cache.push(0);
-            for logical_i in 0..self.log_scroll.visible_indices.len() {
-                let line = match self.log_scroll.visible_indices.get(logical_i) {
-                    Some(&phys) => {
+        let cache_key = agent_tui_kit::state::VisualCacheKey {
+            generation,
+            width: max_width as u16,
+            theme: self.theme.name,
+        };
+        if !self.log_scroll.visual_cache_matches(cache_key) {
+            let mut visual_cache = Vec::new();
+            let mut visual_start_cache = vec![0];
+            for logical_i in 0..self.log_scroll.visible_len() {
+                let line = match self.log_scroll.visible_index(logical_i) {
+                    Some(phys) => {
                         let item = &self.log.items[phys];
                         if item.line.spans.is_empty() {
                             Line::default()
@@ -211,19 +204,15 @@ impl MockShell {
                     }
                     None => Line::default(),
                 };
-                let wrapped = wrap_line(&line, max_width);
-                self.log_scroll.visual_cache.extend(wrapped);
-                self.log_scroll
-                    .visual_start_cache
-                    .push(self.log_scroll.visual_cache.len());
+                visual_cache.extend(wrap_line(&line, max_width));
+                visual_start_cache.push(visual_cache.len());
             }
-            self.log_scroll.visual_cache_width = max_width as u16;
-            self.log_scroll.visual_cache_ver = self.log.items.len();
-            self.log_scroll.visual_cache_theme = self.theme.name;
+            self.log_scroll
+                .set_visual_layout(cache_key, visual_cache, visual_start_cache);
         }
 
         // Phase 2: clamp to bottom.
-        let total_visual = *self.log_scroll.visual_start_cache.last().unwrap_or(&0);
+        let total_visual = *self.log_scroll.visual_starts().last().unwrap_or(&0);
         let max_visual_scroll = total_visual.saturating_sub(self.log_scroll.height as usize);
         if self.log_scroll.visual_top == usize::MAX {
             self.log_scroll.visual_top = max_visual_scroll;
@@ -259,9 +248,7 @@ impl MockShell {
                     mermaid_blocks: &[],
                     tools: &self.tools,
                     thinking: &self.thinking,
-                    turn_boundary_rows: &self.log_scroll.turn_boundary_rows,
-                    commentary_runs: &[],
-                    runs_covered_by_region: &std::collections::BTreeSet::new(),
+                    projection: self.log_scroll.projection(),
                     stream: &self.stream,
                     mouse: &MouseState::default(),
                     skills_data: &[],

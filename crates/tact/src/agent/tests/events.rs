@@ -41,7 +41,7 @@ fn with_ui_channel_syncs_tool_context_events() {
     )
     .with_ui_channel(tx);
 
-    assert!(agent.runtime.events.has_ui());
+    assert!(agent.events().has_ui());
     assert!(agent.tool_context.events.has_ui());
 }
 
@@ -70,7 +70,7 @@ fn an_observer_receives_events_and_cannot_answer_prompts() {
         "the observer sees every event"
     );
     assert!(
-        !agent.runtime.events.has_ui(),
+        !agent.events().has_ui(),
         "an observer is not an answering frontend"
     );
     assert!(

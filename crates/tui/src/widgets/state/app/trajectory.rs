@@ -10,36 +10,21 @@ use agent_tui_kit::{
     state::trajectory::TrajectoryLog,
 };
 
-use super::super::{App, InputMode, SurfaceId};
+use super::super::{App, MainSurface, SurfaceId};
 
 impl App {
     /// Open the page, taking the main area and the keyboard.
     pub(crate) fn open_trajectory_page(&mut self) {
-        self.show_trajectory = true;
-        // One page at a time: these all return early from `render_main_area`,
-        // so leaving another set would decide the surface by ordering.
-        self.show_help = false;
-        self.show_history = false;
-        self.show_subagent_view = false;
+        // One page at a time: `set_main_surface` closes whatever it replaces,
+        // which is why no counterpart flag has to be cleared here.
+        self.set_main_surface(MainSurface::Trajectory);
         self.trajectory_page.filter_editing = false;
-        // The page's `j`/`k`/`g`/`G` are dispatched by the Normal-mode handler,
-        // and a session starts in Insert where those letters type into the
-        // input box instead.
-        self.input_mode = InputMode::Normal;
         self.select_latest_trajectory_record();
-        self.dirty = true;
     }
 
     /// Close the page and hand the keyboard back.
     pub(crate) fn close_trajectory_page(&mut self) {
-        self.show_trajectory = false;
-        self.trajectory_page.filter_editing = false;
-        self.input_mode = InputMode::Insert;
-        // A closed page must not keep its hit rect: the wheel would route to a
-        // surface that is no longer drawn, and `trajectory_content_rows` would
-        // size the ledger from the last frame it was open.
-        self.mouse.clear_area(SurfaceId::TrajectoryPage);
-        self.dirty = true;
+        self.set_main_surface(MainSurface::Log);
     }
 
     /// Land on the newest record, which is what a reader opening the page mid
@@ -292,7 +277,7 @@ impl App {
         let appended = self.trajectory.len() != before;
         // A running call that only changed its live tail is not an append, but
         // it is still activity the page must repaint for.
-        if self.show_trajectory && (appended || changed_running_record(update)) {
+        if self.on_trajectory_page() && (appended || changed_running_record(update)) {
             if self.trajectory_page.follow {
                 // Following means "the newest record is what I am reading", so
                 // the selection moves with it. A reader who scrolled away keeps
@@ -311,7 +296,7 @@ impl App {
         self.trajectory.begin_turn();
         self.trajectory
             .push_user(prompt.to_string(), Some(now_label()));
-        if self.show_trajectory {
+        if self.on_trajectory_page() {
             self.select_latest_trajectory_record();
         }
     }
@@ -462,7 +447,7 @@ impl App {
                 }
             }
         }
-        if self.show_trajectory {
+        if self.on_trajectory_page() {
             self.select_latest_trajectory_record();
         }
     }

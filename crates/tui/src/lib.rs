@@ -66,7 +66,7 @@ use crate::{
         render_main_area, render_select_popup, render_slash_command_popup, render_status_bar,
         wrap_line,
     },
-    widgets::state::{App, InputMode, Status},
+    widgets::state::{App, InputMode, MainSurface, Status},
 };
 
 // ========== Utility ==========
@@ -340,7 +340,7 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
         // use consistent state.
         // This matters: operations like close_active_thinking_block insert rows into the
         // messages array. If these updates were processed after rendering, the
-        // log_scroll.visual_start computed during rendering would be inconsistent with the
+        // log_scroll.visual_start_cache computed during rendering would be inconsistent with the
         // actual message array, causing mouse clicks to map to wrong lines.
         while let Ok(update) = app.agent_rx.try_recv() {
             app.handle_agent_update(update);
@@ -480,22 +480,10 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
                             handle_insert_mode(&mut app, key, &user_cmd_tx);
                         } else if handle_overlay_key(&mut app, key) {
                             // Overlay popup consumed the key.
-                        } else if (app.show_help
-                            || app.show_history
-                            || app.show_subagent_view
-                            || app.show_trajectory)
+                        } else if app.main_surface() != MainSurface::Log
                             && key.code == KeyCode::Esc
                         {
-                            app.show_help = false;
-                            app.show_history = false;
-                            if app.show_trajectory {
-                                app.close_trajectory_page();
-                            }
-                            // The one close path for the view, so its hit rects
-                            // and its active id clear with it: leaving
-                            // `active_subagent_popup` set let a later transcript
-                            // update badge a view that was already closed.
-                            app.close_subagent_popup();
+                            app.set_main_surface(MainSurface::Log);
                         } else {
                             // Dispatch to the key handler for the current input mode
                             match app.input_mode {

@@ -8,7 +8,7 @@ use tact_protocol::{
     UserCommand,
 };
 
-use agent_tui_kit::{Ctx, PendingQueue, components::tool::ToolEvent, state::StreamEvent};
+use agent_tui_kit::state::{SessionEffects, StreamEvent};
 
 use crate::{
     render::render_md::{
@@ -48,21 +48,21 @@ impl App {
 
     pub(crate) fn handle_agent_update(&mut self, update: AgentUpdate) {
         self.dirty = true;
-        // The ledger records the update before any component sees it: several
+        // The ledger records the update before any state sees it: several
         // fields it keeps are discarded by the handlers below (streamed output
         // on finalize, `run_id` everywhere), so this is the last point where
         // they still exist.
         self.observe_for_trajectory(&update);
         self.coordinator_prepass(&update);
-        // 1. Components update their own state (registry dispatch); the
-        //    stream outbox carries parsed `StreamEvent`s the shell applies.
-        let (stream_events, tool_events) = self.dispatch_components(&update);
-        // 2. Apply the stream outbox to the shared log — StreamChunk only
-        //    (the gap checks may append rows and must not run for other
-        //    update types, mirroring the pre-dispatch `apply_stream_chunk`).
-        if matches!(update, AgentUpdate::StreamChunk(_)) {
-            self.apply_stream_events(stream_events);
+        // 1. Flush the streaming tail **before** the update allocates card
+        //    rows, so leftover text lands above the card and not inside it.
+        //    This used to be implicit in the order of a replayed event outbox.
+        if self.session.needs_stream_flush(&update) {
+            self.flush_stream_pending();
         }
+        // 2. The session log owns everything the update writes, rows included.
+        let effects = self.session.apply(&update, &mut self.log);
+        self.apply_session_effects(effects, matches!(update, AgentUpdate::StreamChunk(_)));
         // The child's conversation grew: keep the subagent view's tail pinned
         // when its reader is following, else light its badge. Deliberately not
         // folded into `refresh_tail_scroll`, which is the *log's* state.
@@ -79,16 +79,14 @@ impl App {
                 self.note_subagent_rows_appended(&tool_id);
             }
         }
-        // 3. Apply the tool-lifecycle outbox (placeholder rows, scroll).
-        self.apply_tool_events(tool_events);
-        // 4. Shell tail: rich behavior the kit components do not implement
-        //    (log/status/scroll effects, select popups, plan writes).
+        // 3. Shell tail: rich behavior the session does not implement
+        //    (log prose/status/scroll effects, select popups, plan writes).
         self.shell_handle(update);
         // Derived sticky state must be settled before the scroll refresh: the
         // strip's height changes the Log viewport.
         self.sync_background_sticky();
         self.refresh_tail_scroll();
-        // 5. Invariant: a pending select request must stay visible. If an
+        // 4. Invariant: a pending select request must stay visible. If an
         //    update reset `input_mode` away from `Select` while a request is
         //    still outstanding (the "missed popup" hang), restore it so the
         //    popup keeps rendering and the user can still answer.
@@ -222,136 +220,59 @@ impl App {
         self.reconcile_pending_ui();
     }
 
-    /// Route an update to the component registry (state-owner components).
+    /// Apply what the session log changed to the surfaces the shell owns.
     ///
-    /// Returns the `StreamEvent` and `ToolEvent` outboxes the shell applies
-    /// afterwards.
-    ///
-    /// `ThinkingChunk` is deliberately **not** dispatched: the shell owns the
-    /// rich log-anchored thinking card (placeholder rows, scroll caches) —
-    /// dispatching it would double-process. Every `Step*` update **is**
-    /// dispatched now: `ToolComponent` owns the full tool-card lifecycle
-    /// (active blocks, finalization) and emits `ToolEvent`s for the shell's
-    /// log side effects.
-    fn dispatch_components(&mut self, update: &AgentUpdate) -> (Vec<StreamEvent>, Vec<ToolEvent>) {
-        if matches!(update, AgentUpdate::ThinkingChunk(_)) {
-            return (Vec::new(), Vec::new());
+    /// Four effects cross the seam: parsed stream events (rendered here),
+    /// row inserts/removes (the shell's own anchors move with them), card
+    /// height changes (re-pin a following viewport), and notices the session
+    /// could not write itself.
+    pub(crate) fn apply_session_effects(&mut self, effects: SessionEffects, stream_chunk: bool) {
+        if stream_chunk {
+            self.apply_stream_events(effects.stream_events);
         }
-        // Field-split borrows: `Ctx` borrows the shell-owned shared surfaces
-        // (log / input mode / pending queue) while the registry mutably
-        // borrows the components.
-        let Self {
-            registry,
-            log,
-            input_mode,
-            pending_messages,
-            ..
-        } = self;
-        let mut stream_events: Vec<StreamEvent> = Vec::new();
-        let mut tool_events: Vec<ToolEvent> = Vec::new();
-        let mut pending = PendingQueue {
-            items: std::mem::take(pending_messages),
-        };
-        let mut ctx = Ctx {
-            log,
-            input_mode: *input_mode,
-            pending: &mut pending,
-            stream_events: &mut stream_events,
-            tool_events: &mut tool_events,
-        };
-        registry.dispatch_update(update, &mut ctx);
-        *pending_messages = pending.items;
-        (stream_events, tool_events)
+        for shift in effects.row_shifts {
+            self.shift_host_anchors(shift.at, shift.delta);
+        }
+        for message in effects.system_messages {
+            self.add_system_message(message);
+        }
+        if effects.card_rows_changed {
+            self.refresh_tool_log_scroll();
+        }
     }
 
-    /// Apply the `ToolEvent` outbox: the log side effects of the tool-card
-    /// lifecycle (placeholder-row allocation/resize/removal, gap rows,
-    /// scroll). The component already mutated its own `ToolState`.
+    /// Move the anchors the shell owns after a row insert/remove.
     ///
-    /// Ordering mirrors the pre-dispatch handlers: stream residue is flushed
-    /// before placeholder rows are touched (`StepStarted`/`StepFinished` /
-    /// `StepFailed` flushed first in the old code), and `Missing` messages
-    /// are appended after the flush.
-    fn apply_tool_events(&mut self, events: Vec<ToolEvent>) {
-        if events.is_empty() {
+    /// The session moves its own card/thinking anchors with the same rule
+    /// ([`agent_tui_kit::state::RowShift`] is how it says so). These are the
+    /// rows the session does not own: rendered code/Mermaid cards and the
+    /// loading placeholder.
+    fn shift_host_anchors(&mut self, at: usize, delta: isize) {
+        if delta == 0 {
             return;
         }
-        // Step* semantics: flush leftover stream text before allocating tool
-        // placeholder rows (Resize-only batches from ToolProgress never
-        // flush, matching the old `on_tool_progress`).
-        let needs_flush = events.iter().any(|e| {
-            matches!(
-                e,
-                ToolEvent::Started { .. }
-                    | ToolEvent::Cancelled { .. }
-                    | ToolEvent::Finalized { .. }
-            )
-        });
-        if needs_flush {
-            self.flush_stream_pending();
-        }
-        for event in events {
-            match event {
-                ToolEvent::Started { tool_id, rows } => {
-                    let phys_idx = self.push_tool_placeholder_rows(rows);
-                    self.tools_mut().set_phys_idx(&tool_id, phys_idx);
-                    self.refresh_tool_log_scroll();
-                }
-                ToolEvent::Resize {
-                    phys_idx,
-                    old_rows,
-                    new_rows,
-                    ..
-                } => {
-                    let was_pinned = self.is_log_pinned_to_bottom();
-                    self.resize_tool_placeholder_rows(phys_idx, old_rows, new_rows);
-                    self.log_scroll.state =
-                        ScrollbarState::new(self.total_log_lines().saturating_sub(1));
-                    if was_pinned {
-                        self.scroll_log_to_bottom();
-                    }
-                }
-                ToolEvent::Finalized {
-                    tool_id,
-                    old_rows,
-                    new_rows,
-                    had_active,
-                } => {
-                    // The component moved active → blocks; find the block's
-                    // phys_idx. `had_active: false` means no active card
-                    // existed (a finalize after a restart) — allocate the
-                    // placeholder rows instead of resizing.
-                    if let Some(block) = self
-                        .tools()
-                        .blocks
-                        .iter()
-                        .rev()
-                        .find(|b| b.tool_id == tool_id)
-                    {
-                        if !had_active {
-                            let phys_idx = self.push_tool_placeholder_rows(new_rows);
-                            self.tools_mut().set_blocks_phys_idx(&tool_id, phys_idx);
-                        } else {
-                            self.resize_tool_placeholder_rows(block.phys_idx, old_rows, new_rows);
-                        }
-                        self.refresh_tool_log_scroll();
-                    }
-                }
-                ToolEvent::Cancelled { phys_idx, rows, .. } => {
-                    // The component removed the active card; drop its
-                    // placeholder rows. A Started event always follows.
-                    if phys_idx < self.log.items.len()
-                        && phys_idx + rows <= self.log.items.len()
-                        && rows > 0
-                    {
-                        self.drain_msgs(phys_idx..phys_idx + rows);
-                        self.shift_phys_indices_from(phys_idx + rows, -(rows as isize));
-                    }
-                }
-                ToolEvent::Missing { message } => {
-                    self.add_system_message(message);
-                }
+        let adjust = |idx: &mut usize| {
+            if *idx >= at {
+                *idx = (*idx as isize + delta).max(0) as usize;
             }
+        };
+        for block in &mut self.code_blocks {
+            if block.start_idx >= at {
+                block.start_idx = (block.start_idx as isize + delta).max(0) as usize;
+                block.end_idx = (block.end_idx as isize + delta).max(0) as usize;
+            }
+        }
+        for block in &mut self.mermaid_blocks {
+            if block.start_idx >= at {
+                block.start_idx = (block.start_idx as isize + delta).max(0) as usize;
+                block.end_idx = (block.end_idx as isize + delta).max(0) as usize;
+            }
+        }
+        if let Some(ref mut idx) = self.loading_idx {
+            adjust(idx);
+        }
+        if let Some(ref mut start) = self.stream_mut().code_block_start_idx {
+            adjust(start);
         }
     }
 
@@ -649,7 +570,7 @@ impl App {
         // The kind decides the fold, and the fold keys the layout caches — so a
         // relabel has to invalidate them the same way a fold toggle does.
         if relabelled {
-            self.tools_mut().state_mut().fold_rev = self.tools().state().fold_rev.wrapping_add(1);
+            self.tools_mut().fold_rev = self.tools().fold_rev.wrapping_add(1);
             self.dirty = true;
         }
     }

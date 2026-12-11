@@ -11,6 +11,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 pub mod account;
 pub mod driver;
 pub mod extensions;
+pub mod goal_coordinator;
 pub mod goal_runner;
 pub mod host_session;
 pub mod permission;
@@ -22,6 +23,7 @@ mod surface;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod thought;
+pub mod turn_runner;
 pub mod user_message;
 
 pub use anyhow::{self, Result};
@@ -54,6 +56,7 @@ pub use tact_protocol::{
 pub use thought::{
     DEFAULT_THINKING_BUDGETS, ThoughtKind, ThoughtTiers, parse_effort, thought_tiers,
 };
+pub use turn_runner::{TurnOutcome, run_user_turn};
 
 /// Create the command channel a frontend uses to drive one host session.
 pub fn command_channel() -> (UnboundedSender<UserCommand>, UnboundedReceiver<UserCommand>) {

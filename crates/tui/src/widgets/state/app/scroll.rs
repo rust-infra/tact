@@ -47,7 +47,7 @@ impl App {
     /// The viewport's first visible visual line, resolved from the persisted
     /// caches of the last render (`usize::MAX` sentinel → true bottom).
     pub(crate) fn log_viewport_top(&self) -> usize {
-        let vs = &self.log_scroll.visual_start;
+        let vs = self.log_scroll.visual_starts();
         let Some(&total) = vs.last() else {
             return 0;
         };
@@ -58,7 +58,7 @@ impl App {
     /// Derive the logical offset mirror from the current visual position so
     /// read-only consumers stay consistent between frames.
     fn sync_log_offset_mirror(&mut self) {
-        let vs = &self.log_scroll.visual_start;
+        let vs = self.log_scroll.visual_starts();
         let Some(&total) = vs.last() else {
             self.log_scroll.offset = 0;
             return;
@@ -75,7 +75,7 @@ impl App {
     /// Record the back-to-bottom hint's hit area (render-time; clicking it
     /// returns to the tail, see the mouse handler).
     pub(crate) fn set_scroll_back_area(&mut self, area: ratatui::layout::Rect) {
-        self.scroll_back_area = area;
+        self.mouse.chrome.set_log_scroll_back(area);
     }
 
     /// Jump to the top of the log.
@@ -168,7 +168,7 @@ impl App {
     pub(crate) fn scroll_log_down(&mut self, step: usize) {
         // An empty cache (nothing drawn yet) says nothing and must re-arm
         // nothing, so it is the one case that does not move.
-        let Some(&total) = self.log_scroll.visual_start.last() else {
+        let Some(&total) = self.log_scroll.visual_starts().last() else {
             return;
         };
         let max_visual = total.saturating_sub(self.log_scroll.height as usize);
@@ -288,7 +288,7 @@ mod tests {
 
     fn app_with_layout(vs: &[usize], height: u16) -> App {
         let mut app = make_app();
-        app.log_scroll.visual_start = vs.to_vec();
+        app.log_scroll.set_visual_starts(vs.to_vec());
         app.log_scroll.height = height;
         app.log_scroll.visual_top = 0;
         app.log_scroll.follow = false;

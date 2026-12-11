@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -19,10 +19,7 @@ use gpui_component::popover::Popover;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, IconNamed as _, Sizable as _, StyledExt as _, TitleBar,
-    h_flex,
-    input::Input,
-    text::{TextView, TextViewStyle},
-    v_flex,
+    h_flex, input::Input, text::TextView, v_flex,
 };
 use tact_catalog::{
     ArgumentValue, BuiltinCommand, ChoiceSource, CommandArguments, CommandDescriptor, CommandId,
@@ -33,12 +30,15 @@ use tact_desktop_core::{
     DesktopEvent, DesktopIntent, DesktopSnapshot, DesktopTheme, ExtensionsTab, GateCard, GateKind,
     GateResponse, GateSelection, GateState, InspectorTab, MessagePhase, PermissionModeView,
     ProjectId, ReaderRef, RowBody, RowId, RowStatus, SectionMask, SessionId, SessionPhase,
-    SettingValue, Submission, SurfaceSnapshot, TRY_AGAIN_PROMPT, ThoughtTiers, ToolGroupItem,
-    ToolRow, TrajectoryRecordId, TrajectoryView, TranscriptRow, TranscriptView, is_enabled,
+    SettingValue, Submission, SurfaceSnapshot, TRY_AGAIN_PROMPT, ToolGroupItem, ToolRow,
+    TrajectoryRecordId, TrajectoryView, TranscriptRow, TranscriptView, is_enabled,
 };
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
+use crate::ui::transcript_cache::{TranscriptCache, assistant_text_style};
+
 use crate::i18n::{self, TextKey};
+use crate::ui::command_center;
 use crate::ui::command_search::{
     CommandSearch, CommandSearchEvent, CommandSearchItem, CommandSearchLabels,
 };
@@ -46,10 +46,12 @@ use crate::ui::diff_table::{
     DiffCell, DiffChangeKind, DiffColumn, DiffProposalAction, DiffProposalState, DiffRow,
     DiffTable, DiffTableEvent, DiffTableLabels,
 };
-use crate::ui::file_links;
-use crate::ui::filter_table::{
-    FilterCell, FilterColumn, FilterDefinition, FilterRow, FilterTable, FilterTableEvent,
+use crate::ui::extensions::{
+    self, ExtensionTableRows, ranked_hooks, ranked_marketplaces, ranked_mcp_prompts,
+    ranked_mcp_servers, ranked_plugins, ranked_skills,
 };
+use crate::ui::file_links;
+use crate::ui::filter_table::{FilterColumn, FilterDefinition, FilterTable, FilterTableEvent};
 use crate::ui::leaf::{
     AttachmentItem, AttachmentStrip, ContextCard, ContextCardEvent, ContextMeter, ContextUsage,
     LoadingState, Orbs, Suggestion, Suggestions, SuggestionsEvent, Toggle, ToggleEvent,
@@ -72,11 +74,10 @@ use crate::ui::reader_components::{
 };
 use crate::ui::row_scroll::RowScroll;
 use crate::ui::selection_actions::{SelectionAction, SelectionActions, SelectionActionsEvent};
+use crate::ui::session_manager;
+use crate::ui::settings;
 use crate::ui::shell::{RunTab, TrajectoryDetailTab};
-use crate::ui::sidebar_nav::{
-    SidebarNav, SidebarNavEvent, SidebarNavItem, SidebarNavItemAction, SidebarNavLabels,
-    SidebarSection, SidebarSectionCap,
-};
+use crate::ui::sidebar_nav::{SidebarNav, SidebarNavEvent, SidebarNavItemAction};
 use crate::ui::status::{
     background_status_label, goal_phase_label, goal_status_label, localized_wait_reason,
     mcp_status_label, run_phase_label, subagent_status_label,
@@ -84,14 +85,15 @@ use crate::ui::status::{
 use crate::ui::sticky::GroupStatus;
 use crate::ui::surface;
 use crate::ui::trajectory as trajectory_page;
+use crate::ui::trajectory_pane::{
+    LedgerPalette, TrajectoryPalette, TrajectoryPane, ledger_row_element,
+};
 use crate::ui::transcript_components::{
     StreamedContent, StreamingText, Thinking, ThinkingEvent, ThinkingLabels, ToolCall,
     ToolCallEvent, ToolCallLabels, ToolGroup, ToolGroupEvent,
 };
 use crate::ui::{ansi, diff_review, mermaid, web_search};
 use crate::{keymap, theme};
-
-const TRANSCRIPT_SESSION_CACHE: usize = 6;
 
 /// A permission gate repeats the command it asks about. Past this many lines
 /// the preview scrolls instead of growing, so the decision stays in view.
@@ -102,12 +104,6 @@ const GATE_COMMAND_MAX_HEIGHT: f32 = 168.;
 const MODEL_PICKER_ROW_HEIGHT: f32 = 30.;
 /// Rows a model picker shows before it scrolls.
 const MODEL_PICKER_VISIBLE_ROWS: usize = 8;
-/// Sessions one project shows in the rail before its list scrolls.
-///
-/// The rail is a single column of project blocks. A cap keeps every project's
-/// heading on screen no matter how deep one project gets; the alternative,
-/// scrolling the whole rail, hides the other projects behind a busy one.
-const RAIL_SECTION_ROW_CAP: usize = 8;
 /// Informational notifications disappear on their own; errors stay until the
 /// user dismisses them.
 const TOAST_HIDE_DELAY: Duration = Duration::from_secs(3);
@@ -249,7 +245,7 @@ struct VoiceUi {
     transcribing: bool,
 }
 
-struct TranscriptRowView {
+pub(crate) struct TranscriptRowView {
     row: Arc<TranscriptRow>,
     snapshot: Arc<DesktopSnapshot>,
     root: WeakEntity<DesktopRoot>,
@@ -273,11 +269,11 @@ struct TranscriptRowView {
 /// The row Arc is the cache key: the reducer replaces it only when the
 /// message changed, so a frame with no edits skips stripping Mermaid blocks
 /// and re-laying-out every answer in the transcript.
-struct AssistantSelection {
-    row: Arc<TranscriptRow>,
-    selection: Entity<SelectionActions>,
-    language: tact_catalog::CatalogLocale,
-    appearance: Appearance,
+pub(crate) struct AssistantSelection {
+    pub(crate) row: Arc<TranscriptRow>,
+    pub(crate) selection: Entity<SelectionActions>,
+    pub(crate) language: tact_catalog::CatalogLocale,
+    pub(crate) appearance: Appearance,
 }
 
 impl TranscriptRowView {
@@ -1038,14 +1034,12 @@ pub(crate) struct DesktopRoot {
     prompt: Entity<PromptBar>,
     sidebar_nav: Entity<SidebarNav>,
     extensions_table: Entity<FilterTable>,
-    assistant_selections: HashMap<(String, SessionId, RowId), AssistantSelection>,
-    transcript_rows: HashMap<(SessionId, RowId), Entity<TranscriptRowView>>,
-    pending_row_updates: HashSet<RowId>,
+    /// Row views, assistant selection surfaces, dirty rows, expanded thinking
+    /// cards, and the recent-Session order. See `ui::transcript_cache`.
+    transcript_cache: TranscriptCache,
     /// Thinking rows the reader expanded inline. The `Thinking` component is
     /// controlled, so the shell owns this state and the trace stays in the
     /// transcript instead of opening a reader.
-    expanded_thinking: HashSet<(SessionId, RowId)>,
-    transcript_session_cache: VecDeque<SessionId>,
     command_search: Entity<CommandSearch>,
     command_scope: Option<CommandId>,
     command_hit_count: usize,
@@ -1147,32 +1141,22 @@ pub(crate) struct DesktopRoot {
     last_language: tact_catalog::CatalogLocale,
     mentions_root: Option<PathBuf>,
     prompt_mentions: Vec<PromptMention>,
-    sidebar_query: String,
     rail_search: Entity<gpui_component::input::InputState>,
     _subscriptions: Vec<gpui::Subscription>,
     attachments: Vec<PathBuf>,
     /// Which page of the run room is showing: the conversation or the
     /// trajectory ledger.
     run_tab: RunTab,
-    /// Cached projection of the current transcript for the Trajectory page.
-    ///
-    /// The projection is pure, so it is rebuilt only when the transcript's
-    /// length or revision changes rather than on every frame.
-    trajectory: RefCell<Option<(u64, Arc<TrajectoryView>)>>,
-    /// The record the Trajectory detail panel is showing.
-    trajectory_selected: Option<TrajectoryRecordId>,
-    /// Which tab the detail panel is on.
-    trajectory_tab: TrajectoryDetailTab,
-    /// Live search over the ledger. Empty means "show everything".
-    trajectory_query: String,
+    /// The Trajectory page's own state: the cached projection, the live
+    /// query, the selection and the detail tab. Only the gpui wiring (search
+    /// input, list scroller, canvas track, detail scroll) stays on the root.
+    trajectory_pane: TrajectoryPane,
+    /// Live search over the ledger.
     trajectory_search: Entity<gpui_component::input::InputState>,
     /// Scroll owner for the ledger list, shared with the capture harness.
     trajectory_scroller: Entity<TranscriptListState>,
     /// Item count the ledger list was last reset to.
     trajectory_row_count: Rc<Cell<usize>>,
-    /// The selected record's list position, so the ledger can paint it without
-    /// re-walking the projection.
-    trajectory_selected_index: Option<usize>,
     /// The overview plot's painted track origin and width, written by the
     /// canvas prepaint so a click maps back to the block it landed on.
     trajectory_track: Rc<Cell<(f32, f32)>>,
@@ -1335,38 +1319,40 @@ impl DesktopRoot {
                 SidebarNavEvent::NewTaskRequested { .. } => {
                     this.dispatch(DesktopIntent::NewSession);
                 }
-                SidebarNavEvent::QueryChanged { query, .. } => {
-                    this.sidebar_query = query.to_string();
-                    cx.notify();
-                }
+                // The nav already owns its query; the shell has nothing to
+                // mirror, so this is only a repaint.
+                SidebarNavEvent::QueryChanged { .. } => cx.notify(),
                 SidebarNavEvent::SectionToggled {
                     section_id,
                     collapsed,
                     ..
                 } => {
-                    if let Some(project_id) = section_id.strip_prefix("sessions-project-") {
-                        let project_id = ProjectId(project_id.to_string());
+                    if let Some(project_id) =
+                        crate::ui::session_rail::project_of_section(section_id)
+                    {
                         if *collapsed {
                             this.collapsed_session_projects.insert(project_id);
                         } else {
                             this.collapsed_session_projects.remove(&project_id);
                         }
                         cx.notify();
-                    } else if section_id.as_ref() == "sessions-pinned" {
+                    } else if section_id.as_ref() == crate::ui::session_rail::PINNED_SECTION_ID {
                         this.pinned_sessions_collapsed = *collapsed;
                         cx.notify();
                     }
                 }
                 SidebarNavEvent::SectionActionRequested { section_id, .. } => {
-                    if let Some(project_id) = section_id.strip_prefix("sessions-project-") {
-                        this.open_remove_project(ProjectId(project_id.to_string()), window, cx);
+                    if let Some(project_id) =
+                        crate::ui::session_rail::project_of_section(section_id)
+                    {
+                        this.open_remove_project(project_id, window, cx);
                     }
                 }
                 SidebarNavEvent::SectionNewSessionRequested { section_id, .. } => {
-                    if let Some(project_id) = section_id.strip_prefix("sessions-project-") {
-                        this.dispatch(DesktopIntent::NewSessionInProject {
-                            project_id: ProjectId(project_id.to_string()),
-                        });
+                    if let Some(project_id) =
+                        crate::ui::session_rail::project_of_section(section_id)
+                    {
+                        this.dispatch(DesktopIntent::NewSessionInProject { project_id });
                     }
                 }
                 SidebarNavEvent::ItemActionRequested { item_id, .. } => {
@@ -1430,7 +1416,6 @@ impl DesktopRoot {
             |this, _, event: &gpui_component::input::InputEvent, window, cx| match event {
                 gpui_component::input::InputEvent::Change => {
                     let query = this.rail_search.read(cx).value().to_string();
-                    this.sidebar_query = query.clone();
                     this.sidebar_nav.update(cx, |nav, cx| {
                         nav.set_query(query, window, cx);
                     });
@@ -1588,11 +1573,7 @@ impl DesktopRoot {
             prompt,
             sidebar_nav,
             extensions_table,
-            assistant_selections: HashMap::new(),
-            transcript_rows: HashMap::new(),
-            pending_row_updates: HashSet::new(),
-            expanded_thinking: HashSet::new(),
-            transcript_session_cache: VecDeque::new(),
+            transcript_cache: TranscriptCache::default(),
             command_search,
             command_scope: None,
             command_hit_count: 0,
@@ -1660,7 +1641,6 @@ impl DesktopRoot {
             last_language: initial_language,
             mentions_root: None,
             prompt_mentions: Vec::new(),
-            sidebar_query: String::new(),
             rail_search,
             _subscriptions: vec![
                 editor_subscription,
@@ -1675,14 +1655,10 @@ impl DesktopRoot {
             ],
             attachments: Vec::new(),
             run_tab: RunTab::Chat,
-            trajectory: RefCell::new(None),
-            trajectory_selected: None,
-            trajectory_tab: TrajectoryDetailTab::Summary,
-            trajectory_query: String::new(),
+            trajectory_pane: TrajectoryPane::default(),
             trajectory_search,
             trajectory_scroller,
             trajectory_row_count: Rc::new(Cell::new(0)),
-            trajectory_selected_index: None,
             trajectory_track: Rc::new(Cell::new((0., 0.))),
             trajectory_detail_scroll: gpui::ScrollHandle::new(),
         };
@@ -1752,61 +1728,32 @@ impl DesktopRoot {
     /// The current transcript projected as a ledger, rebuilt only when the
     /// transcript changed.
     fn trajectory_view(&self) -> Arc<TrajectoryView> {
-        let revision = self.snapshot.revision;
-        if let Some((cached, view)) = self.trajectory.borrow().as_ref()
-            && *cached == revision
-        {
-            return view.clone();
-        }
-        let view = Arc::new(TrajectoryView::from_transcript(&self.snapshot.transcript));
-        *self.trajectory.borrow_mut() = Some((revision, view.clone()));
-        view
+        self.trajectory_pane
+            .view(self.snapshot.revision, &self.snapshot.transcript)
     }
 
     /// Update the ledger's live filter and keep the list in step.
     fn set_trajectory_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trajectory_query == query {
+        if !self.trajectory_pane.set_query(query) {
             return;
         }
-        self.trajectory_query = query;
-        if self.trajectory_selected.is_some() && !self.trajectory_matches_selected() {
-            self.trajectory_selected = None;
+        let view = self.trajectory_view();
+        if !self.trajectory_pane.shows_selected(&view) {
+            self.trajectory_pane.clear_selection();
         }
         self.sync_trajectory_scroller(cx);
         let _ = window;
         cx.notify();
     }
 
-    fn trajectory_matches_selected(&self) -> bool {
-        let view = self.trajectory_view();
-        let visible = self.trajectory_visible_indexes(&view);
-        match (self.trajectory_selected, visible) {
-            (None, _) => true,
-            (Some(id), None) => view.position_of(id).is_some(),
-            (Some(id), Some(indexes)) => view
-                .position_of(id)
-                .is_some_and(|position| indexes.contains(&(position + 1))),
-        }
-    }
-
     /// 1-based record indexes the live query keeps, or `None` for "all".
     fn trajectory_visible_indexes(&self, view: &TrajectoryView) -> Option<Vec<usize>> {
-        if self.trajectory_query.trim().is_empty() {
-            return None;
-        }
-        let matches = view.matches(&self.trajectory_query);
-        Some(
-            matches
-                .into_iter()
-                .map(|position| position + 1)
-                .collect::<Vec<_>>(),
-        )
+        self.trajectory_pane.visible_indexes(view)
     }
 
     /// One list item per ledger row: a turn header or a record.
     fn trajectory_list_rows(&self, view: &TrajectoryView) -> Vec<trajectory_page::LedgerRow> {
-        let visible = self.trajectory_visible_indexes(view);
-        trajectory_page::ledger_rows(view, visible.as_deref())
+        self.trajectory_pane.list_rows(view)
     }
 
     /// Keep the ledger's list item count in step with its projection. A turn
@@ -1824,20 +1771,42 @@ impl DesktopRoot {
     }
 
     /// Select one ledger record and reveal it in the ledger.
-    fn select_trajectory_record(&mut self, id: TrajectoryRecordId, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn select_trajectory_record(
+        &mut self,
+        id: TrajectoryRecordId,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let view = self.trajectory_view();
-        if view.position_of(id).is_none() {
+        if !self.trajectory_pane.select(id, &view) {
             return false;
         }
-        self.trajectory_selected = Some(id);
-        let rows = self.trajectory_list_rows(&view);
-        if let Some(index) = rows.iter().position(|row| row.id == id) {
-            self.trajectory_selected_index = Some(index);
+        // A live query can hide the selected row: the selection is still
+        // valid, there is just nothing to reveal.
+        if let Some(index) = self.trajectory_pane.selected_index() {
             self.trajectory_scroller
                 .update(cx, |state, cx| state.scroll_to_item(index, cx));
         }
         cx.notify();
         true
+    }
+
+    pub(crate) fn clear_trajectory_detail(&mut self, cx: &mut Context<Self>) {
+        self.trajectory_pane.clear_selection();
+        cx.notify();
+    }
+
+    pub(crate) fn set_trajectory_detail_tab(
+        &mut self,
+        tab: TrajectoryDetailTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trajectory_pane.set_tab(tab) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_trajectory_detail_in_chat(&mut self, row: RowId, cx: &mut Context<Self>) {
+        self.open_transcript_row_reader(row, cx);
     }
 
     /// The record the detail panel shows, cloned so the render pass can hold
@@ -1846,13 +1815,11 @@ impl DesktopRoot {
         &self,
         view: &TrajectoryView,
     ) -> Option<tact_desktop_core::TrajectoryRecord> {
-        let id = self.trajectory_selected?;
-        let position = view.position_of(id)?;
-        view.record(position).cloned()
+        self.trajectory_pane.selected_record(view)
     }
 
     fn session_title(&self, session: &tact_desktop_core::SessionSummaryView) -> String {
-        session_title_label(
+        crate::ui::session_rail::session_title_label(
             self.snapshot.language,
             &session.title,
             session.message_count,
@@ -1866,189 +1833,28 @@ impl DesktopRoot {
     }
 
     fn sync_sidebar_nav(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let today = chrono::Local::now().date_naive();
-        let mut groups: Vec<(ProjectId, String, String, Vec<SidebarNavItem>)> = Vec::new();
+        // The list itself is built by `ui::session_rail::sections`, which is
+        // pure: it reads the four snapshot fields it needs and returns the
+        // sections. This method's only job is the entity write-back.
+        //
         // `sessions.selected` is set when the click lands, before the new host
         // has produced a snapshot. Prefer it so the rail answers immediately;
         // `session.id` still covers the startup frame where no row is selected.
         let selected = self.snapshot.sessions.selected.as_ref();
         let active_id = selected.or(self.snapshot.session.id.as_ref());
-        let new_session_label = self.text(TextKey::NewSession).to_string();
-        let rename_label = self.text(TextKey::Rename).to_string();
-        let fork_label = self.text(TextKey::Fork).to_string();
-        let pin_label = self.text(TextKey::Pin).to_string();
-        let unpin_label = self.text(TextKey::Unpin).to_string();
-        // Newest activity first, everywhere. The store already returns rows in
-        // this order, but the rail does not own that query — a future source
-        // (a cached catalog, a merged list) must not silently hand the rail
-        // an order of its own, so the sort happens here too. `updated_at`
-        // moves on every appended message, so it *is* "most recent activity".
-        let mut ordered: Vec<&tact_desktop_core::SessionSummaryView> =
-            self.snapshot.sessions.items.iter().collect();
-        ordered.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                // Two sessions touched in the same instant still need a
-                // stable order: falling back to the id keeps the rail from
-                // reshuffling between frames.
-                .then_with(|| left.id.cmp(&right.id))
+        let sections = crate::ui::session_rail::sections(&crate::ui::session_rail::RailLists {
+            sessions: &self.snapshot.sessions.items,
+            projects: &self.snapshot.projects,
+            current_project: Some(&self.snapshot.project),
+            active_session: active_id.map(|id| id.0.as_str()),
+            collapsed: &self.collapsed_session_projects,
+            pinned_collapsed: self.pinned_sessions_collapsed,
+            language: self.snapshot.language,
+            today: chrono::Local::now().date_naive(),
+            now: chrono::Utc::now(),
         });
-        let mut pinned_items: Vec<SidebarNavItem> = Vec::new();
-        for session in ordered {
-            let title = self.session_title(session);
-            let locked = session.locked && active_id != Some(&SessionId(session.id.clone()));
-            let detail = crate::ui::session_rail::session_detail(
-                session,
-                chrono::Utc::now(),
-                self.snapshot.language,
-            );
-            let updated = session.updated_at.with_timezone(&chrono::Local);
-            let trailing = if updated.date_naive() >= today {
-                updated.format("%H:%M").to_string()
-            } else {
-                updated.format("%b %-d").to_string()
-            };
-            let project_name = self
-                .snapshot
-                .projects
-                .iter()
-                .find(|project| project.id.as_ref() == Some(&session.project_id))
-                .map(project_identity_label)
-                .or_else(|| {
-                    (self.snapshot.project.id.as_ref() == Some(&session.project_id))
-                        .then(|| project_identity_label(&self.snapshot.project))
-                })
-                .or_else(|| {
-                    session
-                        .root_dir
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| self.text(TextKey::Projects).to_string());
-            let item = SidebarNavItem::new(session.id.clone(), title)
-                .detail(detail)
-                .trailing(trailing);
-            // A locked row keeps every action the session itself supports.
-            // Rename, Fork and Archive all write the store, not the live host,
-            // so the lock held by another process is no obstacle: renaming a
-            // session that is open elsewhere is exactly the tidy-up a reader
-            // reaches for after the fact, and Fork is the way *into* a session
-            // that is locked, since the branch is a new one to open. The row
-            // stays disabled as a *navigation* target — it cannot be resumed —
-            // which is a different thing from having no menu.
-            let archived = session.archived_at.is_some();
-            let pinned = session.pinned_at.is_some();
-            let item = item
-                .item_action(rename_label.clone(), SidebarNavItemAction::Rename)
-                // Fork branches the transcript at this moment, so it sits
-                // next to Rename among the non-destructive operations.
-                .item_action(fork_label.clone(), SidebarNavItemAction::Fork)
-                // Pin sits above Archive: it is the non-destructive one of the
-                // remaining pair, and the destructive entry stays closest to
-                // the pointer's resting place.
-                .item_action(
-                    if pinned {
-                        unpin_label.clone()
-                    } else {
-                        pin_label.clone()
-                    },
-                    if pinned {
-                        SidebarNavItemAction::Unpin
-                    } else {
-                        SidebarNavItemAction::Pin
-                    },
-                )
-                .item_action(
-                    self.text(if archived {
-                        TextKey::Restore
-                    } else {
-                        TextKey::Archive
-                    })
-                    .to_string(),
-                    if archived {
-                        SidebarNavItemAction::Restore
-                    } else {
-                        SidebarNavItemAction::Archive
-                    },
-                );
-            let item = if locked {
-                item.disabled(true)
-                    .badge(self.text(TextKey::Locked).to_string())
-            } else {
-                item
-            };
-            // A pinned session leaves its project group for the pinned block
-            // at the top. Keeping it in both places would draw the same
-            // session twice, and the second copy would be the one the pointer
-            // is least likely to reach.
-            if pinned {
-                pinned_items.push(item);
-                continue;
-            }
-            let group_id = format!("sessions-project-{}", session.project_id.0);
-            if let Some((_, _, _, items)) = groups
-                .iter_mut()
-                .find(|(project_id, _, _, _)| project_id == &session.project_id)
-            {
-                items.push(item);
-            } else {
-                groups.push((
-                    session.project_id.clone(),
-                    group_id,
-                    project_name,
-                    vec![item],
-                ));
-            }
-        }
-        let (labels, active) = (
-            sidebar_nav_labels(self.snapshot.language),
-            active_id.map(|id| id.0.clone()),
-        );
-        let mut sections: Vec<SidebarSection> = groups
-            .into_iter()
-            .map(|(project_id, id, label, items)| {
-                let count = items.len();
-                SidebarSection::new(SharedString::from(id), SharedString::from(label.clone()))
-                    .leading(project_initials(&label))
-                    .meta(count.to_string())
-                    .action(self.text(TextKey::RemoveProject))
-                    .new_session_action(new_session_label.clone())
-                    .collapsed(self.collapsed_session_projects.contains(&project_id))
-                    .items(items)
-                    // Past this many sessions the project scrolls inside
-                    // itself, so a long project cannot push its neighbours
-                    // past the bottom of the rail.
-                    .cap(SidebarSectionCap::rows(RAIL_SECTION_ROW_CAP))
-            })
-            .collect();
-        // The pinned block leads the rail, above every project group. It is
-        // its own section rather than a flag on the rows because the whole
-        // point of pinning is that the row stops belonging to a project's
-        // recency order. Its heading says Pinned, not Sessions: the rail
-        // already carries a SESSIONS heading above the list, and two headings
-        // with the same word would read as a bug.
-        //
-        // The block has no project identity, so it carries no avatar, no
-        // remove-project action and no New session action — each of those
-        // means "this project", and a pinned set spans projects.
-        if !pinned_items.is_empty() {
-            let pinned_count = pinned_items.len();
-            sections.insert(
-                0,
-                SidebarSection::new("sessions-pinned", self.text(TextKey::Pinned))
-                    .meta(pinned_count.to_string())
-                    .collapsed(self.pinned_sessions_collapsed)
-                    .items(pinned_items)
-                    .cap(SidebarSectionCap::rows(RAIL_SECTION_ROW_CAP)),
-            );
-        }
-        if sections.is_empty() {
-            sections.push(
-                SidebarSection::new("sessions", self.text(TextKey::Sessions)).items(Vec::new()),
-            );
-        }
+        let labels = crate::ui::session_rail::labels(self.snapshot.language);
+        let active = active_id.map(|id| id.0.clone());
         self.sidebar_nav.update(cx, |nav, cx| {
             nav.set_labels(labels, window, cx);
             nav.set_sections(sections, cx);
@@ -2078,27 +1884,10 @@ impl DesktopRoot {
     /// The list and the popover's `Enter` both start here, so a skill the
     /// popover hides is exactly a skill `Enter` will not insert.
     fn visible_skills(&self) -> Vec<&tact_host::SkillSnapshot> {
-        let query = self.extension_query.trim().to_string();
-        let mut matched = self
-            .snapshot
-            .extensions
-            .snapshot
-            .skills
-            .iter()
-            .filter(|skill| {
-                crate::ui::extensions::matches_skill(&query, &skill.name, &skill.description)
-            })
-            .collect::<Vec<_>>();
-        matched.sort_by_key(|skill| {
-            (
-                std::cmp::Reverse(crate::ui::extensions::score_extension(
-                    &query,
-                    &[&skill.name, &skill.description],
-                )),
-                skill.name.to_lowercase(),
-            )
-        });
-        matched
+        ranked_skills(
+            self.extension_query.trim(),
+            &self.snapshot.extensions.snapshot.skills,
+        )
     }
 
     fn insert_first_matching_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2149,163 +1938,54 @@ impl DesktopRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let locale = self.snapshot.language;
-        let (mut mcp, mut skills, mut plugins, mut hooks) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        if let Some(SurfaceSnapshot::McpServers(servers)) = &self.snapshot.surface {
-            for server in servers {
-                let status = mcp_status_label(&server.status, locale);
-                let action = if matches!(
-                    server.status,
-                    tact_desktop_core::McpServerStatusSnapshot::NeedsAuthorization
-                ) {
-                    "auth"
-                } else {
-                    "noop"
-                };
-                let row =
-                    FilterRow::new(format!("mcp|{action}|{}", server.name), server.name.clone())
-                        .cells([
-                            FilterCell::new("name", truncate_table_text(&server.name, 32)),
-                            FilterCell::new("detail", truncate_table_text(&server.transport, 84)),
-                            FilterCell::new("status", status),
-                        ]);
-                mcp.push(row);
-            }
-        }
-        for skill in &self.snapshot.extensions.snapshot.skills {
-            let status = if skill.enabled {
-                self.text(TextKey::Enabled)
-            } else {
-                self.text(TextKey::Disabled)
-            };
-            skills.push(
-                FilterRow::new(format!("skill|toggle|{}", skill.name), skill.name.clone()).cells([
-                    FilterCell::new("name", truncate_table_text(&skill.name, 32)),
-                    FilterCell::new("detail", truncate_table_text(&skill.description, 84)),
-                    FilterCell::new("status", status),
-                ]),
-            );
-        }
-        for plugin in &self.snapshot.extensions.snapshot.plugins {
-            plugins.push(
-                FilterRow::new(
-                    format!("plugin|update|{}", plugin.name),
-                    plugin.name.clone(),
-                )
-                .cells([
-                    FilterCell::new("name", truncate_table_text(&plugin.name, 32)),
-                    FilterCell::new("detail", truncate_table_text(&plugin.marketplace, 84)),
-                    FilterCell::new(
-                        "status",
-                        plugin.version.clone().unwrap_or_else(|| "—".into()),
-                    ),
-                ]),
-            );
-        }
-        if let Some(SurfaceSnapshot::Hooks(snapshot)) = &self.snapshot.surface {
-            for hook in snapshot.trusted.iter().chain(snapshot.pending.iter()) {
-                hooks.push(
-                    FilterRow::new(format!("hook|trust|{}", hook.source), hook.source.clone())
-                        .cells([
-                            FilterCell::new("name", hook.source.clone()),
-                            FilterCell::new("detail", hook.command.clone()),
-                            FilterCell::new("status", hook.event.clone()),
-                        ]),
-                );
-            }
-        }
-        let query = self.extension_query.trim();
-        let row_matches = |row: &FilterRow| {
-            query.is_empty()
-                || crate::ui::extensions::matches_extension(query, row.label())
-                || row
-                    .all_cells()
-                    .iter()
-                    .any(|cell| crate::ui::extensions::matches_extension(query, cell.value()))
-        };
-        mcp.retain(row_matches);
-        skills.retain(row_matches);
-        plugins.retain(row_matches);
-        hooks.retain(row_matches);
-        let score = |row: &FilterRow| {
-            if query.is_empty() {
-                return 0;
-            }
-            let mut best = crate::ui::extensions::score_extension(query, &[row.label()]);
-            for cell in row.all_cells() {
-                best = best.max(crate::ui::extensions::score_extension(
-                    query,
-                    &[cell.value()],
-                ));
-            }
-            best
-        };
-        mcp.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
-        skills.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
-        plugins.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
-        hooks.sort_by_key(|row| (std::cmp::Reverse(score(row)), row.label().to_lowercase()));
+        let projected = ExtensionTableRows::new(
+            self.snapshot.surface.as_ref(),
+            &self.snapshot.extensions.snapshot,
+            &self.extension_query,
+            self.snapshot.language,
+        );
+        let [mcp_count, skill_count, plugin_count, hook_count] = projected.counts();
+        let labels = extensions::table_labels(self.snapshot.language, tab);
         let filters = [
-            FilterDefinition::new("mcp", self.text(TextKey::Mcp), mcp.len())
-                .active(tab == ExtensionsTab::Mcp),
-            FilterDefinition::new("skills", self.text(TextKey::Skills), skills.len())
-                .active(tab == ExtensionsTab::Skills),
-            FilterDefinition::new("plugins", self.text(TextKey::Plugins), plugins.len())
-                .active(tab == ExtensionsTab::Plugins),
-            FilterDefinition::new("hooks", self.text(TextKey::Hooks), hooks.len())
-                .active(tab == ExtensionsTab::Hooks),
+            FilterDefinition::new(
+                "mcp",
+                extensions::tab_label(ExtensionsTab::Mcp, self.snapshot.language),
+                mcp_count,
+            )
+            .active(tab == ExtensionsTab::Mcp),
+            FilterDefinition::new(
+                "skills",
+                extensions::tab_label(ExtensionsTab::Skills, self.snapshot.language),
+                skill_count,
+            )
+            .active(tab == ExtensionsTab::Skills),
+            FilterDefinition::new(
+                "plugins",
+                extensions::tab_label(ExtensionsTab::Plugins, self.snapshot.language),
+                plugin_count,
+            )
+            .active(tab == ExtensionsTab::Plugins),
+            FilterDefinition::new(
+                "hooks",
+                extensions::tab_label(ExtensionsTab::Hooks, self.snapshot.language),
+                hook_count,
+            )
+            .active(tab == ExtensionsTab::Hooks),
         ];
-        let rows = match tab {
-            ExtensionsTab::Mcp => mcp,
-            ExtensionsTab::Skills => skills,
-            ExtensionsTab::Plugins => plugins,
-            ExtensionsTab::Hooks => hooks,
-        };
+        let rows = projected.into_rows(tab);
         let has_rows = !rows.is_empty();
         let extension_label = self.text(TextKey::Extensions);
-        let (name_label, detail_label, status_label) = match self.snapshot.language {
-            tact_catalog::CatalogLocale::En => ("Name", "Detail", "Status"),
-            tact_catalog::CatalogLocale::Zh => ("名称", "详情", "状态"),
-        };
-        let open_label = if tab == ExtensionsTab::Skills {
-            match self.snapshot.language {
-                tact_catalog::CatalogLocale::En => "Toggle",
-                tact_catalog::CatalogLocale::Zh => "切换",
-            }
-        } else {
-            self.text(TextKey::Open)
-        };
-        let filters_label = match self.snapshot.language {
-            tact_catalog::CatalogLocale::En => {
-                format!("Filters for {}", self.text(TextKey::Extensions))
-            }
-            tact_catalog::CatalogLocale::Zh => {
-                format!("筛选：{}", self.text(TextKey::Extensions))
-            }
-        };
-        let active_label = match self.snapshot.language {
-            tact_catalog::CatalogLocale::En => "selected",
-            tact_catalog::CatalogLocale::Zh => "已选中",
-        };
-        let inactive_label = match self.snapshot.language {
-            tact_catalog::CatalogLocale::En => "not selected",
-            tact_catalog::CatalogLocale::Zh => "未选中",
-        };
-        let empty_label = match self.snapshot.language {
-            tact_catalog::CatalogLocale::En => "No matching records",
-            tact_catalog::CatalogLocale::Zh => "没有匹配记录",
-        };
         self.extensions_table.update(cx, |table, cx| {
             table.set_label(extension_label, cx);
-            table.set_filter_labels(filters_label, active_label, inactive_label, cx);
-            table.set_activation_label(open_label, cx);
-            table.set_empty_label(empty_label, cx);
+            table.set_filter_labels(labels.filters, labels.active, labels.inactive, cx);
+            table.set_activation_label(labels.open, cx);
+            table.set_empty_label(labels.empty, cx);
             table.set_filters(filters, cx);
             table.set_columns(
                 [
-                    FilterColumn::new("name", name_label).fill(1.0),
-                    FilterColumn::new("detail", detail_label).fill(2.0),
-                    FilterColumn::new("status", status_label),
+                    FilterColumn::new("name", labels.name).fill(1.0),
+                    FilterColumn::new("detail", labels.detail).fill(2.0),
+                    FilterColumn::new("status", labels.status),
                 ],
                 window,
                 cx,
@@ -2397,13 +2077,13 @@ impl DesktopRoot {
                 let commit_gap = commit.revision > self.last_commit_revision.saturating_add(1);
                 let epoch_changed = self.snapshot.session.epoch != commit.snapshot.session.epoch;
                 if epoch_changed {
-                    self.pending_row_updates.clear();
+                    self.transcript_cache.clear_dirty();
                 }
-                self.pending_row_updates
-                    .extend(commit.dirty_rows.iter().copied());
+                self.transcript_cache
+                    .mark_dirty_rows(commit.dirty_rows.iter().copied());
                 if commit_gap && !epoch_changed {
-                    self.pending_row_updates
-                        .extend(commit.snapshot.transcript.iter().map(|row| row.id));
+                    self.transcript_cache
+                        .mark_all_dirty(&commit.snapshot.transcript);
                 }
                 if epoch_changed {
                     self.submitted_gates.clear();
@@ -2634,7 +2314,7 @@ impl DesktopRoot {
         cx: &mut Context<Self>,
     ) {
         self.snapshot = snapshot;
-        self.transcript_rows.clear();
+        self.transcript_cache.clear_rows();
         let count = self.snapshot.transcript.len();
         self.scroller.update(cx, |state, cx| state.reset(count, cx));
         self.sync_prompt_state(cx);
@@ -2758,8 +2438,9 @@ impl DesktopRoot {
     #[cfg(feature = "ui-capture")]
     pub(crate) fn capture_expand_thinking(&mut self, row: RowId, cx: &mut Context<Self>) {
         let session_id = self.transcript_session_id();
-        self.expanded_thinking.insert((session_id, row));
-        self.pending_row_updates.insert(row);
+        self.transcript_cache
+            .set_thinking_expanded(&session_id, row, true);
+        self.transcript_cache.mark_dirty(row);
         cx.notify();
     }
 
@@ -2938,7 +2619,7 @@ impl DesktopRoot {
         tab: TrajectoryDetailTab,
         cx: &mut Context<Self>,
     ) {
-        self.trajectory_tab = tab;
+        self.trajectory_pane.set_tab(tab);
         cx.notify();
     }
 
@@ -2992,12 +2673,8 @@ impl DesktopRoot {
             self.snapshot.session.phase,
             SessionPhase::Running | SessionPhase::Starting | SessionPhase::Opening
         );
-        let footer_status: Option<SharedString> = running.then(|| {
-            SharedString::from(match self.snapshot.language {
-                tact_catalog::CatalogLocale::En => "Running · Esc interrupts",
-                tact_catalog::CatalogLocale::Zh => "运行中 · Esc 中断",
-            })
-        });
+        let footer_status: Option<SharedString> =
+            running.then(|| SharedString::from(self.text(TextKey::RunningEscInterrupts)));
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_models(models, cx);
             if !current_model.is_empty() {
@@ -4127,7 +3804,7 @@ impl DesktopRoot {
                 action: FormAction::Command(CommandId::Setting(id)),
                 field: None,
                 required: false,
-                choice: Some(setting_choices(
+                choice: Some(settings::choices(
                     id,
                     self.snapshot.language,
                     Some(self.snapshot.composer.model.as_ref()),
@@ -4143,7 +3820,7 @@ impl DesktopRoot {
         };
         self.set_form(form, window, cx);
         if is_text && id != SettingId::ApiKey {
-            let value = setting_display_value(id, &self.snapshot);
+            let value = settings::display_value(id, &self.snapshot);
             if value != "—" {
                 self.form_input
                     .update(cx, |input, cx| input.set_value(value, window, cx));
@@ -4748,9 +4425,8 @@ impl DesktopRoot {
             cx.notify();
             return;
         }
-        if self.run_tab == RunTab::Trajectory && self.trajectory_selected.is_some() {
-            self.trajectory_selected = None;
-            self.trajectory_selected_index = None;
+        if self.run_tab == RunTab::Trajectory && self.trajectory_pane.selected().is_some() {
+            self.trajectory_pane.clear_selection();
             cx.notify();
             return;
         }
@@ -4900,7 +4576,7 @@ impl DesktopRoot {
             .projects
             .iter()
             .find(|project| project.id.as_ref() == Some(&project_id))
-            .map(project_identity_label)
+            .map(crate::ui::session_rail::project_identity_label)
             .unwrap_or_else(|| project_id.0.clone());
         self.remember_focus(window, cx);
         self.set_form(
@@ -4920,19 +4596,17 @@ impl DesktopRoot {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let project = project_identity_label(&self.snapshot.project);
+        let project = crate::ui::session_rail::project_identity_label(&self.snapshot.project);
         let session_label = self
             .snapshot
             .session
             .id
             .as_ref()
             .map(|id| {
-                let raw = id.0.to_string();
-                let short = raw.rsplit('-').next().unwrap_or(&raw);
                 format!(
                     "{} {}",
                     self.text(TextKey::SessionShort),
-                    &short[..short.len().min(4)]
+                    crate::ui::session_rail::short_session_id(&id.0)
                 )
             })
             .unwrap_or_else(|| self.text(TextKey::NoSession).to_string());
@@ -5032,7 +4706,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .line_height(px(12.))
                                             .child(
@@ -5087,7 +4761,7 @@ impl DesktopRoot {
                                             .max_w(px(150.))
                                             .truncate()
                                             .text_xs()
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(branch.to_string()),
                                     )
@@ -5098,7 +4772,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .debug_selector(|| "title-bar-commit".into())
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_size(px(11.))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(commit.to_string()),
@@ -5108,7 +4782,7 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(session_label),
                             )
@@ -5197,7 +4871,7 @@ impl DesktopRoot {
                                     .bg(cx.theme().muted)
                                     .px_1()
                                     .text_xs()
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(keymap::command_center_hint()),
                             )
@@ -5385,7 +5059,7 @@ impl DesktopRoot {
                                         .px(px(5.))
                                         .py(px(1.))
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(cx.theme().muted_foreground)
                                         .child("/"),
                                 )
@@ -5405,7 +5079,7 @@ impl DesktopRoot {
                         div()
                             .flex_1()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(TextKey::Sessions).to_uppercase()),
                     )
@@ -5497,7 +5171,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .child(self.snapshot.sessions.items.len().to_string()),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -5535,7 +5209,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(detail),
                                     ),
@@ -5597,7 +5271,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(keymap::settings_hint()),
                     )
@@ -5616,14 +5290,6 @@ impl DesktopRoot {
     /// workspace that has never been opened has no section at all. This menu
     /// is the rail-level entry point: every project in one list, plus the
     /// folder picker for a brand-new workspace.
-    /// The `+` beside the rail search field: start a session in any registered
-    /// project, or in a directory that is not registered yet.
-    ///
-    /// The rail already offers a per-project New Session action on each section
-    /// header, but that requires finding the section first — and a workspace
-    /// that has never been opened has no section at all. This menu is the
-    /// rail-level entry point: every project in one list, plus the folder
-    /// picker for a brand-new workspace.
     fn render_new_session_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let label = self.text(TextKey::NewSession).to_string();
         let browse_label = self.text(TextKey::OpenProjectFolder).to_string();
@@ -5640,7 +5306,7 @@ impl DesktopRoot {
                 let id = project.id.clone()?;
                 Some((
                     id.clone(),
-                    project_identity_label(project),
+                    crate::ui::session_rail::project_identity_label(project),
                     current_id.as_ref() == Some(&id),
                     project.available,
                 ))
@@ -5653,7 +5319,7 @@ impl DesktopRoot {
                 0,
                 (
                     id,
-                    project_identity_label(&self.snapshot.project),
+                    crate::ui::session_rail::project_identity_label(&self.snapshot.project),
                     true,
                     self.snapshot.project.available,
                 ),
@@ -5709,7 +5375,7 @@ impl DesktopRoot {
                             .pt_1()
                             .pb(px(2.))
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(projects_label.clone()),
                     )
@@ -5861,23 +5527,6 @@ impl DesktopRoot {
             .unwrap_or_else(|| SessionId(format!("epoch-{}", self.snapshot.session.epoch.0)))
     }
 
-    fn touch_transcript_session_cache(&mut self, session_id: &SessionId) {
-        self.transcript_session_cache
-            .retain(|cached| cached != session_id);
-        self.transcript_session_cache.push_front(session_id.clone());
-        while self.transcript_session_cache.len() > TRANSCRIPT_SESSION_CACHE {
-            let Some(evicted) = self.transcript_session_cache.pop_back() else {
-                break;
-            };
-            self.assistant_selections
-                .retain(|(_, cached_session, _), _| cached_session != &evicted);
-            self.transcript_rows
-                .retain(|(cached_session, _), _| cached_session != &evicted);
-            self.expanded_thinking
-                .retain(|(cached_session, _)| cached_session != &evicted);
-        }
-    }
-
     fn sync_assistant_selections(
         &mut self,
         transcript: &tact_desktop_core::TranscriptView,
@@ -5885,21 +5534,7 @@ impl DesktopRoot {
         session_id: &SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> HashMap<(String, SessionId, RowId), Entity<SelectionActions>> {
-        fn assistant_text_style(appearance: Appearance) -> TextViewStyle {
-            TextViewStyle {
-                paragraph_gap: gpui::rems(0.56),
-                heading_font_size: Some(std::sync::Arc::new(|level, _base| match level {
-                    1 => px(21.),
-                    2 => px(18.),
-                    3 => px(16.),
-                    _ => px(13.),
-                })),
-                is_dark: appearance == Appearance::Dark,
-                ..Default::default()
-            }
-        }
-
+    ) {
         fn configure_selection(
             selection: &Entity<SelectionActions>,
             language: tact_catalog::CatalogLocale,
@@ -5923,31 +5558,29 @@ impl DesktopRoot {
         let language = self.snapshot.language;
         let appearance = self.snapshot.appearance;
         let mut live = HashSet::new();
-        let mut selections = HashMap::new();
         for row in transcript.iter() {
             let RowBody::Assistant(assistant) = &row.body else {
                 continue;
             };
             live.insert(row.id);
-            let key = (scope.to_string(), session_id.clone(), row.id);
-            let cached = self.assistant_selections.get(&key).map(|entry| {
-                (
-                    entry.row.clone(),
-                    entry.selection.clone(),
-                    entry.language,
-                    entry.appearance,
-                )
-            });
+            let cached = self
+                .transcript_cache
+                .selection(scope, session_id, row.id)
+                .map(|entry| {
+                    (
+                        entry.row.clone(),
+                        entry.selection.clone(),
+                        entry.language,
+                        entry.appearance,
+                    )
+                });
             if let Some((cached_row, selection, cached_language, cached_appearance)) = cached {
                 if Arc::ptr_eq(&cached_row, row) {
                     if cached_language != language || cached_appearance != appearance {
                         configure_selection(&selection, language, appearance, cx);
-                        if let Some(entry) = self.assistant_selections.get_mut(&key) {
-                            entry.language = language;
-                            entry.appearance = appearance;
-                        }
+                        self.transcript_cache
+                            .set_selection_style(scope, session_id, row.id, language, appearance);
                     }
-                    selections.insert(key, selection);
                     continue;
                 }
                 let display_markdown = assistant_display_markdown(
@@ -5960,16 +5593,17 @@ impl DesktopRoot {
                 if cached_language != language || cached_appearance != appearance {
                     configure_selection(&selection, language, appearance, cx);
                 }
-                self.assistant_selections.insert(
-                    key.clone(),
+                self.transcript_cache.insert_selection(
+                    scope,
+                    session_id,
+                    row.id,
                     AssistantSelection {
                         row: row.clone(),
-                        selection: selection.clone(),
+                        selection,
                         language,
                         appearance,
                     },
                 );
-                selections.insert(key, selection);
                 continue;
             }
             let display_markdown = assistant_display_markdown(
@@ -6011,22 +5645,20 @@ impl DesktopRoot {
                 },
             );
             self._subscriptions.push(subscription);
-            self.assistant_selections.insert(
-                key.clone(),
+            self.transcript_cache.insert_selection(
+                scope,
+                session_id,
+                row.id,
                 AssistantSelection {
                     row: row.clone(),
-                    selection: selection.clone(),
+                    selection,
                     language,
                     appearance,
                 },
             );
-            selections.insert(key, selection);
         }
-        self.assistant_selections
-            .retain(|(key_scope, key_session, row_id), _| {
-                key_session != session_id || key_scope != scope || live.contains(row_id)
-            });
-        selections
+        self.transcript_cache
+            .retain_live_selections(scope, session_id, &live);
     }
 
     /// The run room's page tabs: the conversation and the trajectory ledger
@@ -6114,212 +5746,53 @@ impl DesktopRoot {
             .into_any_element()
     }
 
-    /// Header figures for the ledger: how many turns, records and calls the
-    /// run produced, and the duration it can actually back with evidence.
+    /// Header figures for the ledger, with search-input wiring kept in the root.
     fn render_trajectory_summary(
         &self,
         view: &TrajectoryView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let line = trajectory_page::SummaryLine::new(view.summary(), self.text(TextKey::Measured));
-        let metric = |label: &'static str, value: String, cx: &mut Context<Self>| {
-            h_flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_family("Lilex")
-                        .text_color(cx.theme().foreground)
-                        .child(value),
-                )
-        };
-        h_flex()
-            .id("trajectory-summary")
-            .debug_selector(|| "trajectory-summary".into())
-            .w_full()
-            .flex_none()
-            .gap(px(18.))
-            .items_center()
-            .child(metric(self.text(TextKey::Duration), line.measured, cx))
-            .child(metric(self.text(TextKey::Turns), line.turns, cx))
-            .child(metric(self.text(TextKey::Calls), line.calls, cx))
-            .child(metric(self.text(TextKey::RecordPrefix), line.records, cx))
-            .child(div().flex_1())
-            .child(
-                surface::quiet_search_input(&self.trajectory_search, window, cx)
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size(px(12.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .xsmall()
-                    .w(px(180.))
-                    .aria_label(self.text(TextKey::SearchTrajectory)),
+        let search = surface::quiet_search_input(&self.trajectory_search, window, cx)
+            .prefix(
+                Icon::new(IconName::Search)
+                    .size(px(12.))
+                    .text_color(cx.theme().muted_foreground),
             )
-            .into_any_element()
+            .xsmall()
+            .w(px(180.))
+            .aria_label(self.text(TextKey::SearchTrajectory))
+            .into_any_element();
+        crate::ui::trajectory_pane::render_summary(
+            view.summary(),
+            crate::ui::trajectory_pane::SummaryLabels {
+                measured: self.text(TextKey::Measured),
+                duration: self.text(TextKey::Duration),
+                turns: self.text(TextKey::Turns),
+                calls: self.text(TextKey::Calls),
+                records: self.text(TextKey::RecordPrefix),
+            },
+            search,
+            cx,
+        )
     }
 
-    /// The network-plot-style overview: every record as one block in the lane
-    /// its kind belongs to, with a rule at each turn boundary.
-    ///
-    /// The plot is one `canvas`: paints are cheap for a ledger of hundreds of
-    /// records. Paint and click both use `TimelineLayout`, so the visible block
-    /// and its hit target cannot drift apart.
+    /// The network-plot overview delegates its GPUI surface to `TrajectoryPane`.
     fn render_trajectory_overview(
         &mut self,
         view: &Arc<TrajectoryView>,
         matches: Option<&[usize]>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let match_set: Option<HashSet<usize>> =
-            matches.map(|matches| matches.iter().map(|index| index - 1).collect());
-        let has_filter = match_set.is_some();
-        let selected = self.trajectory_selected.and_then(|id| view.position_of(id));
-        let palette = TrajectoryPalette::new(cx);
-        let layout_view = Arc::clone(view);
-        let track = self.trajectory_track.clone();
-        let plot = canvas(
-            move |bounds, _, _| {
-                track.set((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
-                bounds
-            },
-            move |bounds, _, window, _| {
-                let track_left = bounds.origin.x + px(trajectory_page::LABELS_WIDTH);
-                let track_width = f32::from(bounds.size.width) - trajectory_page::LABELS_WIDTH;
-                if track_width <= 0. || layout_view.is_empty() {
-                    return;
-                }
-                let layout = trajectory_page::TimelineLayout::new(&layout_view, track_width);
-                // Turn rules sit behind the blocks so a boundary reads as a
-                // divider, not as another record.
-                for boundary in &layout.turn_marks {
-                    let left = track_left + px(layout.offset_of(*boundary));
-                    window.paint_quad(paint_rect(
-                        left,
-                        bounds.origin.y,
-                        px(1.),
-                        bounds.size.height,
-                        palette.rule,
-                        px(0.),
-                        None,
-                    ));
-                }
-                for span in &layout.boxes {
-                    let Some(source) = layout_view.spans().get(span.index) else {
-                        continue;
-                    };
-                    let matched = match_set
-                        .as_ref()
-                        .is_some_and(|matches| matches.contains(&source.index));
-                    let color = if source.is_error {
-                        palette.error
-                    } else {
-                        palette.lanes[source.lane.row()]
-                    };
-                    let color = if has_filter && !matched {
-                        palette.dim(color)
-                    } else {
-                        color
-                    };
-                    window.paint_quad(paint_rect(
-                        track_left + px(span.left),
-                        bounds.origin.y + px(span.top),
-                        px(span.width),
-                        px(trajectory_page::BLOCK_HEIGHT),
-                        color,
-                        px(1.),
-                        None,
-                    ));
-                }
-                if let Some(span) = selected.and_then(|index| layout.boxes.get(index)) {
-                    window.paint_quad(paint_rect(
-                        track_left + px(span.left),
-                        bounds.origin.y,
-                        px(span.width),
-                        bounds.size.height,
-                        palette.selection,
-                        px(1.),
-                        Some(palette.accent),
-                    ));
-                }
-            },
+        crate::ui::trajectory_pane::render_overview(
+            view,
+            matches,
+            self.trajectory_pane.selected(),
+            self.trajectory_track.clone(),
+            self.snapshot.language,
+            TrajectoryPalette::new(cx.theme()),
+            cx,
         )
-        .absolute()
-        .inset_0();
-        let labels: Vec<&'static str> =
-            [TextKey::InputLane, TextKey::ModelLane, TextKey::ToolsLane]
-                .into_iter()
-                .map(|key| self.text(key))
-                .collect();
-        let lanes = v_flex()
-            .w(px(trajectory_page::LABELS_WIDTH))
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .children(labels.into_iter().enumerate().map(|(index, label)| {
-                div()
-                    .h(px(trajectory_page::LANE_HEIGHT))
-                    .when(index == 0, |row| row.mt(px(trajectory_page::LANE_TOP)))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pr(px(4.))
-                    .text_size(px(10.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label)
-            }));
-        let track_width = self.trajectory_track.clone();
-        h_flex()
-            .id("trajectory-overview")
-            .debug_selector(|| "trajectory-overview".into())
-            .role(Role::Group)
-            .aria_label(self.text(TextKey::Overview))
-            .w_full()
-            .flex_none()
-            .h(px(trajectory_page::PLOT_HEIGHT))
-            .items_start()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(px(6.))
-            .overflow_hidden()
-            .bg(cx.theme().group_box)
-            .child(lanes)
-            .child(
-                div()
-                    .id("trajectory-overview-plot")
-                    .debug_selector(|| "trajectory-overview-plot".into())
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .cursor_pointer()
-                    .child(plot)
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        let (origin, width) = track_width.get();
-                        if width <= 0. {
-                            return;
-                        }
-                        let local =
-                            f32::from(event.position().x) - origin - trajectory_page::LABELS_WIDTH;
-                        let layout_view = this.trajectory_view();
-                        let layout = trajectory_page::TimelineLayout::new(&layout_view, width);
-                        if let Some(index) = layout.hit(local)
-                            && let Some(id) = layout_view.record(index).map(|record| record.id)
-                        {
-                            this.select_trajectory_record(id, cx);
-                        }
-                    })),
-            )
-            .into_any_element()
     }
 
     /// The Trajectory page: overview, ledger, and the selected record's detail.
@@ -6367,16 +5840,17 @@ impl DesktopRoot {
         let visible = self.trajectory_visible_indexes(&view);
         self.sync_trajectory_scroller(cx);
         let rows = self.trajectory_list_rows(&view);
-        self.trajectory_selected_index = rows
-            .iter()
-            .position(|row| Some(row.id) == self.trajectory_selected);
+        self.trajectory_pane.refresh_selected_index(&rows);
         let visible_count = rows.len();
         let list_state = self.trajectory_scroller.read(cx).list_state.clone();
         let row_lookup = Rc::new(rows);
         let weak = cx.weak_entity();
+        let select_record = move |record_id, cx: &mut gpui::App| {
+            let _ = weak.update(cx, |root, cx| root.select_trajectory_record(record_id, cx));
+        };
         let language = self.snapshot.language;
-        let selected = self.trajectory_selected_index;
-        let palette = LedgerPalette::new(cx);
+        let selected = self.trajectory_pane.selected_index();
+        let palette = LedgerPalette::new(cx.theme());
         let list = list(list_state.clone(), move |index, _, _| {
             let Some(row) = row_lookup.get(index) else {
                 return div().into_any_element();
@@ -6384,7 +5858,7 @@ impl DesktopRoot {
             ledger_row_element(
                 row,
                 selected == Some(index),
-                weak.clone(),
+                select_record.clone(),
                 palette,
                 language,
             )
@@ -6394,13 +5868,11 @@ impl DesktopRoot {
         let summary = self.render_trajectory_summary(&view, window, cx);
         let overview = self.render_trajectory_overview(&view, visible.as_deref(), cx);
         let trajectory_detail = self.render_trajectory_detail(&view, cx);
-        let subtitle = if self.trajectory_query.trim().is_empty() {
-            None
-        } else if visible_count == 0 {
-            Some(self.text(TextKey::NoMatchingRecords).to_string())
-        } else {
-            Some(format!("{visible_count} / {}", view.len()))
-        };
+        let subtitle = self.trajectory_pane.subtitle(
+            visible_count,
+            view.len(),
+            self.text(TextKey::NoMatchingRecords),
+        );
         v_flex()
             .id("trajectory-page")
             .debug_selector(|| "trajectory-page".into())
@@ -6457,12 +5929,9 @@ impl DesktopRoot {
             .into_any_element()
     }
 
-    /// The page footer: session totals the reference shows under the ledger.
-    ///
-    /// Each figure is dropped when its producer reported nothing to base it
-    /// on, so the bar never shows a zero it cannot back.
+    /// The page footer delegates presentation to the Trajectory surface.
     fn render_trajectory_stats(&self, view: &TrajectoryView, cx: &mut Context<Self>) -> AnyElement {
-        let line = trajectory_page::StatsLine::new(
+        crate::ui::trajectory_pane::render_stats(
             view.summary(),
             trajectory_page::StatsLabels {
                 turn: self.text(TextKey::TurnLabel),
@@ -6475,361 +5944,24 @@ impl DesktopRoot {
                 tokens: self.text(TextKey::Tokens),
                 cache_hit: self.text(TextKey::CacheHit),
             },
-        );
-        let muted = cx.theme().muted_foreground;
-        // Collect the figures that exist, then join them with the separator so
-        // a dropped figure never leaves a dangling `·`.
-        let mut figures: Vec<String> = Vec::new();
-        if let Some(turns) = line.turns {
-            figures.push(turns);
-        }
-        if let Some(rate) = line.rate {
-            figures.push(rate);
-        }
-        if let Some(tokens) = line.tokens {
-            figures.push(tokens);
-        }
-        if let Some(cache) = line.cache {
-            figures.push(cache);
-        }
-        if let Some(context) = line.context {
-            figures.push(format!("{} {context}", self.text(TextKey::ContextMeter)));
-        }
-        let mut children: Vec<AnyElement> = Vec::new();
-        for (position, figure) in figures.into_iter().enumerate() {
-            if position > 0 {
-                children.push(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .child("·")
-                        .into_any_element(),
-                );
-            }
-            children.push(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .font_family("Lilex")
-                    .text_color(muted)
-                    .child(figure)
-                    .into_any_element(),
-            );
-        }
-        h_flex()
-            .id("trajectory-stats")
-            .debug_selector(|| "trajectory-stats".into())
-            .w_full()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .pt(px(2.))
-            .children(children)
-            .into_any_element()
+            self.text(TextKey::ContextMeter),
+            cx,
+        )
     }
 
-    /// The selected record's detail panel.
-    ///
-    /// Collapsed until a record is selected, so the ledger keeps the full
-    /// width while the reader is scanning rather than inspecting. Once open it
-    /// is tabbed: each tab answers one question about the record instead of
-    /// stacking every body into a single column.
+    /// The selected record's detail panel, rendered by the Trajectory surface.
     fn render_trajectory_detail(
         &self,
         view: &TrajectoryView,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let record = self.trajectory_selected_record(view)?;
-        let row_id = record.row;
-        let language = self.snapshot.language;
-
-        // A labelled value row: `label        value` on one line, the way the
-        // reference panel reads.
-        let attribute = |label: &'static str, value: Option<String>, cx: &mut Context<Self>| {
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .w(px(88.))
-                        .flex_none()
-                        .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                        .font_family("Lilex")
-                        .child(
-                            value.unwrap_or_else(|| self.text(TextKey::DetailNoValue).to_string()),
-                        ),
-                )
-        };
-        // A monospace body block: payloads, results, schema.
-        let block = |id: &'static str, body: Option<String>, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .w_full()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().group_box)
-                .p(px(8.))
-                // Matches the composer's text rather than shrinking the body:
-                // this panel shows the same bytes the tool card does, and the
-                // two must not disagree about how they read.
-                .text_size(gpui::rems(crate::theme::BODY_TEXT_SIZE_REM))
-                .font_family("Lilex")
-                .child(body.unwrap_or_else(|| self.text(TextKey::DetailNoValue).to_string()))
-        };
-
-        let timing = record.duration_ms.map(trajectory_page::format_duration);
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .rounded(px(4.))
-                    .bg(cx.theme().accent)
-                    .px(px(6.))
-                    .py(px(1.))
-                    .text_size(px(9.5))
-                    .font_semibold()
-                    .font_family("Lilex")
-                    .text_color(cx.theme().link)
-                    .child(record.kind.label()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(10.))
-                    .font_family("Lilex")
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{} {} · {} {}",
-                        self.text(TextKey::TurnPrefix),
-                        record.turn,
-                        i18n::text(language, TextKey::Steps),
-                        record.step
-                    )),
-            )
-            .child(
-                div()
-                    .id("trajectory-detail-close")
-                    .debug_selector(|| "trajectory-detail-close".into())
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(self.text(TextKey::DetailClose))
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .hover(|style| style.bg(cx.theme().muted))
-                    .child("×")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.trajectory_selected = None;
-                        this.trajectory_selected_index = None;
-                        cx.notify();
-                    })),
-            );
-
-        let active = self.trajectory_tab;
-        let tabs = h_flex()
-            .id("trajectory-detail-tabs")
-            .debug_selector(|| "trajectory-detail-tabs".into())
-            .role(Role::TabList)
-            .w_full()
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .children(TrajectoryDetailTab::ALL.into_iter().map(|tab| {
-                let selected = tab == active;
-                div()
-                    .id(SharedString::from(tab.selector()))
-                    .debug_selector(move || tab.selector().to_string())
-                    .role(Role::Tab)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(self.text(tab.label_key()))
-                    .cursor_pointer()
-                    .border_b_2()
-                    .when(selected, |tab| tab.border_color(cx.theme().link))
-                    .when(!selected, |tab| tab.border_color(gpui::transparent_black()))
-                    .px(px(7.))
-                    .pb(px(4.))
-                    .text_size(px(11.))
-                    .when(selected, |tab| tab.text_color(cx.theme().link))
-                    .when(!selected, |tab| tab.text_color(cx.theme().muted_foreground))
-                    .hover(|style| style.text_color(cx.theme().foreground))
-                    .child(self.text(tab.label_key()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.trajectory_tab = tab;
-                        cx.notify();
-                    }))
-            }));
-
-        let body: AnyElement = match active {
-            TrajectoryDetailTab::Summary => v_flex()
-                .id("trajectory-tab-body-summary")
-                .debug_selector(|| "trajectory-tab-body-summary".into())
-                .w_full()
-                .gap(px(7.))
-                .child(attribute(
-                    self.text(TextKey::DetailHierarchy),
-                    Some(format!(
-                        "{} {} · {} {}",
-                        self.text(TextKey::TurnPrefix),
-                        record.turn,
-                        self.text(TextKey::RecordPrefix),
-                        record.index
-                    )),
-                    cx,
-                ))
-                .child(attribute(
-                    self.text(TextKey::RecordStatus),
-                    Some(record.status_label().to_string()),
-                    cx,
-                ))
-                .child(attribute(
-                    self.text(TextKey::DetailStarted),
-                    record.at.as_ref().map(|at| at.to_string()),
-                    cx,
-                ))
-                .child(attribute(
-                    self.text(TextKey::DetailDuration),
-                    timing.clone(),
-                    cx,
-                ))
-                .into_any_element(),
-            TrajectoryDetailTab::Payload => v_flex()
-                .id("trajectory-tab-body-payload")
-                .debug_selector(|| "trajectory-tab-body-payload".into())
-                .w_full()
-                .gap(px(7.))
-                .child(block(
-                    "trajectory-field-Payload",
-                    record.input.as_ref().map(|body| body.to_string()),
-                    cx,
-                ))
-                .into_any_element(),
-            TrajectoryDetailTab::Result => v_flex()
-                .id("trajectory-tab-body-result")
-                .debug_selector(|| "trajectory-tab-body-result".into())
-                .w_full()
-                .gap(px(7.))
-                .child(block(
-                    "trajectory-field-Result",
-                    record.output.as_ref().map(|body| body.to_string()),
-                    cx,
-                ))
-                .into_any_element(),
-            TrajectoryDetailTab::Schema => v_flex()
-                .id("trajectory-tab-body-schema")
-                .debug_selector(|| "trajectory-tab-body-schema".into())
-                .w_full()
-                .gap(px(7.))
-                .child(attribute(
-                    self.text(TextKey::DetailSchema),
-                    record.tool_name.as_ref().map(|name| name.to_string()),
-                    cx,
-                ))
-                .when_some(
-                    record.tool_id.as_ref().map(|id| id.to_string()),
-                    |body, id| body.child(attribute("ID", Some(id), cx)),
-                )
-                .into_any_element(),
-            TrajectoryDetailTab::Timing => v_flex()
-                .id("trajectory-tab-body-timing")
-                .debug_selector(|| "trajectory-tab-body-timing".into())
-                .w_full()
-                .gap(px(7.))
-                .child(attribute(
-                    self.text(TextKey::DetailDuration),
-                    Some(match timing {
-                        Some(timing) => {
-                            format!("{} · {}", timing, self.text(TextKey::Measured))
-                        }
-                        None => self.text(TextKey::NoRecordedDuration).to_string(),
-                    }),
-                    cx,
-                ))
-                .into_any_element(),
-        };
-
-        v_flex()
-            .id("trajectory-detail")
-            .debug_selector(|| "trajectory-detail".into())
-            .role(Role::Complementary)
-            .aria_label(self.text(TextKey::RecordDetail))
-            .w(px(320.))
-            .flex_none()
-            .h_full()
-            .min_h_0()
-            .gap(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .p(px(14.))
-            .child(header)
-            .child(tabs)
-            .child(
-                v_flex()
-                    .id("trajectory-detail-body")
-                    .debug_selector(|| "trajectory-detail-body".into())
-                    .flex_1()
-                    .min_h_0()
-                    // A tool result can run to hundreds of lines. Without a
-                    // scroll owner the body lets that content set its height,
-                    // and the text paints straight past the column over the
-                    // ledger. Tracking the scroll bounds it to the column.
-                    .overflow_y_scroll()
-                    .track_scroll(&self.trajectory_detail_scroll)
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(12.))
-                            .font_semibold()
-                            .child(record.text.to_string()),
-                    )
-                    .child(body),
-            )
-            .child(
-                div()
-                    .id("trajectory-detail-open")
-                    .debug_selector(|| "trajectory-detail-open".into())
-                    .role(Role::Button)
-                    .focusable()
-                    .tab_stop(true)
-                    .aria_label(self.text(TextKey::OpenReader))
-                    .cursor_pointer()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(11.))
-                    .text_color(cx.theme().link)
-                    .hover(|style| style.bg(cx.theme().muted))
-                    .child(self.text(TextKey::OpenInChat))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_transcript_row_reader(row_id, cx);
-                    })),
-            )
-            .into_any_element()
-            .into()
+        Some(crate::ui::trajectory_pane::render_detail(
+            self.trajectory_selected_record(view)?,
+            self.trajectory_pane.tab(),
+            self.snapshot.language,
+            &self.trajectory_detail_scroll,
+            cx,
+        ))
     }
 
     fn render_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -6893,16 +6025,15 @@ impl DesktopRoot {
                 .into_any_element();
         }
         let session_id = self.transcript_session_id();
-        self.touch_transcript_session_cache(&session_id);
+        self.transcript_cache.touch_session(&session_id);
         let process_rows = transcript.iter().cloned().collect::<Vec<_>>();
         let process_layout = Arc::new(build_process_layout(&process_rows));
-        let assistant_selections =
-            self.sync_assistant_selections(&transcript, "main", &session_id, window, cx);
+        self.sync_assistant_selections(&transcript, "main", &session_id, window, cx);
         let row_views = self.sync_transcript_row_views(
             &transcript,
             &session_id,
             snapshot.clone(),
-            &assistant_selections,
+            "main",
             &process_layout.yielded_plans,
             cx,
         );
@@ -6941,11 +6072,7 @@ impl DesktopRoot {
             .session
             .id
             .as_ref()
-            .map(|id| {
-                let raw = id.0.to_string();
-                let short = raw.rsplit('-').next().unwrap_or(&raw);
-                short[..short.len().min(4)].to_uppercase()
-            })
+            .map(|id| crate::ui::session_rail::short_session_badge(&id.0))
             .unwrap_or_else(|| "—".to_string());
         let elapsed = self
             .snapshot
@@ -6992,16 +6119,16 @@ impl DesktopRoot {
                             } else {
                                 cx.theme().muted_foreground
                             }))
-                            .child(div().font_family("Lilex").child(format!(
+                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
                                 "{} {session_label}",
                                 self.text(TextKey::RunLabel).to_uppercase()
                             )))
                             .child(div().h(px(1.)).w(px(16.)).bg(cx.theme().border))
-                            .child(div().font_family("Lilex").child(format!(
+                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
                                 "{elapsed} {}",
                                 self.text(TextKey::ElapsedLabel).to_uppercase()
                             )))
-                            .child(div().font_family("Lilex").child(format!(
+                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
                                 "{} {turns}",
                                 self.text(TextKey::TurnLabel).to_uppercase()
                             ))),
@@ -7015,7 +6142,7 @@ impl DesktopRoot {
                             * self.snapshot.text_scale;
                         div()
                             .max_w(px(900.))
-                            .font_family("SF Pro Display")
+                            .font_family(theme::DISPLAY_FONT_FAMILY)
                             .font_semibold()
                             .when(cjk_title, |title| {
                                 title
@@ -7068,26 +6195,24 @@ impl DesktopRoot {
         transcript: &TranscriptView,
         session_id: &SessionId,
         snapshot: Arc<DesktopSnapshot>,
-        assistant_selections: &HashMap<(String, SessionId, RowId), Entity<SelectionActions>>,
+        scope: &str,
         yielded_plans: &HashSet<RowId>,
         cx: &mut Context<Self>,
     ) -> Vec<Entity<TranscriptRowView>> {
         let live = transcript.iter().map(|row| row.id).collect::<HashSet<_>>();
-        self.transcript_rows.retain(|(cached_session, row_id), _| {
-            cached_session != session_id || live.contains(row_id)
-        });
+        self.transcript_cache.retain_live_rows(session_id, &live);
         let mut views = Vec::with_capacity(transcript.len());
         for row in transcript.iter() {
-            let key = (session_id.clone(), row.id);
-            let selection = assistant_selections
-                .get(&("main".to_string(), session_id.clone(), row.id))
-                .cloned();
+            let selection = self
+                .transcript_cache
+                .selection(scope, session_id, row.id)
+                .map(|entry| entry.selection.clone());
             let thinking_open = self
-                .expanded_thinking
-                .contains(&(session_id.clone(), row.id));
+                .transcript_cache
+                .is_thinking_expanded(session_id, row.id);
             let plan_yields = yielded_plans.contains(&row.id);
-            let cached_view = self.transcript_rows.get(&key).cloned();
-            let needs_update = self.pending_row_updates.contains(&row.id)
+            let cached_view = self.transcript_cache.row(session_id, row.id).cloned();
+            let needs_update = self.transcript_cache.is_dirty(row.id)
                 || cached_view
                     .as_ref()
                     .is_none_or(|view| !Arc::ptr_eq(&view.read(cx).row, row));
@@ -7125,12 +6250,13 @@ impl DesktopRoot {
                     gate_focus: cx.focus_handle(),
                     hovered: false,
                 });
-                self.transcript_rows.insert(key, view.clone());
+                self.transcript_cache
+                    .insert_row(session_id, row.id, view.clone());
                 view
             };
             views.push(view);
         }
-        self.pending_row_updates.clear();
+        self.transcript_cache.clear_dirty();
         views
     }
 
@@ -7141,7 +6267,8 @@ impl DesktopRoot {
     /// opacity is derived from is what actually proves the reveal.
     #[cfg(test)]
     fn hover_reveals_row(&self, row_id: u64, cx: &mut Context<Self>) -> Option<bool> {
-        self.transcript_rows
+        self.transcript_cache
+            .rows_ref()
             .values()
             .find(|view| view.read(cx).row.id.value() == row_id)
             .map(|view| view.read(cx).hovered)
@@ -7150,7 +6277,8 @@ impl DesktopRoot {
     /// Whether the row at `row_id` offers the Fork action at all.
     #[cfg(test)]
     fn row_offers_fork(&self, row_id: u64, cx: &mut Context<Self>) -> Option<bool> {
-        self.transcript_rows
+        self.transcript_cache
+            .rows_ref()
             .values()
             .find(|view| view.read(cx).row.id.value() == row_id)
             .map(|view| view.read(cx).offers_fork())
@@ -7251,7 +6379,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(match self.snapshot.language {
                                 tact_catalog::CatalogLocale::En => "INSPECTOR",
@@ -7296,7 +6424,7 @@ impl DesktopRoot {
     fn kicker(text: impl Into<SharedString>, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
         div()
             .text_size(px(10.))
-            .font_family("Lilex")
+            .font_family(theme::MONO_FONT_FAMILY)
             .text_color(cx.theme().muted_foreground)
             .child(text.into())
     }
@@ -7308,7 +6436,7 @@ impl DesktopRoot {
     ) -> impl IntoElement {
         div()
             .text_size(px(11.))
-            .font_family("Lilex")
+            .font_family(theme::MONO_FONT_FAMILY)
             .when(accent, |line| line.text_color(cx.theme().primary))
             .when(!accent, |line| line.text_color(cx.theme().muted_foreground))
             .truncate()
@@ -7521,7 +6649,7 @@ impl DesktopRoot {
                                                 .border_1()
                                                 .border_color(cx.theme().primary)
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(cx.theme().link)
                                                 .flex()
                                                 .items_center()
@@ -7564,10 +6692,7 @@ impl DesktopRoot {
                             .child(Self::kicker("LIVE", cx)),
                     )
                     .child(signal_row(
-                        match self.snapshot.language {
-                            tact_catalog::CatalogLocale::En => "Main agent",
-                            tact_catalog::CatalogLocale::Zh => "主代理",
-                        },
+                        self.text(TextKey::MainAgent),
                         phase.to_string(),
                         cx.theme().success,
                         cx,
@@ -7725,7 +6850,7 @@ impl DesktopRoot {
                 div()
                     .pt(px(4.))
                     .text_size(px(10.))
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_color(cx.theme().muted_foreground)
                     .child(match self.snapshot.language {
                         tact_catalog::CatalogLocale::En => {
@@ -7771,7 +6896,7 @@ impl DesktopRoot {
                             .id("background-inspector-running")
                             .debug_selector(|| "background-inspector-running".into())
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{running}/{}", tasks.len())),
                     ),
@@ -8598,7 +7723,7 @@ impl DesktopRoot {
                             if let Some(row) = this.snapshot.transcript.get(index) {
                                 let session_id = this.transcript_session_id();
                                 if let Some(view) =
-                                    this.transcript_rows.get(&(session_id, row.id)).cloned()
+                                    this.transcript_cache.row(&session_id, row.id).cloned()
                                 {
                                     let focus = view.read(cx).gate_focus.clone();
                                     focus.focus(window, cx);
@@ -8696,7 +7821,7 @@ impl DesktopRoot {
                             div()
                                 .flex_none()
                                 .text_xs()
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(count.to_string()),
                         )
@@ -8736,7 +7861,7 @@ impl DesktopRoot {
                         div()
                             .flex_none()
                             .text_xs()
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{painted:02}")),
                     )
@@ -9015,7 +8140,7 @@ impl DesktopRoot {
         div()
             .flex_none()
             .text_xs()
-            .font_family("Lilex")
+            .font_family(theme::MONO_FONT_FAMILY)
             .text_color(cx.theme().muted_foreground)
             .child(parts.join("  "))
             .into_any_element()
@@ -9144,7 +8269,7 @@ impl DesktopRoot {
         let locale = self.snapshot.language;
         let selected = self.snapshot.composer.effort.as_deref().map(str::to_string);
         let model = self.snapshot.composer.model.to_string();
-        let choices = setting_choices(SettingId::ReasoningEffort, locale, Some(&model));
+        let choices = settings::choices(SettingId::ReasoningEffort, locale, Some(&model));
         let current_label = selected.as_ref().and_then(|value| {
             choices
                 .iter()
@@ -9458,7 +8583,7 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{}", overlay.suggestions.len())),
                     ),
@@ -9911,80 +9036,41 @@ impl DesktopRoot {
         let overlay = self.overlay.clone()?;
         match overlay {
             Overlay::CommandCenter => {
-                let compact = f32::from(window.viewport_size().height) < 420.0;
-                if compact {
-                    self.command_search
-                        .update(cx, |search, cx| search.set_caption(None, cx));
-                } else {
-                    let total =
-                        tact_desktop_core::catalog_entries(tact_catalog::builtins()).count();
-                    let caption = match self.snapshot.language {
-                        tact_catalog::CatalogLocale::En => format!(
-                            "{} · {} OF {} · TYPE TO SEARCH",
-                            if self.command_query.trim().is_empty() {
-                                "RECENT COMMANDS"
-                            } else {
-                                "RESULTS"
-                            },
-                            self.command_hit_count,
-                            total
-                        ),
-                        tact_catalog::CatalogLocale::Zh => format!(
-                            "{} · {} / {} · 输入以搜索",
-                            if self.command_query.trim().is_empty() {
-                                "最近命令"
-                            } else {
-                                "搜索结果"
-                            },
-                            self.command_hit_count,
-                            total
-                        ),
-                    };
-                    self.command_search.update(cx, |search, cx| {
-                        search.set_caption(Some(caption.into()), cx)
-                    });
-                }
-                Some(
-                    v_flex()
-                        .id("command-center-overlay")
-                        .debug_selector(|| "command-center-overlay".into())
-                        .role(Role::Dialog)
-                        .aria_label(self.text(TextKey::CommandCenter))
-                        .w(px(
-                            (f32::from(window.viewport_size().width) - 32.0).clamp(320.0, 700.0)
-                        ))
-                        .max_h(overlay_height(window, 620.))
-                        .gap(px(10.))
-                        .px(px(15.))
-                        .pt(px(14.))
-                        .pb(px(10.))
-                        .rounded(px(13.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().popover)
-                        .shadow_lg()
-                        .overflow_y_scroll()
-                        .child(self.command_search.clone())
-                        .when(!compact, |dialog| {
-                            let hints = match self.snapshot.language {
-                                tact_catalog::CatalogLocale::En => {
-                                    ["↑↓ move", "↵ run", "Esc close"]
-                                }
-                                tact_catalog::CatalogLocale::Zh => {
-                                    ["↑↓ 移动", "↵ 运行", "Esc 关闭"]
-                                }
-                            };
-                            dialog.child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_3()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .children(hints),
-                            )
-                        })
-                        .into_any_element(),
-                )
+                let compact = command_center::is_compact(f32::from(window.viewport_size().height));
+                // The caption is the palette's group label; it is only built
+                // when the dialog is tall enough to show it, which is also the
+                // only case that pays for counting the catalog.
+                // The catalog count is what both the caption and the spoken
+                // summary report, so it is computed once.
+                let total = tact_desktop_core::catalog_entries(tact_catalog::builtins()).count();
+                let caption: Option<String> = (!compact).then(|| {
+                    command_center::caption(
+                        self.snapshot.language,
+                        &self.command_query,
+                        self.command_hit_count,
+                        total,
+                    )
+                });
+                let description = command_center::summary(
+                    self.snapshot.language,
+                    &self.command_query,
+                    self.command_hit_count,
+                    total,
+                );
+                self.command_search.update(cx, |search, cx| {
+                    search.set_caption(caption.clone().map(Into::into), cx)
+                });
+                Some(command_center::render(
+                    command_center::CommandCenterScene {
+                        search: self.command_search.clone(),
+                        aria_label: self.text(TextKey::CommandCenter).into(),
+                        aria_description: description.into(),
+                        viewport_width: f32::from(window.viewport_size().width),
+                        max_height: overlay_height(window, 620.),
+                        hints: (!compact).then(|| command_center::hints(self.snapshot.language)),
+                    },
+                    cx,
+                ))
             }
             Overlay::Settings => Some(self.render_settings_overlay(window, cx)),
             Overlay::Form(form) => {
@@ -10682,21 +9768,19 @@ impl DesktopRoot {
             .as_ref()
             .map(yielded_plans_of)
             .unwrap_or_default();
-        let selections = transcript
-            .as_ref()
-            .map(|transcript| {
-                self.sync_assistant_selections(transcript, &child_id, &session_id, window, cx)
-            })
-            .unwrap_or_default();
+        if let Some(transcript) = transcript.as_ref() {
+            self.sync_assistant_selections(transcript, &child_id, &session_id, window, cx);
+        }
         let rows = transcript
             .as_ref()
             .map(|transcript| {
                 transcript
                     .iter()
                     .map(|row| {
-                        let selection = selections
-                            .get(&(child_id.clone(), session_id.clone(), row.id))
-                            .cloned();
+                        let selection = self
+                            .transcript_cache
+                            .selection(&child_id, &session_id, row.id)
+                            .map(|entry| entry.selection.clone());
                         transcript_row_element(
                             row,
                             &self.snapshot,
@@ -10747,7 +9831,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(match self.snapshot.language {
                                                 tact_catalog::CatalogLocale::En => "SUBAGENT",
@@ -10802,7 +9886,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().success)
                                             .child(phase),
                                     ),
@@ -10810,15 +9894,12 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
                                         "{} {}",
                                         self.snapshot.runtime.turns_taken,
-                                        match self.snapshot.language {
-                                            tact_catalog::CatalogLocale::En => "turns",
-                                            tact_catalog::CatalogLocale::Zh => "轮",
-                                        }
+                                        self.text(TextKey::TurnsUnit)
                                     )),
                             ),
                     ),
@@ -10857,9 +9938,8 @@ impl DesktopRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let settings = crate::ui::settings::rows("")
-            .map(|row| {
-                let setting = row.id;
+        let setting_rows = crate::ui::settings::rows("")
+            .map(|setting| {
                 let descriptor = tact_catalog::builtins()
                     .get(&CommandId::Setting(setting))
                     .expect("every setting has a catalog descriptor");
@@ -10905,13 +9985,16 @@ impl DesktopRoot {
                                             .truncate()
                                             .text_xs()
                                             .font_semibold()
-                                            .child(setting_display_value(setting, &self.snapshot)),
+                                            .child(settings::display_value(
+                                                setting,
+                                                &self.snapshot,
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.))
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(setting_mode_label(
+                                            .child(settings::mode_label(
                                                 setting,
                                                 self.snapshot.language,
                                             )),
@@ -10980,7 +10063,7 @@ impl DesktopRoot {
                     .debug_selector(|| "settings-list".into())
                     .gap_1()
                     .overflow_y_scroll()
-                    .children(settings),
+                    .children(setting_rows),
             )
             .into_any_element()
     }
@@ -11129,13 +10212,13 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(TextKey::SlashCommand)),
                     )
                     .child(
                         div()
-                            .font_family("SF Pro Display")
+                            .font_family(theme::DISPLAY_FONT_FAMILY)
                             .text_size(px(26.))
                             .font_semibold()
                             .child(match self.snapshot.language {
@@ -11185,14 +10268,14 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(TextKey::HookSources)),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "{pending_sources} {}",
@@ -11313,97 +10396,72 @@ impl DesktopRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let manage = self.extension_manage;
-        let enabled_count = match tab {
-            ExtensionsTab::Skills => self
-                .snapshot
-                .extensions
-                .snapshot
-                .skills
-                .iter()
-                .filter(|skill| skill.enabled)
-                .count(),
-            ExtensionsTab::Plugins => self
-                .snapshot
-                .extensions
-                .snapshot
-                .plugins
-                .iter()
-                .filter(|plugin| plugin.enabled)
-                .count(),
-            ExtensionsTab::Mcp => match &self.snapshot.surface {
-                Some(SurfaceSnapshot::McpServers(servers)) => servers
-                    .iter()
-                    .filter(|server| {
-                        matches!(
-                            server.status,
-                            tact_desktop_core::McpServerStatusSnapshot::Connected { .. }
-                        )
-                    })
-                    .count(),
-                _ => 0,
-            },
-            ExtensionsTab::Hooks => 0,
-        };
+        let enabled_count = extensions::enabled_count(
+            tab,
+            self.snapshot.surface.as_ref(),
+            &self.snapshot.extensions.snapshot,
+        );
         let has_table_rows = if manage {
             self.sync_extensions_table(tab, window, cx)
         } else {
             true
         };
-        let query = self.extension_query.clone();
-        let matches = |value: &str| crate::ui::extensions::matches_extension(&query, value);
+        let query = self.extension_query.trim();
         // Hooks has its own sheet and is not a tab in the design's
         // Extensions popover/manager.
-        let tabs = [
-            (ExtensionsTab::Mcp, self.text(TextKey::Mcp)),
-            (ExtensionsTab::Skills, self.text(TextKey::Skills)),
-            (ExtensionsTab::Plugins, self.text(TextKey::Plugins)),
-        ]
-        .into_iter()
-        .map(|(candidate, label)| {
-            div()
-                .id(SharedString::from(format!("extensions-tab-{label}")))
-                .role(Role::Tab)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-                .aria_label(label)
-                .aria_selected(candidate == tab)
-                .cursor_pointer()
-                .rounded(px(0.))
-                .px(px(10.))
-                .pt(px(8.))
-                .pb(px(7.))
-                .text_size(px(12.))
-                .when(candidate == tab, |button| {
-                    button
-                        .text_color(cx.theme().foreground)
-                        .border_b_2()
-                        .border_color(cx.theme().primary)
-                })
-                .when(candidate != tab, |button| {
-                    button.text_color(cx.theme().muted_foreground)
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(Overlay::Extensions(current)) = &mut this.overlay {
-                        *current = candidate;
-                    } else {
-                        this.open_overlay(Overlay::Extensions(candidate));
-                    }
-                    let id = match candidate {
-                        ExtensionsTab::Mcp => CommandId::Builtin(BuiltinCommand::Mcp),
-                        ExtensionsTab::Skills => CommandId::Builtin(BuiltinCommand::Skill),
-                        ExtensionsTab::Plugins => CommandId::Builtin(BuiltinCommand::Plugin),
-                        ExtensionsTab::Hooks => CommandId::Builtin(BuiltinCommand::Hooks),
-                    };
-                    this.dispatch(DesktopIntent::InvokeCommand {
-                        id,
-                        args: CommandArguments::default(),
-                    });
-                    cx.notify();
-                }))
-        })
-        .collect::<Vec<_>>();
+        let tabs = extensions::TABS
+            .into_iter()
+            .map(|candidate| {
+                (
+                    candidate,
+                    extensions::tab_label(candidate, self.snapshot.language),
+                )
+            })
+            .map(|(candidate, label)| {
+                div()
+                    .id(SharedString::from(format!("extensions-tab-{label}")))
+                    .role(Role::Tab)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
+                    .aria_label(label)
+                    .aria_selected(candidate == tab)
+                    .cursor_pointer()
+                    .rounded(px(0.))
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(7.))
+                    .text_size(px(12.))
+                    .when(candidate == tab, |button| {
+                        button
+                            .text_color(cx.theme().foreground)
+                            .border_b_2()
+                            .border_color(cx.theme().primary)
+                    })
+                    .when(candidate != tab, |button| {
+                        button.text_color(cx.theme().muted_foreground)
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(Overlay::Extensions(current)) = &mut this.overlay {
+                            *current = candidate;
+                        } else {
+                            this.open_overlay(Overlay::Extensions(candidate));
+                        }
+                        let id = match candidate {
+                            ExtensionsTab::Mcp => CommandId::Builtin(BuiltinCommand::Mcp),
+                            ExtensionsTab::Skills => CommandId::Builtin(BuiltinCommand::Skill),
+                            ExtensionsTab::Plugins => CommandId::Builtin(BuiltinCommand::Plugin),
+                            ExtensionsTab::Hooks => CommandId::Builtin(BuiltinCommand::Hooks),
+                        };
+                        this.dispatch(DesktopIntent::InvokeCommand {
+                            id,
+                            args: CommandArguments::default(),
+                        });
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
 
         let mut rows = Vec::new();
         match tab {
@@ -11411,17 +10469,7 @@ impl DesktopRoot {
                 if let Some(surface) = &self.snapshot.surface {
                     match surface {
                         SurfaceSnapshot::McpServers(servers) => {
-                            let mut matched = servers
-                                .iter()
-                                .filter(|server| matches(&server.name))
-                                .collect::<Vec<_>>();
-                            matched.sort_by_key(|server| {
-                                -crate::ui::extensions::score_extension(
-                                    &query,
-                                    &[&server.name, &server.transport],
-                                )
-                            });
-                            for server in matched {
+                            for server in ranked_mcp_servers(query, servers) {
                                 let name = server.name.clone();
                                 let auth_name = name.clone();
                                 let remove_name = name.clone();
@@ -11517,7 +10565,7 @@ impl DesktopRoot {
                             }
                         }
                         SurfaceSnapshot::McpPrompts(prompts) => {
-                            for prompt in prompts.iter().filter(|prompt| matches(&prompt.name)) {
+                            for prompt in ranked_mcp_prompts(query, prompts) {
                                 if let Some(error) = &prompt.error {
                                     rows.push(
                                         div()
@@ -11593,10 +10641,7 @@ impl DesktopRoot {
                                                     "run-mcp-prompt-{}/{}",
                                                     prompt.server, prompt.name
                                                 ),
-                                                match self.snapshot.language {
-                                                    tact_catalog::CatalogLocale::En => "Run",
-                                                    tact_catalog::CatalogLocale::Zh => "运行",
-                                                },
+                                                self.text(TextKey::Run),
                                                 DesktopIntent::InvokeCommand {
                                                     id: CommandId::BuiltinPath {
                                                         root: BuiltinCommand::Mcp,
@@ -11618,10 +10663,7 @@ impl DesktopRoot {
                                                     "run-mcp-prompt-{}/{}",
                                                     prompt.server, prompt.name
                                                 ),
-                                                match self.snapshot.language {
-                                                    tact_catalog::CatalogLocale::En => "Run",
-                                                    tact_catalog::CatalogLocale::Zh => "运行",
-                                                },
+                                                self.text(TextKey::Run),
                                                 FormAction::McpPrompt {
                                                     server: prompt.server.clone(),
                                                     name: prompt.name.clone(),
@@ -11782,21 +10824,7 @@ impl DesktopRoot {
                 }
             }
             ExtensionsTab::Plugins => {
-                let mut matched = self
-                    .snapshot
-                    .extensions
-                    .snapshot
-                    .plugins
-                    .iter()
-                    .filter(|plugin| matches(&plugin.name))
-                    .collect::<Vec<_>>();
-                matched.sort_by_key(|plugin| {
-                    -crate::ui::extensions::score_extension(
-                        &query,
-                        &[&plugin.name, &plugin.marketplace],
-                    )
-                });
-                for plugin in matched {
+                for plugin in ranked_plugins(query, &self.snapshot.extensions.snapshot.plugins) {
                     rows.push(
                         h_flex()
                             .justify_between()
@@ -11898,13 +10926,8 @@ impl DesktopRoot {
                     )
                     .into_any_element(),
                 );
-                for marketplace in self
-                    .snapshot
-                    .extensions
-                    .snapshot
-                    .marketplaces
-                    .iter()
-                    .filter(|marketplace| matches(&marketplace.name))
+                for marketplace in
+                    ranked_marketplaces(query, &self.snapshot.extensions.snapshot.marketplaces)
                 {
                     let name = marketplace.name.clone();
                     rows.push(
@@ -11959,20 +10982,7 @@ impl DesktopRoot {
             }
             ExtensionsTab::Hooks => {
                 if let Some(SurfaceSnapshot::Hooks(hooks)) = &self.snapshot.surface {
-                    let mut matched = hooks
-                        .trusted
-                        .iter()
-                        .map(|hook| (hook, false))
-                        .chain(hooks.pending.iter().map(|hook| (hook, true)))
-                        .filter(|(hook, _)| matches(&hook.source))
-                        .collect::<Vec<_>>();
-                    matched.sort_by_key(|(hook, _)| {
-                        -crate::ui::extensions::score_extension(
-                            &query,
-                            &[&hook.source, &hook.command],
-                        )
-                    });
-                    for (hook, pending) in matched {
+                    for (hook, pending) in ranked_hooks(query, hooks) {
                         let source = hook.source.clone();
                         let mut row = v_flex()
                             .gap_0p5()
@@ -12081,33 +11091,17 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(match (self.snapshot.language, manage) {
-                                        (tact_catalog::CatalogLocale::En, true) => {
-                                            "EXTENSIONS MANAGER"
-                                        }
-                                        (tact_catalog::CatalogLocale::Zh, true) => "扩展管理",
-                                        (tact_catalog::CatalogLocale::En, false) => "EXTENSIONS",
-                                        (tact_catalog::CatalogLocale::Zh, false) => "扩展",
-                                    }),
+                                    .child(extensions::kicker(manage, self.snapshot.language)),
                             )
                             .child(
                                 div()
-                                    .font_family("SF Pro Display")
+                                    .font_family(theme::DISPLAY_FONT_FAMILY)
                                     .when(manage, |title| title.text_size(px(26.)))
                                     .when(!manage, |title| title.text_size(px(22.)))
                                     .font_semibold()
-                                    .child(if manage {
-                                        self.text(TextKey::ManageExtensions)
-                                    } else {
-                                        match tab {
-                                            ExtensionsTab::Mcp => self.text(TextKey::Mcp),
-                                            ExtensionsTab::Skills => self.text(TextKey::Skills),
-                                            ExtensionsTab::Plugins => self.text(TextKey::Plugins),
-                                            ExtensionsTab::Hooks => self.text(TextKey::Hooks),
-                                        }
-                                    }),
+                                    .child(self.text(extensions::title(manage, tab))),
                             ),
                     )
                     .child(
@@ -12181,16 +11175,7 @@ impl DesktopRoot {
                         .justify_center()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(match (tab, self.snapshot.language) {
-                            (ExtensionsTab::Mcp, tact_catalog::CatalogLocale::En) => {
-                                "No MCP servers yet"
-                            }
-                            (ExtensionsTab::Mcp, tact_catalog::CatalogLocale::Zh) => {
-                                "还没有 MCP 服务器"
-                            }
-                            (_, tact_catalog::CatalogLocale::En) => self.text(TextKey::NoItems),
-                            (_, tact_catalog::CatalogLocale::Zh) => self.text(TextKey::NoItems),
-                        })
+                        .child(extensions::empty_label(tab, true, self.snapshot.language))
                         .into_any_element()
                 }
             } else if rows.is_empty() {
@@ -12204,7 +11189,7 @@ impl DesktopRoot {
                     .justify_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.text(TextKey::NoItems))
+                    .child(extensions::empty_label(tab, false, self.snapshot.language))
                     .into_any_element()
             } else {
                 v_flex()
@@ -12225,39 +11210,14 @@ impl DesktopRoot {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(cx.theme().muted_foreground)
-                            .child(if manage {
-                                if tab == ExtensionsTab::Skills {
-                                    match self.snapshot.language {
-                                        tact_catalog::CatalogLocale::En => {
-                                            "Enter or Space toggles · hidden skills stay runnable"
-                                        }
-                                        tact_catalog::CatalogLocale::Zh => {
-                                            "Enter 或 Space 切换 · 隐藏后仍可运行"
-                                        }
-                                    }
-                                    .to_string()
-                                } else {
-                                    self.text(TextKey::ChangesApply).to_string()
-                                }
-                            } else if tab == ExtensionsTab::Skills {
-                                match self.snapshot.language {
-                                    tact_catalog::CatalogLocale::En => {
-                                        format!("{enabled_count} enabled · Type to filter, Enter inserts the first match")
-                                    }
-                                    tact_catalog::CatalogLocale::Zh => {
-                                        format!(
-                                            "{enabled_count} 已启用 · 输入筛选，Enter 插入第一个匹配项"
-                                        )
-                                    }
-                                }
-                            } else {
-                                format!(
-                                    "{enabled_count} {}",
-                                    self.text(TextKey::Enabled).to_lowercase()
-                                )
-                            }),
+                            .child(extensions::footer_hint(
+                                tab,
+                                manage,
+                                self.snapshot.language,
+                                enabled_count,
+                            )),
                     )
                     .when(manage, |row| {
                         row.child(
@@ -12340,253 +11300,199 @@ impl DesktopRoot {
             &manager_view,
         );
         let visible_count = filtered.len();
-        let mut project_counts: HashMap<ProjectId, usize> = HashMap::new();
-        for session in &filtered {
-            *project_counts
-                .entry(session.project_id.clone())
-                .or_default() += 1;
-        }
         let query_active = !self.snapshot.sessions.query.trim().is_empty();
-        let mut previous_project = None;
-        let rows = filtered
+        let session_rows = session_manager::session_rows(
+            session_manager::ManagerListView {
+                projects: &self.snapshot.projects,
+                current_project: &self.snapshot.project,
+                current_session: self.snapshot.session.id.as_ref(),
+                collapsed: &self.collapsed_session_projects,
+                query_active,
+                switching,
+                locale: self.snapshot.language,
+                now: chrono::Utc::now(),
+            },
+            &filtered,
+        );
+        let rows = session_rows
             .into_iter()
-            .flat_map(|session| {
-                let mut output = Vec::new();
-                let collapsed = !query_active
-                    && self
-                        .collapsed_session_projects
-                        .contains(&session.project_id);
-                if previous_project.as_ref() != Some(&session.project_id) {
-                    let project_name = self
-                        .snapshot
-                        .projects
-                        .iter()
-                        .find(|project| project.id.as_ref() == Some(&session.project_id))
-                        .map(project_identity_label)
-                        .or_else(|| {
-                            (self.snapshot.project.id.as_ref() == Some(&session.project_id))
-                                .then(|| project_identity_label(&self.snapshot.project))
-                        })
-                        .or_else(|| {
-                            session
-                                .root_dir
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| "—".into());
-                    let count = project_counts
-                        .get(&session.project_id)
-                        .copied()
-                        .unwrap_or_default();
-                    let group_label = match self.snapshot.language {
-                        tact_catalog::CatalogLocale::En => {
-                            format!("{project_name}, {count} sessions")
-                        }
-                        tact_catalog::CatalogLocale::Zh => {
-                            format!("{project_name}，{count} 个会话")
-                        }
-                    };
-                    let initials = project_initials(&project_name);
-                    let toggle_project = session.project_id.clone();
+            .map(|row| match row {
+                session_manager::ManagerRow::Group {
+                    project_id,
+                    name,
+                    initials,
+                    count,
+                    collapsed,
+                } => {
+                    let group_label =
+                        session_manager::group_label(self.snapshot.language, &name, count);
+                    let toggle_project = project_id.clone();
                     let toggle_key_project = toggle_project.clone();
-                    output.push(
-                        h_flex()
-                            .id(SharedString::from(format!(
-                                "manager-project-group-{}",
-                                session.project_id.0
-                            )))
-                            .debug_selector({
-                                let id = session.project_id.0.clone();
-                                move || format!("manager-project-group-{id}")
-                            })
-                            .role(Role::Button)
-                            .aria_label(group_label)
-                            .aria_expanded(!collapsed)
-                            .focusable()
-                            .tab_stop(true)
-                            .w_full()
-                            .items_center()
-                            .gap(px(7.))
-                            .rounded(px(6.))
-                            .px(px(12.))
-                            .pt(px(12.))
-                            .pb(px(4.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(cx.theme().muted))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_session_project(toggle_project.clone());
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "manager-project-group-{}",
+                            project_id.0
+                        )))
+                        .debug_selector({
+                            let id = project_id.0.clone();
+                            move || format!("manager-project-group-{id}")
+                        })
+                        .role(Role::Button)
+                        .aria_label(group_label)
+                        .aria_expanded(!collapsed)
+                        .focusable()
+                        .tab_stop(true)
+                        .w_full()
+                        .items_center()
+                        .gap(px(7.))
+                        .rounded(px(6.))
+                        .px(px(12.))
+                        .pt(px(12.))
+                        .pb(px(4.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().muted))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toggle_session_project(toggle_project.clone());
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                                this.toggle_session_project(toggle_key_project.clone());
+                                cx.stop_propagation();
                                 cx.notify();
-                            }))
-                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                if event.keystroke.key == "enter" || event.keystroke.key == "space"
-                                {
-                                    this.toggle_session_project(toggle_key_project.clone());
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .debug_selector({
-                                        let id = session.project_id.0.clone();
-                                        move || format!("manager-project-group-chevron-{id}")
+                            }
+                        }))
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let id = project_id.0.clone();
+                                    move || format!("manager-project-group-chevron-{id}")
+                                })
+                                .flex_none()
+                                .child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
                                     })
-                                    .flex_none()
-                                    .child(
-                                        Icon::new(if collapsed {
-                                            IconName::ChevronRight
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .size(px(12.))
-                                        .text_color(cx.theme().muted_foreground),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector({
-                                        let id = session.project_id.0.clone();
-                                        move || format!("manager-project-group-leading-{id}")
-                                    })
-                                    .flex_none()
-                                    .size(px(20.))
-                                    .rounded(px(5.))
-                                    .bg(cx.theme().secondary)
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(8.))
-                                    .font_semibold()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(initials),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .font_semibold()
-                                    .child(project_name),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector({
-                                        let id = session.project_id.0.clone();
-                                        move || format!("manager-project-group-count-{id}")
-                                    })
-                                    .flex_none()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(9.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(count.to_string()),
-                            )
-                            .into_any_element(),
-                    );
-                    previous_project = Some(session.project_id.clone());
+                                    .size(px(12.))
+                                    .text_color(cx.theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let id = project_id.0.clone();
+                                    move || format!("manager-project-group-leading-{id}")
+                                })
+                                .flex_none()
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .bg(cx.theme().secondary)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(8.))
+                                .font_semibold()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(initials),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_semibold()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let id = project_id.0.clone();
+                                    move || format!("manager-project-group-count-{id}")
+                                })
+                                .flex_none()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(9.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(count.to_string()),
+                        )
+                        .into_any_element()
                 }
-                if collapsed {
-                    return output;
-                }
-                let session_id = SessionId(session.id.clone());
-                let rename_id = session_id.clone();
-                let archive_id = session_id.clone();
-                let archived = session.archived_at.is_some();
-                let rename_value = self.session_title(session);
-                let locked =
-                    session.locked && self.snapshot.session.id.as_ref() != Some(&session_id);
-                let current = self.snapshot.session.id.as_ref() == Some(&session_id);
-                let resume_id = session_id.clone();
-                let short_id = session.id.rsplit('-').next().unwrap_or(&session.id);
-                let short_id = &short_id[..short_id.len().min(4)];
-                let branch = self
-                    .snapshot
-                    .projects
-                    .iter()
-                    .find(|project| project.id.as_ref() == Some(&session.project_id))
-                    .and_then(|project| project.branch.as_deref())
-                    .or_else(|| {
-                        (self.snapshot.project.id.as_ref() == Some(&session.project_id))
-                            .then_some(self.snapshot.project.branch.as_deref())
-                            .flatten()
+                session_manager::ManagerRow::Session(session) => {
+                    let session_id = SessionId(session.id.clone());
+                    let rename_id = session_id.clone();
+                    let archive_id = session_id.clone();
+                    let archived = session.archived;
+                    let title = session.title.clone();
+                    let locked = session.locked;
+                    let current = session.current;
+                    let resume_id = session_id.clone();
+                    let dot = if locked {
+                        cx.theme().warning
+                    } else if archived {
+                        cx.theme().muted_foreground
+                    } else {
+                        cx.theme().success
+                    };
+                    let row_label = if locked {
+                        format!("{title} · {}", self.text(TextKey::Locked))
+                    } else {
+                        title.clone()
+                    };
+                    let rename_button = gpui_base::Button::new(SharedString::from(format!(
+                        "rename-session-{}",
+                        session.id
+                    )))
+                    .role(Role::Button)
+                    .tab_stop(true)
+                    .aria_label(rename_label)
+                    .rounded(px(5.))
+                    .p(px(3.))
+                    .hover(|style| style.bg(cx.theme().muted))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("✎"),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.open_rename_session(rename_id.clone(), window, cx);
+                        },
+                    ));
+                    let archive_button = gpui_base::Button::new(SharedString::from(format!(
+                        "archive-session-{}",
+                        session.id
+                    )))
+                    .debug_selector({
+                        let selector = format!("archive-session-{}", session.id);
+                        move || selector.clone()
                     })
-                    .unwrap_or("—");
-                let subtitle = format!(
-                    "{} · {} {}",
-                    branch,
-                    self.text(TextKey::SessionShort),
-                    short_id
-                );
-                let when = relative_session_time(session.updated_at, self.snapshot.language);
-                let messages = match self.snapshot.language {
-                    tact_catalog::CatalogLocale::Zh => format!("{} 条", session.message_count),
-                    _ => format!("{} msgs", session.message_count),
-                };
-                let dot = if locked {
-                    cx.theme().warning
-                } else if archived {
-                    cx.theme().muted_foreground
-                } else {
-                    cx.theme().success
-                };
-                let title = rename_value.clone();
-                let row_label = if locked {
-                    format!("{title} · {}", self.text(TextKey::Locked))
-                } else {
-                    title.clone()
-                };
-                let rename_button = gpui_base::Button::new(SharedString::from(format!(
-                    "rename-session-{}",
-                    session.id
-                )))
-                .role(Role::Button)
-                .tab_stop(true)
-                .aria_label(rename_label)
-                .rounded(px(5.))
-                .p(px(3.))
-                .hover(|style| style.bg(cx.theme().muted))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("✎"),
-                )
-                .on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.open_rename_session(rename_id.clone(), window, cx);
-                    },
-                ));
-                let archive_button = gpui_base::Button::new(SharedString::from(format!(
-                    "archive-session-{}",
-                    session.id
-                )))
-                .debug_selector({
-                    let selector = format!("archive-session-{}", session.id);
-                    move || selector.clone()
-                })
-                .role(Role::Button)
-                .tab_stop(true)
-                .aria_label(if archived {
-                    restore_label
-                } else {
-                    archive_label
-                })
-                .rounded(px(5.))
-                .p(px(3.))
-                .hover(|style| style.bg(cx.theme().muted))
-                .child(
-                    Icon::new(IconName::Inbox)
-                        .size(px(13.))
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
-                    this.dispatch(DesktopIntent::SetSessionArchived {
-                        session_id: archive_id.clone(),
-                        archived: !archived,
-                    });
-                }));
-                output.push(
+                    .role(Role::Button)
+                    .tab_stop(true)
+                    .aria_label(if archived {
+                        restore_label
+                    } else {
+                        archive_label
+                    })
+                    .rounded(px(5.))
+                    .p(px(3.))
+                    .hover(|style| style.bg(cx.theme().muted))
+                    .child(
+                        Icon::new(IconName::Inbox)
+                            .size(px(13.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, _| {
+                            this.dispatch(DesktopIntent::SetSessionArchived {
+                                session_id: archive_id.clone(),
+                                archived: !archived,
+                            });
+                        },
+                    ));
                     div()
                         .w_full()
                         .pl(px(14.))
@@ -12632,7 +11538,7 @@ impl DesktopRoot {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .gap(px(1.))
-                                                .when(!locked && !switching, |area| {
+                                                .when(session.resumable, |area| {
                                                     area.cursor_pointer().on_click(cx.listener({
                                                         let resume_id = resume_id.clone();
                                                         move |this, _: &ClickEvent, window, cx| {
@@ -12683,9 +11589,9 @@ impl DesktopRoot {
                                                     div()
                                                         .truncate()
                                                         .text_size(px(10.))
-                                                        .font_family("Lilex")
+                                                        .font_family(theme::MONO_FONT_FAMILY)
                                                         .text_color(cx.theme().muted_foreground)
-                                                        .child(subtitle.clone()),
+                                                        .child(session.subtitle.clone()),
                                                 ),
                                         )
                                         .child(
@@ -12694,9 +11600,9 @@ impl DesktopRoot {
                                                 .w(px(72.))
                                                 .text_right()
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(cx.theme().muted_foreground)
-                                                .child(when.clone()),
+                                                .child(session.when.clone()),
                                         )
                                         .child(
                                             div()
@@ -12704,275 +11610,267 @@ impl DesktopRoot {
                                                 .w(px(56.))
                                                 .text_right()
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(cx.theme().muted_foreground)
-                                                .child(messages.clone()),
+                                                .child(session.messages.clone()),
                                         )
                                         .child(rename_button)
                                         .child(archive_button),
                                 ),
                         )
-                        .into_any_element(),
-                );
-                output
+                        .into_any_element()
+                }
             })
             .collect::<Vec<_>>();
-        let all_projects_label = match self.snapshot.language {
-            tact_catalog::CatalogLocale::En => "All projects",
-            tact_catalog::CatalogLocale::Zh => "全部项目",
-        };
-        let all_projects_selected = self.session_project_filter.is_none();
-        let mut project_rows: Vec<AnyElement> = vec![
-            gpui_base::Button::new("manager-project-all")
-                .selected(all_projects_selected)
-                .aria_label(all_projects_label)
-                .w_full()
-                .justify_start()
-                .rounded(px(8.))
-                .bg(if all_projects_selected {
-                    cx.theme().accent
-                } else {
-                    cx.theme().transparent
-                })
-                .px(px(8.))
-                .py(px(6.))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap(px(9.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(29.))
-                                .rounded(px(8.))
-                                .bg(cx.theme().muted)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Folder)
-                                        .size(px(14.))
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(
+        let project_rows: Vec<AnyElement> =
+            session_manager::project_filters(session_manager::ProjectFilterListView {
+                projects: &self.snapshot.projects,
+                filter: self.session_project_filter.as_ref(),
+                sessions: &self.snapshot.sessions.items,
+                locale: self.snapshot.language,
+            })
+            .into_iter()
+            .map(|row| match row {
+                session_manager::ProjectFilterRow::All {
+                    label,
+                    detail,
+                    selected,
+                } => gpui_base::Button::new("manager-project-all")
+                    .selected(selected)
+                    .aria_label(label.clone())
+                    .w_full()
+                    .justify_start()
+                    .rounded(px(8.))
+                    .bg(if selected {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .px(px(8.))
+                    .py(px(6.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(29.))
+                                    .rounded(px(8.))
+                                    .bg(cx.theme().muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .size(px(14.))
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(detail),
+                                    ),
+                            ),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.session_project_filter = None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                session_manager::ProjectFilterRow::Project {
+                    id,
+                    key,
+                    label,
+                    initials,
+                    detail,
+                    count,
+                    selected,
+                    removable,
+                } => {
+                    let filter_id = id.clone();
+                    let project_button = gpui_base::Button::new(SharedString::from(format!(
+                        "manager-project-{key}"
+                    )))
+                    .debug_selector({
+                        let key = key.clone();
+                        move || format!("manager-project-{key}")
+                    })
+                    .selected(selected)
+                    .aria_label(label.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .justify_start()
+                    .rounded(px(8.))
+                    .bg(if selected {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .px(px(8.))
+                    .py(px(6.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(29.))
+                                    .rounded(px(8.))
+                                    .bg(cx.theme().secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .child(initials),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(detail),
+                                    ),
+                            )
+                            .when_some(count, |row, count| {
+                                row.child(
                                     div()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .font_semibold()
-                                        .child(all_projects_label),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_size(px(10.))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(TextKey::AllSessions)),
-                                ),
-                        ),
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session_project_filter = None;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ];
-        project_rows.extend(self.snapshot.projects.iter().map(|project| {
-            let selected = project.id == self.session_project_filter;
-            let project_id = project.id.clone();
-            let remove_project_id = project_id.clone().expect("registered project has an id");
-            let project_key = project
-                .id
-                .as_ref()
-                .map(|id| id.0.clone())
-                .unwrap_or_else(|| "none".into());
-            let count = project.id.as_ref().filter(|_| project.available).map(|id| {
-                crate::ui::session_manager::project_session_count(id, &self.snapshot.sessions.items)
-            });
-            let project_label = project_identity_label(project);
-            let initials = project_initials(&project_label);
-            let detail = match (self.snapshot.language, count) {
-                (tact_catalog::CatalogLocale::Zh, Some(count)) => {
-                    format!("{count} 个会话")
-                }
-                (tact_catalog::CatalogLocale::Zh, None) => "未加载会话".to_string(),
-                (tact_catalog::CatalogLocale::En, Some(count)) => {
-                    format!("{count} sessions")
-                }
-                (tact_catalog::CatalogLocale::En, None) => "No sessions loaded".to_string(),
-            };
-            let project_button = gpui_base::Button::new(SharedString::from(format!(
-                "manager-project-{}",
-                project_key
-            )))
-            .debug_selector({
-                let project_key = project_key.clone();
-                move || format!("manager-project-{project_key}")
-            })
-            .selected(selected)
-            .aria_label(project_label.clone())
-            .flex_1()
-            .min_w_0()
-            .justify_start()
-            .rounded(px(8.))
-            .bg(if selected {
-                cx.theme().accent
-            } else {
-                cx.theme().transparent
-            })
-            .px(px(8.))
-            .py(px(6.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(
+                                        .child(count.to_string()),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.session_project_filter = filter_id.clone();
+                            cx.notify();
+                        },
+                    ));
+                    let remove = removable.then(|| {
+                        let remove_project_id = id.expect("registered project has an id");
                         div()
-                            .flex_none()
-                            .size(px(29.))
-                            .rounded(px(8.))
-                            .bg(cx.theme().secondary)
+                            .id(SharedString::from(format!("manager-remove-project-{key}")))
+                            .debug_selector({
+                                let key = key.clone();
+                                move || format!("manager-remove-project-{key}")
+                            })
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .aria_label(self.text(TextKey::RemoveProject))
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(6.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(10.))
-                            .font_semibold()
-                            .child(initials),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
+                            .hover(|style| style.bg(cx.theme().muted))
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .font_semibold()
-                                    .child(project_label.clone()),
+                                Icon::new(IconName::Close)
+                                    .xsmall()
+                                    .text_color(cx.theme().muted_foreground),
                             )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(10.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
-                            ),
-                    )
-                    .when_some(count, |row, count| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .font_family("Lilex")
-                                .text_size(px(10.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(count.to_string()),
-                        )
-                    }),
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.session_project_filter = project_id.clone();
-                cx.notify();
-            }));
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(2.))
-                .child(project_button)
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "manager-remove-project-{project_key}"
-                        )))
-                        .debug_selector({
-                            let project_key = project_key.clone();
-                            move || format!("manager-remove-project-{project_key}")
-                        })
-                        .role(Role::Button)
-                        .focusable()
-                        .tab_stop(true)
-                        .aria_label(self.text(TextKey::RemoveProject))
-                        .cursor_pointer()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|style| style.bg(cx.theme().muted))
-                        .child(
-                            Icon::new(IconName::Close)
-                                .xsmall()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.open_remove_project(remove_project_id.clone(), window, cx);
-                        })),
-                )
-                .into_any_element()
-        }));
-        project_rows.push(
-            gpui_base::Button::new("manager-add-project")
-                .aria_label(self.text(TextKey::AddProject))
-                .w_full()
-                .justify_start()
-                .rounded(px(8.))
-                .px(px(8.))
-                .py(px(6.))
-                .hover(|style| style.bg(cx.theme().muted))
-                .child(
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_remove_project(remove_project_id.clone(), window, cx);
+                            }))
+                    });
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap(px(9.))
+                        .gap(px(2.))
+                        .child(project_button)
+                        .when_some(remove, |row, remove| row.child(remove))
+                        .into_any_element()
+                }
+                session_manager::ProjectFilterRow::Add { label, detail } => {
+                    gpui_base::Button::new("manager-add-project")
+                        .aria_label(label.clone())
+                        .w_full()
+                        .justify_start()
+                        .rounded(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .hover(|style| style.bg(cx.theme().muted))
                         .child(
-                            div()
-                                .flex_none()
-                                .size(px(29.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .flex()
+                            h_flex()
+                                .w_full()
                                 .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Plus)
-                                        .size(px(14.))
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
+                                .gap(px(9.))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .font_semibold()
-                                        .child(self.text(TextKey::AddProject)),
+                                        .flex_none()
+                                        .size(px(29.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::Plus)
+                                                .size(px(14.))
+                                                .text_color(cx.theme().muted_foreground),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(self.text(TextKey::OpenAnotherWorkspace)),
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(
+                                            div().text_size(px(12.)).font_semibold().child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(detail),
+                                        ),
                                 ),
-                        ),
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_overlay();
-                    this.restore_focus(window, cx);
-                    this.open_project_picker(cx);
-                }))
-                .into_any_element(),
-        );
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_overlay();
+                            this.restore_focus(window, cx);
+                            this.open_project_picker(cx);
+                        }))
+                        .into_any_element()
+                }
+            })
+            .collect();
 
         let height = (f32::from(window.viewport_size().height) - 100.0).clamp(320.0, 720.0);
         v_flex()
@@ -13004,7 +11902,7 @@ impl DesktopRoot {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(match self.snapshot.language {
                                         tact_catalog::CatalogLocale::En => "SESSION MANAGER",
@@ -13013,7 +11911,7 @@ impl DesktopRoot {
                             )
                             .child(
                                 div()
-                                    .font_family("SF Pro Display")
+                                    .font_family(theme::DISPLAY_FONT_FAMILY)
                                     .text_size(px(24.))
                                     .font_semibold()
                                     .child(match self.snapshot.language {
@@ -13066,7 +11964,7 @@ impl DesktopRoot {
                                     .px(px(8.))
                                     .py(px(6.))
                                     .text_size(px(10.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(self.text(TextKey::Projects).to_uppercase()),
                             )
@@ -13123,9 +12021,12 @@ impl DesktopRoot {
                             )
                             .child({
                                 let group_label = if self.session_project_filter.is_none() {
-                                    all_projects_label.to_string()
+                                    session_manager::all_projects_label(self.snapshot.language)
+                                        .to_string()
                                 } else {
-                                    project_identity_label(&self.snapshot.project)
+                                    crate::ui::session_rail::project_identity_label(
+                                        &self.snapshot.project,
+                                    )
                                 };
                                 h_flex()
                                     .w_full()
@@ -13142,7 +12043,7 @@ impl DesktopRoot {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!(
                                                 "{visible_count} {}",
@@ -13213,7 +12114,7 @@ impl DesktopRoot {
                     .py(px(8.))
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_size(px(10.))
                     .text_color(cx.theme().muted_foreground)
                     .children(
@@ -13269,8 +12170,8 @@ impl Render for DesktopRoot {
         window.set_rem_size(px(16.0 * self.snapshot.text_scale));
         if self.snapshot.language != self.last_language {
             self.last_language = self.snapshot.language;
-            self.pending_row_updates
-                .extend(self.snapshot.transcript.iter().map(|row| row.id));
+            self.transcript_cache
+                .mark_all_dirty(&self.snapshot.transcript);
             let sessions_placeholder = i18n::text(self.snapshot.language, TextKey::SearchSessions);
             let extensions_placeholder =
                 i18n::text(self.snapshot.language, TextKey::SearchExtensions);
@@ -13823,16 +12724,6 @@ fn filter_button(
         }))
 }
 
-fn truncate_table_text(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let truncated = chars.by_ref().take(max_chars).collect::<String>();
-    if chars.next().is_some() {
-        format!("{truncated}…")
-    } else {
-        truncated
-    }
-}
-
 /// Truncates a mono label by display columns and reserves the ellipsis width.
 fn truncate_display_text(text: &str, max_columns: usize) -> String {
     if text.width() <= max_columns {
@@ -13855,181 +12746,11 @@ fn truncate_display_text(text: &str, max_columns: usize) -> String {
     truncated
 }
 
-fn relative_session_time(
-    updated_at: chrono::DateTime<chrono::Utc>,
-    locale: tact_catalog::CatalogLocale,
-) -> String {
-    let delta = chrono::Utc::now().signed_duration_since(updated_at);
-    let minutes = delta.num_minutes();
-    match locale {
-        tact_catalog::CatalogLocale::Zh => {
-            if minutes < 1 {
-                "刚刚".into()
-            } else if minutes < 60 {
-                format!("{minutes} 分钟前")
-            } else if delta.num_hours() < 24 {
-                format!("{} 小时前", delta.num_hours())
-            } else if delta.num_days() == 1 {
-                "昨天".into()
-            } else if delta.num_days() < 7 {
-                format!("{} 天前", delta.num_days())
-            } else {
-                updated_at.format("%m月%d日").to_string()
-            }
-        }
-        tact_catalog::CatalogLocale::En => {
-            if minutes < 1 {
-                "now".into()
-            } else if minutes < 60 {
-                format!("{minutes}m ago")
-            } else if delta.num_hours() < 24 {
-                format!("{}h ago", delta.num_hours())
-            } else if delta.num_days() == 1 {
-                "Yesterday".into()
-            } else if delta.num_days() < 7 {
-                format!("{}d ago", delta.num_days())
-            } else {
-                updated_at.format("%b %d").to_string()
-            }
-        }
-    }
-}
-
 fn is_cjk_title(locale: tact_catalog::CatalogLocale, title: &str) -> bool {
     locale == tact_catalog::CatalogLocale::Zh
         && title
             .chars()
             .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
-}
-
-fn setting_display_value(id: SettingId, snapshot: &DesktopSnapshot) -> String {
-    match id {
-        SettingId::Model => snapshot
-            .runtime
-            .model
-            .as_deref()
-            .filter(|model| !model.is_empty())
-            .unwrap_or(&snapshot.composer.model)
-            .to_string(),
-        SettingId::SubagentModel => snapshot.composer.subagent_model.to_string(),
-        SettingId::ReasoningEffort => snapshot
-            .composer
-            .effort
-            .as_deref()
-            .unwrap_or("—")
-            .to_string(),
-        SettingId::PermissionMode => match snapshot.composer.permission_mode {
-            PermissionModeView::Default => "default".into(),
-            PermissionModeView::Plan => "plan".into(),
-            PermissionModeView::Auto => "auto".into(),
-        },
-        SettingId::Notifications => if snapshot.notifications { "on" } else { "off" }.into(),
-        SettingId::HookOutput => if snapshot.show_hook_output {
-            "on"
-        } else {
-            "off"
-        }
-        .into(),
-        SettingId::Theme => match snapshot.appearance {
-            Appearance::Light => "light".into(),
-            Appearance::Dark => "dark".into(),
-        },
-        SettingId::ThemeFamily => snapshot.theme.label().into(),
-        SettingId::Language => match snapshot.language {
-            tact_catalog::CatalogLocale::En => "English".into(),
-            tact_catalog::CatalogLocale::Zh => "中文".into(),
-        },
-        SettingId::Provider => non_empty(&snapshot.settings.provider),
-        SettingId::ApiKey => {
-            if snapshot.settings.api_key_set {
-                "••••••".into()
-            } else {
-                "—".into()
-            }
-        }
-        SettingId::BaseUrl => non_empty(&snapshot.settings.base_url),
-        SettingId::MaxTokens => optional_number(snapshot.settings.max_tokens.map(u64::from)),
-        SettingId::ModelContextWindow => {
-            optional_number(snapshot.settings.context_window.map(|value| value as u64))
-        }
-        SettingId::SnapshotMaxItems => optional_number(
-            snapshot
-                .settings
-                .snapshot_max_items
-                .map(|value| value as u64),
-        ),
-        SettingId::MicroCompact => if snapshot.settings.micro_compact {
-            "on"
-        } else {
-            "off"
-        }
-        .into(),
-        SettingId::TokioConsole => {
-            if snapshot.settings.tokio_console {
-                "on".into()
-            } else {
-                "off".into()
-            }
-        }
-        SettingId::SkillBodyAutoInject => {
-            if snapshot.settings.skill_body_auto_inject {
-                "on".into()
-            } else {
-                "off".into()
-            }
-        }
-        SettingId::ConfigPath => snapshot
-            .settings
-            .config_path
-            .clone()
-            .unwrap_or_else(|| "—".into()),
-        SettingId::ThinkingBudget => snapshot
-            .composer
-            .thinking_budget
-            .map(|budget| budget.to_string())
-            .unwrap_or_else(|| "—".into()),
-    }
-}
-
-fn non_empty(value: &str) -> String {
-    if value.is_empty() {
-        "—".into()
-    } else {
-        value.to_string()
-    }
-}
-
-fn optional_number(value: Option<u64>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "—".into())
-}
-
-fn project_initials(project: &str) -> String {
-    let segments = project
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    let letters = segments
-        .iter()
-        .rev()
-        .take(2)
-        .filter_map(|segment| segment.chars().find(|ch| ch.is_alphanumeric()))
-        .collect::<String>();
-    let letters = if letters.is_empty() {
-        "T".to_string()
-    } else {
-        letters.chars().rev().collect()
-    };
-    letters.to_uppercase()
-}
-
-fn project_identity_label(project: &tact_desktop_core::ProjectView) -> String {
-    project
-        .repository
-        .as_ref()
-        .map(|repository| repository.to_string())
-        .unwrap_or_else(|| project.display_name.to_string())
 }
 
 fn action_button(
@@ -14447,37 +13168,6 @@ fn plan_card_labels(locale: tact_catalog::CatalogLocale) -> PlanCardLabels {
     }
 }
 
-fn sidebar_nav_labels(locale: tact_catalog::CatalogLocale) -> SidebarNavLabels {
-    match locale {
-        tact_catalog::CatalogLocale::En => SidebarNavLabels {
-            workspace: "Workspace navigation".into(),
-            filter: "Search sessions by title or id".into(),
-            tree: "Session navigation items".into(),
-            new_task: "New run".into(),
-            collapse: "Collapse sessions".into(),
-            expand: "Expand sessions".into(),
-            no_items: "No sessions".into(),
-            no_matches: "No matching sessions".into(),
-            badge_prefix: "Badge".into(),
-            contains_selected: "Contains selected item".into(),
-            unavailable: "Unavailable".into(),
-        },
-        tact_catalog::CatalogLocale::Zh => SidebarNavLabels {
-            workspace: "工作区导航".into(),
-            filter: "按标题或 ID 搜索会话".into(),
-            tree: "会话导航项".into(),
-            new_task: "新建运行".into(),
-            collapse: "收起会话栏".into(),
-            expand: "展开会话栏".into(),
-            no_items: "暂无会话".into(),
-            no_matches: "没有匹配的会话".into(),
-            badge_prefix: "标记".into(),
-            contains_selected: "包含当前选中项".into(),
-            unavailable: "不可用".into(),
-        },
-    }
-}
-
 fn thinking_labels(locale: tact_catalog::CatalogLocale) -> ThinkingLabels {
     match locale {
         tact_catalog::CatalogLocale::En => ThinkingLabels::default(),
@@ -14516,325 +13206,13 @@ fn tool_call_labels(locale: tact_catalog::CatalogLocale) -> ToolCallLabels {
     }
 }
 
-/// Colours the Trajectory overview needs and the theme does not name.
-///
-/// The lanes borrow the shell's state colours instead of introducing a second
-/// palette, so a tool block reads as the same "activity" colour as a running
-/// tool card.
-struct TrajectoryPalette {
-    lanes: [gpui::Hsla; 3],
-    rule: gpui::Hsla,
-    selection: gpui::Hsla,
-    accent: gpui::Hsla,
-    error: gpui::Hsla,
-}
-
-impl TrajectoryPalette {
-    fn new(cx: &Context<DesktopRoot>) -> Self {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let input = theme.success.opacity(if dark { 0.69 } else { 0.75 });
-        let model = if dark {
-            gpui::rgba(0xbf8bffc4).into()
-        } else {
-            gpui::rgba(0xa06be0c8).into()
-        };
-        let tools = theme.warning.opacity(if dark { 0.88 } else { 0.85 });
-        Self {
-            lanes: [input, model, tools],
-            rule: theme.border,
-            selection: theme.primary.opacity(0.12),
-            accent: theme.primary,
-            error: theme.danger,
-        }
-    }
-
-    /// Fade a block that the live search filtered out.
-    fn dim(&self, color: gpui::Hsla) -> gpui::Hsla {
-        let mut faded = color;
-        faded.a *= 0.22;
-        faded
-    }
-}
-
-/// Paints one rectangle, optionally with a border.
-fn paint_rect(
-    left: gpui::Pixels,
-    top: gpui::Pixels,
-    width: gpui::Pixels,
-    height: gpui::Pixels,
-    background: gpui::Hsla,
-    radius: gpui::Pixels,
-    border: Option<gpui::Hsla>,
-) -> gpui::PaintQuad {
-    gpui::quad(
-        gpui::Bounds {
-            origin: gpui::point(left, top),
-            size: gpui::size(width, height),
-        },
-        radius,
-        background,
-        if border.is_some() { radius } else { px(0.) },
-        border.unwrap_or_else(gpui::transparent_black),
-        gpui::BorderStyle::Solid,
-    )
-}
-
+/// A read-only section label shared by the sticky inspectors.
 fn section_label(label: &'static str, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
     div()
         .text_xs()
         .font_semibold()
         .text_color(cx.theme().muted_foreground)
         .child(label)
-}
-
-/// One Trajectory ledger item: a turn header plus the record beside it.
-///
-/// The row is deliberately monospaced and label-first — the ledger is evidence,
-/// not prose — and every row activates the same selection the overview's block
-/// does, so the two views drive one selection.
-fn ledger_row_element(
-    row: &trajectory_page::LedgerRow,
-    selected: bool,
-    weak: WeakEntity<DesktopRoot>,
-    palette: LedgerPalette,
-    language: tact_catalog::CatalogLocale,
-) -> AnyElement {
-    let id = row.index;
-    let record_id = row.id;
-    let kind = row.kind_label;
-    let (kind_bg, kind_fg) = palette.kind(kind);
-    let click_weak = weak.clone();
-    let text = row.text.clone();
-    let duration = row.duration.clone();
-    let status = row.status;
-    let failed = row.failed;
-    let starts_turn = row.starts_turn;
-    let turn = row.turn;
-    v_flex()
-        .id(SharedString::from(format!("trajectory-row-{id}")))
-        .debug_selector(move || format!("trajectory-row-{id}"))
-        .role(Role::ListItem)
-        .aria_selected(selected)
-        .aria_label(format!("#{id} {kind} {text}"))
-        .w_full()
-        .min_w_0()
-        .when(starts_turn, |item| {
-            item.child(
-                h_flex()
-                    .id(SharedString::from(format!("trajectory-turn-{id}")))
-                    .debug_selector(move || format!("trajectory-turn-{id}"))
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .pt(px(12.))
-                    .pb(px(5.))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_semibold()
-                            .font_family("Lilex")
-                            .text_color(palette.muted)
-                            .child(format!(
-                                "{} {}",
-                                i18n::text(language, TextKey::TurnPrefix),
-                                turn
-                            )),
-                    )
-                    .child(div().flex_1().h(px(1.)).bg(palette.rule)),
-            )
-        })
-        .child(
-            h_flex()
-                .id(SharedString::from(format!("trajectory-record-{id}")))
-                .debug_selector(move || format!("trajectory-record-{id}"))
-                .role(Role::Button)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|style| style.bg(palette.selected_row))
-                .aria_label(format!("#{id} {kind}"))
-                .cursor_pointer()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap(px(9.))
-                .px(px(10.))
-                .py(px(6.))
-                .when(selected, |line| line.bg(palette.selected_row))
-                .hover(|style| style.bg(palette.hover_row))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(30.))
-                        .text_size(px(10.))
-                        .font_family("Lilex")
-                        .text_color(palette.muted)
-                        .child(format!("{id}")),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(74.))
-                        .rounded(px(4.))
-                        .bg(kind_bg)
-                        .py(px(1.))
-                        .text_size(px(9.5))
-                        .font_semibold()
-                        .font_family("Lilex")
-                        .text_color(kind_fg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(kind),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(if failed { palette.danger } else { palette.ink })
-                        .child(text),
-                )
-                .when_some(duration, |line, duration| {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .font_family("Lilex")
-                            .text_color(palette.muted)
-                            .child(duration),
-                    )
-                })
-                .when(failed, |line| {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .rounded(px(3.))
-                            .bg(palette.danger_chip)
-                            .px(px(4.))
-                            .py(px(1.))
-                            .text_size(px(9.5))
-                            .font_family("Lilex")
-                            .text_color(palette.danger)
-                            .child(status),
-                    )
-                })
-                .on_click(move |_, _, cx: &mut gpui::App| {
-                    let _ = click_weak.update(cx, |root, cx| {
-                        root.select_trajectory_record(record_id, cx);
-                    });
-                }),
-        )
-        .into_any_element()
-}
-
-/// The ledger's colours, resolved from the theme once per frame.
-///
-/// `gpui::rgba` is RRGGBBAA, so every alpha here is written as a trailing
-/// byte rather than OR-ed on: a mistaken `.into()` on `0xrrggbb22` would paint
-/// a fully transparent tint and the chip would read as an empty box.
-#[derive(Clone, Copy)]
-struct LedgerPalette {
-    ink: gpui::Hsla,
-    muted: gpui::Hsla,
-    danger: gpui::Hsla,
-    user: (gpui::Hsla, gpui::Hsla),
-    context: (gpui::Hsla, gpui::Hsla),
-    assistant: (gpui::Hsla, gpui::Hsla),
-    tool: (gpui::Hsla, gpui::Hsla),
-    gate: (gpui::Hsla, gpui::Hsla),
-    error: (gpui::Hsla, gpui::Hsla),
-    other: (gpui::Hsla, gpui::Hsla),
-    rule: gpui::Hsla,
-    selected_row: gpui::Hsla,
-    hover_row: gpui::Hsla,
-    danger_chip: gpui::Hsla,
-}
-
-impl LedgerPalette {
-    fn new(cx: &Context<DesktopRoot>) -> Self {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let ink = theme.foreground;
-        let muted = theme.muted_foreground;
-        // Tints are the state colours at ~13% and the label colours are the
-        // same hue at full strength, so a chip stays legible in both themes.
-        let chip = |tint: u32, label: u32, tint_alpha: u8| {
-            (
-                gpui::Hsla::from(gpui::rgba((tint << 8) | tint_alpha as u32)),
-                gpui::Hsla::from(gpui::rgba((label << 8) | 0xff)),
-            )
-        };
-        let (user, user_label) = (
-            theme.primary.opacity(if dark { 0.22 } else { 0.13 }),
-            theme.primary,
-        );
-        let (context, context_label) = if dark {
-            chip(0x30d158, 0x63e07f, 0x38)
-        } else {
-            chip(0x30d158, 0x1f7a3a, 0x22)
-        };
-        let (assistant, assistant_label) = if dark {
-            chip(0xbf8bff, 0xd0aaff, 0x38)
-        } else {
-            chip(0xa06be0, 0x6b41a8, 0x22)
-        };
-        let (tool, tool_label) = if dark {
-            chip(0xff9f0a, 0xffc061, 0x38)
-        } else {
-            chip(0xf08a1e, 0xa45c06, 0x22)
-        };
-        let (gate, gate_label) = if dark {
-            chip(0xff9f0a, 0xffd08a, 0x38)
-        } else {
-            chip(0xff9f0a, 0xa45c06, 0x26)
-        };
-        let (error, error_label) = if dark {
-            chip(0xff453a, 0xff8a80, 0x38)
-        } else {
-            chip(0xff453a, 0xd70015, 0x22)
-        };
-        let (other, other_label) = if dark {
-            chip(0x98989d, 0xd8d8dc, 0x30)
-        } else {
-            chip(0x8e8e93, 0x545458, 0x22)
-        };
-        Self {
-            ink,
-            muted,
-            danger: theme.danger,
-            user: (user, user_label),
-            context: (context, context_label),
-            assistant: (assistant, assistant_label),
-            tool: (tool, tool_label),
-            gate: (gate, gate_label),
-            error: (error, error_label),
-            other: (other, other_label),
-            rule: theme.border,
-            selected_row: theme.primary.opacity(if dark { 0.20 } else { 0.10 }),
-            hover_row: if dark {
-                gpui::rgba(0xffffff0f).into()
-            } else {
-                gpui::rgba(0x0000000a).into()
-            },
-            danger_chip: theme.danger.opacity(if dark { 0.22 } else { 0.12 }),
-        }
-    }
-
-    /// The kind chip's tint and label colours.
-    fn kind(&self, kind: &str) -> (gpui::Hsla, gpui::Hsla) {
-        match kind {
-            "USER" => self.user,
-            "CONTEXT" => self.context,
-            "ASSISTANT" => self.assistant,
-            "TOOL" => self.tool,
-            "GATE" => self.gate,
-            "ERROR" => self.error,
-            _ => self.other,
-        }
-    }
 }
 
 /// Per-row rendering context that the row's own data cannot answer.
@@ -14959,7 +13337,7 @@ fn transcript_row_element(
                                     div()
                                         .debug_selector(move || format!("user-time-{id}"))
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(time.to_string()),
                                 )
@@ -14997,7 +13375,7 @@ fn transcript_row_element(
                     .rounded(px(8.))
                     .bg(snapshot_ink(snapshot))
                     .text_size(px(10.))
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .font_semibold()
                     .text_color(snapshot_canvas(snapshot))
                     .flex()
@@ -15043,7 +13421,7 @@ fn transcript_row_element(
                         .border_color(snapshot_row_border(snapshot))
                         .text_color(snapshot_accent(snapshot))
                         .text_size(px(16.))
-                        .font_family("SF Pro Display")
+                        .font_family(theme::DISPLAY_FONT_FAMILY)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -15069,7 +13447,7 @@ fn transcript_row_element(
                                     line.child(
                                         div()
                                             .text_size(px(10.))
-                                            .font_family("Lilex")
+                                            .font_family(theme::MONO_FONT_FAMILY)
                                             .text_color(snapshot_row_muted(snapshot))
                                             .child(time.to_string()),
                                     )
@@ -15077,7 +13455,7 @@ fn transcript_row_element(
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(format!(
                                             "· {}",
@@ -15287,7 +13665,7 @@ fn transcript_row_element(
                             div()
                                 .flex_none()
                                 .text_size(px(10.))
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_row_muted(snapshot))
                                 .child(detail.to_string()),
                         )
@@ -15298,7 +13676,7 @@ fn transcript_row_element(
                             .w(px(22.))
                             .text_right()
                             .text_size(px(10.))
-                            .font_family("Lilex")
+                            .font_family(theme::MONO_FONT_FAMILY)
                             .text_color(snapshot_row_muted(snapshot))
                             .child(format!("{:02}", index + 1)),
                     )
@@ -15333,7 +13711,7 @@ fn transcript_row_element(
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(plan_step_label(
                                             plan.steps.len(),
@@ -15357,7 +13735,7 @@ fn transcript_row_element(
                                         .child(
                                             div()
                                                 .text_size(px(10.))
-                                                .font_family("Lilex")
+                                                .font_family(theme::MONO_FONT_FAMILY)
                                                 .text_color(snapshot_theme_success(snapshot))
                                                 .child(plan_status_label(
                                                     executing,
@@ -15399,14 +13777,14 @@ fn transcript_row_element(
                         .on_event(move |event, _, cx| {
                             let ThinkingEvent::Toggled { open, .. } = event;
                             let open = *open;
-                            let thinking_key = (session_id.clone(), row_id);
+                            let thinking_session = session_id.clone();
                             let _ = reader_weak.update(cx, |this, cx| {
-                                if open {
-                                    this.expanded_thinking.insert(thinking_key.clone());
-                                } else {
-                                    this.expanded_thinking.remove(&thinking_key);
-                                }
-                                this.pending_row_updates.insert(row_id);
+                                this.transcript_cache.set_thinking_expanded(
+                                    &thinking_session,
+                                    row_id,
+                                    open,
+                                );
+                                this.transcript_cache.mark_dirty(row_id);
                                 cx.notify();
                             });
                         }),
@@ -15624,7 +14002,7 @@ fn transcript_row_element(
                                         .flex_none()
                                         .max_w(px(220.))
                                         .truncate()
-                                        .font_family("Lilex")
+                                        .font_family(theme::MONO_FONT_FAMILY)
                                         .text_size(px(10.))
                                         .text_color(snapshot_row_muted(snapshot))
                                         .child(source.to_string()),
@@ -16399,7 +14777,7 @@ fn gate_element(
                     .flex_none()
                     .text_size(px(10.))
                     .font_semibold()
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_color(snapshot_ink(snapshot))
                     .child(name),
             )
@@ -16417,7 +14795,7 @@ fn gate_element(
                     div()
                         .flex_none()
                         .text_size(px(10.))
-                        .font_family("Lilex")
+                        .font_family(theme::MONO_FONT_FAMILY)
                         .text_color(tone)
                         .child(outcome),
                 )
@@ -16535,7 +14913,7 @@ fn gate_element(
                             line.child(
                                 div()
                                     .text_size(px(9.))
-                                    .font_family("Lilex")
+                                    .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(hint_color)
                                     .opacity(0.75)
                                     .rounded(px(3.))
@@ -16593,7 +14971,7 @@ fn gate_element(
             .border_1()
             .border_color(snapshot_theme_warning(snapshot))
             .text_size(px(20.))
-            .font_family("SF Pro Display")
+            .font_family(theme::DISPLAY_FONT_FAMILY)
             .text_color(snapshot_theme_warning(snapshot))
             .flex()
             .items_center()
@@ -16606,7 +14984,7 @@ fn gate_element(
             .child(
                 div()
                     .text_size(px(10.))
-                    .font_family("Lilex")
+                    .font_family(theme::MONO_FONT_FAMILY)
                     .text_color(snapshot_theme_warning(snapshot))
                     .child(kicker),
             )
@@ -16644,7 +15022,7 @@ fn gate_element(
                                 .px(px(12.))
                                 .py(px(8.))
                                 .text_size(px(12.))
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_ink(snapshot))
                                 .child(command),
                         ),
@@ -16864,7 +15242,7 @@ fn gate_element(
                 .child(
                     div()
                         .text_size(px(10.))
-                        .font_family("Lilex")
+                        .font_family(theme::MONO_FONT_FAMILY)
                         .text_color(snapshot_row_muted(snapshot))
                         .child(kicker),
                 )
@@ -16889,7 +15267,7 @@ fn gate_element(
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .font_family("Lilex")
+                                .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_row_muted(snapshot))
                                 .child(status),
                         )
@@ -17053,10 +15431,7 @@ fn transcript_row_style() -> gpui::StyleRefinement {
 /// The rail's quick-filter placeholder, short enough for the 250px rail in
 /// both locales.
 fn rail_search_placeholder(locale: tact_catalog::CatalogLocale) -> &'static str {
-    match locale {
-        tact_catalog::CatalogLocale::En => "Find a session",
-        tact_catalog::CatalogLocale::Zh => "查找会话",
-    }
+    i18n::text(locale, TextKey::FindSession)
 }
 
 /// The plan card's status pill.
@@ -17196,22 +15571,6 @@ fn overlay_height(window: &Window, desired: f32) -> gpui::Pixels {
 
 fn voice_button_visible(voice: VoiceUi) -> bool {
     voice.enabled && !voice.missing_api_key
-}
-
-fn session_title_label(
-    locale: tact_desktop_core::CatalogLocale,
-    title: &str,
-    message_count: i64,
-) -> String {
-    if !title.trim().is_empty() {
-        return title.to_string();
-    }
-    let key = if message_count == 0 {
-        TextKey::NewSession
-    } else {
-        TextKey::UntitledSession
-    };
-    i18n::text(locale, key).to_string()
 }
 
 fn composer_voice_button(
@@ -17448,96 +15807,6 @@ fn choice_values(id: CommandId, snapshot: &DesktopSnapshot) -> Vec<(String, Stri
     }
 }
 
-/// The thought control's tiers for `model`, or `None` before config lands.
-///
-/// The ladder itself is `tact_host::thought`'s, so the desktop cannot offer a
-/// tier the model rejects, and an effort model and a budget model each get the
-/// control that actually applies to them.
-fn thought_tiers_for(model: &str) -> Option<ThoughtTiers> {
-    tact_desktop_core::thought_tiers(model)
-}
-
-/// Localized label for one thought tier.
-fn thought_tier_label(locale: tact_catalog::CatalogLocale, value: &str) -> String {
-    match value {
-        "none" => i18n::text(locale, TextKey::ReasoningNone).into(),
-        "minimal" => i18n::text(locale, TextKey::ReasoningMinimal).into(),
-        "low" => i18n::text(locale, TextKey::ReasoningLow).into(),
-        "medium" => i18n::text(locale, TextKey::ReasoningMedium).into(),
-        "high" => i18n::text(locale, TextKey::ReasoningHigh).into(),
-        "xhigh" => i18n::text(locale, TextKey::ReasoningExtraHigh).into(),
-        "max" => i18n::text(locale, TextKey::ReasoningMax).into(),
-        // A budget tier is a token count; `0` is "thinking off", which the
-        // number alone would not say.
-        "0" => i18n::text(locale, TextKey::ReasoningNone).into(),
-        other => other.to_string(),
-    }
-}
-
-fn setting_choices(
-    id: SettingId,
-    locale: tact_catalog::CatalogLocale,
-    model: Option<&str>,
-) -> Vec<(String, String)> {
-    match id {
-        // The tiers belong to the model, not to the desktop: an effort model
-        // takes a named tier and a budget model takes a token count. Listing
-        // the five effort names for every model offered a control a budget
-        // model ignores, and hid `minimal`/`none`, which the wire accepts.
-        SettingId::ReasoningEffort => {
-            let tiers = model.and_then(thought_tiers_for);
-            let values: Vec<String> = match tiers {
-                Some(tiers) => tiers.candidates,
-                None => tact_desktop_core::DEFAULT_THINKING_BUDGETS
-                    .iter()
-                    .map(|budget| budget.to_string())
-                    .collect(),
-            };
-            values
-                .into_iter()
-                .map(|value| (thought_tier_label(locale, &value), value))
-                .collect()
-        }
-        SettingId::PermissionMode => vec![
-            (
-                i18n::text(locale, TextKey::PermissionDefault).into(),
-                "default".into(),
-            ),
-            (
-                i18n::text(locale, TextKey::PermissionPlan).into(),
-                "plan".into(),
-            ),
-            (
-                i18n::text(locale, TextKey::PermissionAuto).into(),
-                "auto".into(),
-            ),
-        ],
-        SettingId::Theme => vec![
-            (i18n::text(locale, TextKey::Light).into(), "light".into()),
-            (i18n::text(locale, TextKey::Dark).into(), "dark".into()),
-        ],
-        SettingId::ThemeFamily => DesktopTheme::ALL
-            .iter()
-            .map(|theme| (theme.label().to_string(), theme.value().to_string()))
-            .collect(),
-        SettingId::Language => vec![
-            (i18n::text(locale, TextKey::English).into(), "en".into()),
-            ("中文".into(), "zh".into()),
-        ],
-        SettingId::Notifications
-        | SettingId::HookOutput
-        | SettingId::MicroCompact
-        | SettingId::TokioConsole
-        | SettingId::SkillBodyAutoInject => {
-            vec![
-                (i18n::text(locale, TextKey::On).into(), "true".into()),
-                (i18n::text(locale, TextKey::Off).into(), "false".into()),
-            ]
-        }
-        _ => Vec::new(),
-    }
-}
-
 fn setting_value(id: SettingId, text: &str) -> FormValue {
     match id {
         SettingId::Notifications
@@ -17557,18 +15826,6 @@ fn setting_value(id: SettingId, text: &str) -> FormValue {
         | SettingId::ThemeFamily
         | SettingId::Language => FormValue::Setting(id, SettingValue::Choice(text.trim().into())),
         _ => FormValue::Setting(id, SettingValue::Text(text.trim().into())),
-    }
-}
-
-fn setting_mode_label(id: SettingId, locale: tact_catalog::CatalogLocale) -> &'static str {
-    match tact_desktop_core::setting_mode(id) {
-        tact_desktop_core::SettingMode::Live if id == SettingId::SubagentModel => {
-            i18n::text(locale, TextKey::NextChild)
-        }
-        tact_desktop_core::SettingMode::Live => i18n::text(locale, TextKey::Live),
-        tact_desktop_core::SettingMode::StartupGlobal => {
-            i18n::text(locale, TextKey::RequiresRestart)
-        }
     }
 }
 
@@ -17616,8256 +15873,4 @@ fn surface_reader_markdown(
 }
 
 #[cfg(test)]
-mod tests {
-    use gpui::{Element as _, Focusable as _, TestAppContext, VisualTestContext, px, size};
-    use gpui_component::Root;
-    use tact_desktop_core::{
-        DesktopConfig, LatestToolView, MessagePhase, SessionEpoch, StateCommit, ToolBody,
-        ToolMetaView, ToolOutputView,
-    };
-
-    use super::*;
-
-    use crate::ui::process::yielded_plans;
-
-    fn install_test_config(config: &DesktopConfig) {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| config.install_process_config().unwrap());
-    }
-
-    fn install_one_long_and_one_short_project(
-        this: &mut DesktopRoot,
-        cx: &mut Context<DesktopRoot>,
-    ) {
-        let busy_project = tact_desktop_core::ProjectId("project-a".into());
-        let quiet_project = tact_desktop_core::ProjectId("project-b".into());
-        let mut snapshot = (*this.snapshot).clone();
-        snapshot.project = tact_desktop_core::ProjectView {
-            id: Some(busy_project.clone()),
-            root: Some("/tmp/project-a".into()),
-            display_name: "Project A".into(),
-            branch: Some("main".into()),
-            head: Some("1111111".into()),
-            repository: None,
-            available: true,
-        };
-        snapshot.projects = vec![
-            snapshot.project.clone(),
-            tact_desktop_core::ProjectView {
-                id: Some(quiet_project.clone()),
-                root: Some("/tmp/project-b".into()),
-                display_name: "Project B".into(),
-                branch: Some("feature".into()),
-                head: Some("2222222".into()),
-                repository: None,
-                available: true,
-            },
-        ]
-        .into();
-        let now = chrono::Utc::now();
-        let mut items = Vec::new();
-        for index in 0..40 {
-            items.push(tact_desktop_core::SessionSummaryView {
-                id: format!("session-a-{index}"),
-                project_id: busy_project.clone(),
-                root_dir: "/tmp/project-a".into(),
-                title: format!("Session A{index}"),
-                updated_at: now - chrono::Duration::minutes(index as i64),
-                archived_at: None,
-                pinned_at: None,
-                locked: false,
-                message_count: 1,
-                search_score: 0,
-            });
-        }
-        items.push(tact_desktop_core::SessionSummaryView {
-            id: "session-b".into(),
-            project_id: quiet_project,
-            root_dir: "/tmp/project-b".into(),
-            title: "Session B".into(),
-            updated_at: now - chrono::Duration::hours(1),
-            archived_at: None,
-            pinned_at: None,
-            locked: false,
-            message_count: 1,
-            search_score: 0,
-        });
-        snapshot.sessions.items = items;
-        snapshot.sessions.selected = None;
-        this.snapshot = Arc::new(snapshot);
-        cx.notify();
-    }
-
-    fn install_two_project_sessions(this: &mut DesktopRoot, cx: &mut Context<DesktopRoot>) {
-        let first_project = tact_desktop_core::ProjectId("project-a".into());
-        let second_project = tact_desktop_core::ProjectId("project-b".into());
-        let mut snapshot = (*this.snapshot).clone();
-        snapshot.project = tact_desktop_core::ProjectView {
-            id: Some(first_project.clone()),
-            root: Some("/tmp/project-a".into()),
-            display_name: "Project A".into(),
-            branch: Some("main".into()),
-            head: Some("1111111".into()),
-            repository: None,
-            available: true,
-        };
-        snapshot.projects = vec![
-            snapshot.project.clone(),
-            tact_desktop_core::ProjectView {
-                id: Some(second_project.clone()),
-                root: Some("/tmp/project-b".into()),
-                display_name: "Project B".into(),
-                branch: Some("feature".into()),
-                head: Some("2222222".into()),
-                repository: None,
-                available: true,
-            },
-        ]
-        .into();
-        let now = chrono::Utc::now();
-        snapshot.sessions.items = vec![
-            tact_desktop_core::SessionSummaryView {
-                id: "session-a".into(),
-                project_id: first_project,
-                root_dir: "/tmp/project-a".into(),
-                title: "Session A".into(),
-                updated_at: now,
-                archived_at: None,
-                pinned_at: None,
-                locked: false,
-                message_count: 1,
-                search_score: 0,
-            },
-            tact_desktop_core::SessionSummaryView {
-                id: "session-b".into(),
-                project_id: second_project,
-                root_dir: "/tmp/project-b".into(),
-                title: "Session B".into(),
-                updated_at: now - chrono::Duration::hours(1),
-                archived_at: None,
-                pinned_at: None,
-                locked: false,
-                message_count: 1,
-                search_score: 0,
-            },
-        ];
-        snapshot.sessions.selected = None;
-        this.snapshot = Arc::new(snapshot);
-        cx.notify();
-    }
-
-    fn set_transcript_session(
-        this: &mut DesktopRoot,
-        session_id: &str,
-        epoch: u64,
-        transcript: &TranscriptView,
-        cx: &mut Context<DesktopRoot>,
-    ) {
-        let mut snapshot = (*this.snapshot).clone();
-        snapshot.session.id = Some(SessionId(session_id.into()));
-        snapshot.session.epoch = SessionEpoch(epoch);
-        snapshot.transcript = transcript.clone();
-        this.snapshot = Arc::new(snapshot);
-        this.pending_row_updates.clear();
-        let count = transcript.len();
-        this.scroller.update(cx, |state, cx| state.reset(count, cx));
-        cx.notify();
-    }
-
-    #[test]
-    fn voice_button_only_shows_for_a_configured_worker() {
-        let voice = |enabled, missing_api_key| VoiceUi {
-            enabled,
-            missing_api_key,
-            listening: false,
-            transcribing: false,
-        };
-        assert!(!voice_button_visible(voice(false, false)));
-        assert!(!voice_button_visible(voice(true, true)));
-        assert!(voice_button_visible(voice(true, false)));
-    }
-
-    #[test]
-    fn manual_titles_survive_an_empty_session() {
-        use tact_desktop_core::CatalogLocale::{En, Zh};
-        assert_eq!(
-            session_title_label(En, "Live smoke session", 0),
-            "Live smoke session"
-        );
-        assert_eq!(session_title_label(En, "", 0), "New session");
-        assert_eq!(session_title_label(Zh, "", 0), "新会话");
-        assert_eq!(session_title_label(En, "", 3), "Untitled session");
-    }
-
-    fn probe_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "tact-desktop-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    fn probe_root(
-        cx: &mut TestAppContext,
-    ) -> (
-        Entity<DesktopRoot>,
-        &mut VisualTestContext,
-        DesktopController,
-        PathBuf,
-    ) {
-        let data_dir = probe_dir("data");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, _events) = DesktopController::start(config).unwrap();
-        let shutdown = controller.clone();
-        let (root, window) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            DesktopRoot::new_for_test(controller, window, cx)
-        });
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        (root, window, shutdown, data_dir)
-    }
-
-    fn draw(window: &mut VisualTestContext) {
-        window.update(|window, cx| window.draw(cx).clear(cx));
-    }
-
-    /// Sends one wheel tick over `at` and asserts the first and last rows of
-    /// one scroll container both moved by more than a row. The frame is drawn
-    /// afterwards, so callers can inspect the post-scroll state.
-    fn assert_scrolls_past_cap(
-        window: &mut VisualTestContext,
-        at: gpui::Point<gpui::Pixels>,
-        first: &'static str,
-        last: &'static str,
-    ) -> gpui::Bounds<gpui::Pixels> {
-        let first_before = window.debug_bounds(first).expect(first);
-        let last_before = window.debug_bounds(last).expect(last);
-        window.simulate_event(gpui::ScrollWheelEvent {
-            position: at,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2000.))),
-            ..Default::default()
-        });
-        draw(window);
-        let first_after = window.debug_bounds(first).expect(first);
-        let last_after = window.debug_bounds(last).expect(last);
-        assert!(
-            first_before.origin.y - first_after.origin.y > px(100.)
-                && last_before.origin.y - last_after.origin.y > px(100.),
-            "the list must scroll past its cap: first {first_before:?} -> {first_after:?}, \
-             last {last_before:?} -> {last_after:?}"
-        );
-        last_after
-    }
-
-    #[test]
-    fn chinese_permission_choices_keep_stable_values() {
-        assert_eq!(
-            setting_choices(
-                SettingId::PermissionMode,
-                tact_catalog::CatalogLocale::Zh,
-                None
-            ),
-            vec![
-                (
-                    i18n::text(tact_catalog::CatalogLocale::Zh, TextKey::PermissionDefault).into(),
-                    "default".into()
-                ),
-                (
-                    i18n::text(tact_catalog::CatalogLocale::Zh, TextKey::PermissionPlan).into(),
-                    "plan".into()
-                ),
-                (
-                    i18n::text(tact_catalog::CatalogLocale::Zh, TextKey::PermissionAuto).into(),
-                    "auto".into()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn effort_choices_come_from_the_shared_ladder() {
-        // The desktop must not keep its own copy of the tier ladder: whatever
-        // `tact_host::thought` offers for this model is what the control shows.
-        // A fixed five-name list here is exactly the bug this replaced — it
-        // dropped `minimal`/`none` and offered effort names to budget models.
-        let values: Vec<String> = setting_choices(
-            SettingId::ReasoningEffort,
-            tact_catalog::CatalogLocale::En,
-            Some("some-model"),
-        )
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect();
-        let expected = match tact_desktop_core::thought_tiers("some-model") {
-            Some(tiers) => tiers.candidates,
-            // No installed config: the documented fallback ladder.
-            None => tact_desktop_core::DEFAULT_THINKING_BUDGETS
-                .iter()
-                .map(|budget| budget.to_string())
-                .collect(),
-        };
-        assert_eq!(
-            values, expected,
-            "the desktop control must mirror the shared ladder exactly"
-        );
-    }
-
-    #[test]
-    fn theme_family_setting_offers_every_desktop_family() {
-        assert_eq!(
-            setting_choices(
-                SettingId::ThemeFamily,
-                tact_catalog::CatalogLocale::En,
-                None
-            ),
-            vec![
-                ("Tact".to_string(), "tact".to_string()),
-                ("Claude".to_string(), "claude".to_string()),
-                ("Cursor".to_string(), "cursor".to_string()),
-            ]
-        );
-        assert!(matches!(
-            setting_value(SettingId::ThemeFamily, "claude"),
-            FormValue::Setting(SettingId::ThemeFamily, SettingValue::Choice(value))
-                if value == "claude"
-        ));
-
-        let data_dir = probe_dir("theme-family-value");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        let mut snapshot = DesktopSnapshot::empty(&config);
-        snapshot.theme = DesktopTheme::Cursor;
-        assert_eq!(
-            setting_display_value(SettingId::ThemeFamily, &snapshot),
-            "Cursor"
-        );
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn accepting_a_slash_command_leaves_the_caret_at_the_end(cx: &mut TestAppContext) {
-        let (root, window, _shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                root.prompt
-                    .update(cx, |prompt, cx| prompt.set_draft("/the", window, cx));
-                root.refresh_slash_overlay("/the", cx);
-                let active = root
-                    .slash_overlay
-                    .as_ref()
-                    .expect("the /theme command is a candidate")
-                    .suggestions
-                    .iter()
-                    .position(|suggestion| suggestion.insertion == "/theme")
-                    .expect("theme is in the catalog");
-                root.slash_overlay.as_mut().expect("overlay").active = active;
-
-                root.accept_slash_suggestion(false, window, cx);
-
-                assert_eq!(root.prompt.read(cx).draft(cx).as_ref(), "/theme");
-                assert_eq!(root.prompt.read(cx).cursor(cx), "/theme".len());
-            });
-        });
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn cjk_titles_use_the_compact_display_scale() {
-        use tact_catalog::CatalogLocale;
-        assert!(is_cjk_title(CatalogLocale::Zh, "重构会话存储"));
-        assert!(!is_cjk_title(
-            CatalogLocale::En,
-            "Refactor the session store"
-        ));
-        assert!(!is_cjk_title(
-            CatalogLocale::Zh,
-            "Refactor the session store"
-        ));
-    }
-
-    #[test]
-    fn startup_global_settings_display_their_values() {
-        let data_dir = probe_dir("settings-values");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        let mut snapshot = DesktopSnapshot::empty(&config);
-        snapshot.settings.provider = "deepseek".into();
-        snapshot.settings.base_url = "https://api.example.com".into();
-        snapshot.settings.api_key_set = true;
-        snapshot.settings.max_tokens = Some(8192);
-        snapshot.settings.context_window = Some(128_000);
-        snapshot.settings.config_path = Some("/tmp/tact.toml".into());
-        snapshot.composer.thinking_budget = Some(4_096);
-        assert_eq!(
-            setting_display_value(SettingId::Provider, &snapshot),
-            "deepseek"
-        );
-        assert_eq!(
-            setting_display_value(SettingId::BaseUrl, &snapshot),
-            "https://api.example.com"
-        );
-        assert_eq!(
-            setting_display_value(SettingId::ApiKey, &snapshot),
-            "••••••"
-        );
-        assert_eq!(
-            setting_display_value(SettingId::MaxTokens, &snapshot),
-            "8192"
-        );
-        assert_eq!(
-            setting_display_value(SettingId::ModelContextWindow, &snapshot),
-            "128000"
-        );
-        assert_eq!(
-            setting_display_value(SettingId::ConfigPath, &snapshot),
-            "/tmp/tact.toml"
-        );
-        assert_eq!(
-            setting_display_value(SettingId::ThinkingBudget, &snapshot),
-            "4096"
-        );
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn boolean_setting_choices_are_converted_to_bool_values() {
-        assert!(matches!(
-            setting_value(SettingId::Notifications, "false"),
-            FormValue::Setting(SettingId::Notifications, SettingValue::Bool(false))
-        ));
-    }
-
-    #[gpui::test]
-    fn trajectory_page_lays_out_every_record(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let mut snapshot = window.update(|_, cx| (*root.read(cx).snapshot).clone());
-        snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.set_snapshot_for_capture(std::sync::Arc::new(snapshot), cx);
-                this.capture_set_run_tab(RunTab::Trajectory, cx);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let rows = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            root.read(cx).trajectory_list_rows(&view).len()
-        });
-        assert!(rows > 0);
-        let first = window
-            .debug_bounds("trajectory-row-1")
-            .expect("a ledger row");
-        let record = window
-            .debug_bounds("trajectory-record-1")
-            .expect("a ledger record");
-        assert!(first.size.height >= px(20.), "the row has body height");
-        assert!(
-            record.origin.x >= first.origin.x && record.origin.y >= first.origin.y,
-            "the record sits inside its row"
-        );
-        assert!(
-            record.origin.y + record.size.height <= first.origin.y + first.size.height,
-            "the record fits inside its row"
-        );
-        assert!(window.debug_bounds("trajectory-overview").is_some());
-        // The detail column is collapsed until something is selected, so the
-        // ledger keeps the full width while the reader scans.
-        assert!(window.debug_bounds("trajectory-detail").is_none());
-
-        // Selecting a record opens the detail panel with that record's own
-        // input, output and timing — never another record's.
-        let (id, input) = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            let record = view
-                .records()
-                .iter()
-                .find(|record| record.input.is_some())
-                .expect("a record with an input body")
-                .clone();
-            (
-                record.id,
-                record.input.as_deref().unwrap_or_default().to_string(),
-            )
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.capture_select_trajectory_record(id, cx));
-            window.draw(cx).clear(cx);
-        });
-        assert!(window.debug_bounds("trajectory-detail").is_some());
-        let shown = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            let record = root.read(cx).trajectory_selected_record(&view);
-            record.and_then(|record| record.input.as_deref().map(str::to_string))
-        });
-        assert_eq!(shown.as_deref(), Some(input.as_str()));
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_detail_tabs_switch_between_one_records_facets(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_trajectory(cx);
-        // Select a tool record: it has a name, an input, an output and a slot.
-        let id = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            view.records()
-                .iter()
-                .find(|record| {
-                    record.tool_name.is_some() && record.input.is_some() && record.output.is_some()
-                })
-                .expect("a tool record with every facet")
-                .id
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.capture_select_trajectory_record(id, cx));
-            window.draw(cx).clear(cx);
-        });
-
-        // Every tab is mounted and named, so the reader can find them.
-        for tab in TrajectoryDetailTab::ALL {
-            assert!(
-                window.debug_bounds(tab.selector()).is_some(),
-                "the {} tab is mounted",
-                tab.selector()
-            );
-        }
-
-        // The panel opens on Summary; the other bodies are not painted yet.
-        assert!(window.debug_bounds("trajectory-tab-body-summary").is_some());
-        assert!(window.debug_bounds("trajectory-tab-body-payload").is_none());
-        assert!(window.debug_bounds("trajectory-tab-body-result").is_none());
-
-        // Switching to Payload mounts that body and unmounts Summary.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.capture_set_trajectory_tab(TrajectoryDetailTab::Payload, cx)
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(window.debug_bounds("trajectory-tab-body-payload").is_some());
-        assert!(window.debug_bounds("trajectory-tab-body-summary").is_none());
-
-        for tab in [
-            TrajectoryDetailTab::Result,
-            TrajectoryDetailTab::Schema,
-            TrajectoryDetailTab::Timing,
-        ] {
-            window.update(|window, cx| {
-                root.update(cx, |this, cx| this.capture_set_trajectory_tab(tab, cx));
-                window.draw(cx).clear(cx);
-            });
-            let selector = match tab {
-                TrajectoryDetailTab::Result => "trajectory-tab-body-result",
-                TrajectoryDetailTab::Schema => "trajectory-tab-body-schema",
-                TrajectoryDetailTab::Timing => "trajectory-tab-body-timing",
-                _ => unreachable!(),
-            };
-            assert!(
-                window.debug_bounds(selector).is_some(),
-                "{selector} is mounted"
-            );
-        }
-
-        // Closing collapses the whole panel.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.trajectory_selected = None;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(window.debug_bounds("trajectory-detail").is_none());
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_stats_bar_shows_only_figures_the_transcript_can_back(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_trajectory(cx);
-        // The demo transcript reports no token usage, so the bar must show the
-        // turns/steps count it can back and nothing else — no `0 tok/s`, no
-        // `Cache hit 0%`, no `0%` context meter.
-        assert!(window.debug_bounds("trajectory-stats").is_some());
-        // The bar is built from the catalog, so the counted-noun label must be
-        // the lower-case `turns` the reference uses, not the summary bar's
-        // capitalised column heading.
-        let labels = crate::ui::trajectory::StatsLabels {
-            turn: "turn",
-            turns: i18n::text(tact_catalog::CatalogLocale::En, TextKey::TurnsUnit),
-            step: "step",
-            steps: i18n::text(tact_catalog::CatalogLocale::En, TextKey::Steps),
-            tokens: i18n::text(tact_catalog::CatalogLocale::En, TextKey::Tokens),
-            cache_hit: i18n::text(tact_catalog::CatalogLocale::En, TextKey::CacheHit),
-        };
-        assert_eq!(
-            labels.turns, "turns",
-            "the footer counts, it does not label"
-        );
-        let (summary, line) = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            let summary = view.summary();
-            let line = crate::ui::trajectory::StatsLine::new(summary, labels);
-            (summary, line)
-        });
-        assert!(summary.turns > 0, "the fixture has turns");
-        assert_eq!(summary.input_tokens, 0, "the fixture reports no usage");
-        assert!(line.turns.is_some(), "turns are shown");
-        assert_eq!(line.rate, None, "no duration basis, so no rate");
-        assert_eq!(line.tokens, None, "no usage, so no token total");
-        assert_eq!(line.cache, None, "no cache counters, so no cache share");
-        assert_eq!(line.context, None, "no window, so no context meter");
-
-        // With usage reported, every figure appears — so the omissions above
-        // are about the missing evidence, not a bar that renders nothing.
-        let full = crate::ui::trajectory::StatsLine::new(
-            tact_desktop_core::TrajectorySummary {
-                turns: 21,
-                records: 1_082,
-                measured: 1,
-                measured_ms: 50_111,
-                input_tokens: 338_000_000,
-                cache_hit_tokens: 99,
-                cache_miss_tokens: 1,
-                context_window: Some(200_000),
-                context_used: 100_000,
-                ..tact_desktop_core::TrajectorySummary::default()
-            },
-            crate::ui::trajectory::StatsLabels {
-                turn: "turn",
-                turns: "turns",
-                step: "step",
-                steps: "steps",
-                tokens: "tok",
-                cache_hit: "Cache hit",
-            },
-        );
-        assert_eq!(full.turns.as_deref(), Some("21 turns 1082 steps"));
-        assert_eq!(full.tokens.as_deref(), Some("338M tok"));
-        assert_eq!(full.cache.as_deref(), Some("Cache hit 99%"));
-        assert_eq!(full.context.as_deref(), Some("50%"));
-        assert!(full.rate.is_some(), "a measured duration gives a rate");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A tool result long enough to overflow the detail column several times
-    /// over: 300 numbered lines.
-    fn long_output_transcript() -> TranscriptView {
-        let mut long = String::new();
-        for line in 1..=300 {
-            long.push_str(&format!("line {line}: the tool wrote one more line\n"));
-        }
-        let long: std::sync::Arc<str> = long.into();
-        let rows = tact_desktop_core::fixtures::demo_transcript()
-            .iter()
-            .map(|row| {
-                let mut row = (**row).clone();
-                if let RowBody::ToolGroup(group) = &mut row.body {
-                    let items = group
-                        .items
-                        .iter()
-                        .map(|item| match item {
-                            ToolGroupItem::Tool(tool) if group.items.first() == Some(item) => {
-                                let mut tool = tool.clone();
-                                tool.output.detail = Some(long.clone());
-                                ToolGroupItem::Tool(tool)
-                            }
-                            other => other.clone(),
-                        })
-                        .collect::<Vec<_>>();
-                    group.items = items.into();
-                }
-                std::sync::Arc::new(row)
-            })
-            .collect::<Vec<_>>();
-        TranscriptView::from_rows(rows)
-    }
-
-    #[gpui::test]
-    fn a_long_tool_result_scrolls_inside_the_detail_column(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let mut snapshot = window.update(|_, cx| (*root.read(cx).snapshot).clone());
-        snapshot.transcript = long_output_transcript();
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.set_snapshot_for_capture(std::sync::Arc::new(snapshot), cx);
-                this.capture_set_run_tab(RunTab::Trajectory, cx);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        // Select the tool record carrying the very long output.
-        let id = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            view.records()
-                .iter()
-                .find(|record| {
-                    record
-                        .output
-                        .as_deref()
-                        .is_some_and(|output| output.starts_with("line 1:"))
-                })
-                .expect("the record with the long output")
-                .id
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.capture_select_trajectory_record(id, cx);
-                // The result lives behind the Result tab.
-                this.capture_set_trajectory_tab(TrajectoryDetailTab::Result, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let detail = window
-            .debug_bounds("trajectory-detail")
-            .expect("the detail panel");
-        let body = window
-            .debug_bounds("trajectory-detail-body")
-            .expect("the detail body");
-        let output = window
-            .debug_bounds("trajectory-field-Result")
-            .expect("the result field");
-        assert_eq!(
-            detail.size.height,
-            window
-                .debug_bounds("trajectory-ledger")
-                .expect("the ledger column")
-                .size
-                .height,
-            "both columns share the body's height"
-        );
-        // The fixture really is far longer than the column.
-        assert!(
-            output.size.height > body.size.height,
-            "the output is taller than the column: {} vs {}",
-            f32::from(output.size.height),
-            f32::from(body.size.height)
-        );
-        // ...and that content must not paint past the column. This is the
-        // regression that matters: an unbounded body let the text draw over
-        // the ledger all the way to the window's bottom edge.
-        assert!(
-            body.size.height <= detail.size.height,
-            "the body stays inside the panel: {} vs {}",
-            f32::from(body.size.height),
-            f32::from(detail.size.height)
-        );
-
-        // And the overflow is reachable rather than clipped: the body reports
-        // a real scroll range, and setting an offset moves it.
-        let max =
-            window.update(|_, cx| f32::from(root.read(cx).trajectory_detail_scroll.max_offset().y));
-        assert!(
-            max > 0.,
-            "the overflowing result has somewhere to scroll: {max}"
-        );
-        window.update(|_, cx| {
-            root.read(cx)
-                .trajectory_detail_scroll
-                .set_offset(gpui::point(px(0.), px(max)));
-        });
-        let offset =
-            window.update(|_, cx| f32::from(root.read(cx).trajectory_detail_scroll.offset().y));
-        assert_eq!(
-            offset, max,
-            "the body scrolls the whole way to the last line"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// Boot the shell on the fixed demo transcript with the ledger open.
-    fn probe_trajectory(
-        cx: &mut TestAppContext,
-    ) -> (
-        Entity<DesktopRoot>,
-        &mut VisualTestContext,
-        DesktopController,
-        PathBuf,
-    ) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let mut snapshot = window.update(|_, cx| (*root.read(cx).snapshot).clone());
-        snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.set_snapshot_for_capture(std::sync::Arc::new(snapshot), cx);
-                this.capture_set_run_tab(RunTab::Trajectory, cx);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        (root, window, shutdown, data_dir)
-    }
-
-    #[gpui::test]
-    fn clicking_an_overview_block_selects_the_record_under_it(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_trajectory(cx);
-        let bounds = window
-            .debug_bounds("trajectory-overview-plot")
-            .expect("the overview plot");
-        let (origin, width, count) = window.update(|_, cx| {
-            let (origin, width) = root.read(cx).trajectory_track.get();
-            (origin, width, root.read(cx).trajectory_view().len())
-        });
-        assert!(width > 0. && count > 0);
-        // Click the middle of the fifth column: the overview's own projection
-        // decides which record that is, and the page must select exactly it.
-        let slot = width / count as f32;
-        let x = px(origin + crate::ui::trajectory::LABELS_WIDTH + slot * 4. + slot / 2.);
-        let y = px(f32::from(bounds.origin.y) + 4.);
-        window.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let expected = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            view.record(4).map(|record| record.id)
-        });
-        let selected = window.update(|_, cx| root.read(cx).trajectory_selected);
-        assert_eq!(
-            selected, expected,
-            "the clicked block is the selected record"
-        );
-        assert!(window.debug_bounds("trajectory-detail").is_some());
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_ledger_search_filters_records_and_the_overview(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_trajectory(cx);
-        let all = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            root.read(cx).trajectory_list_rows(&view).len()
-        });
-        assert!(all > 1);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.capture_set_trajectory_query("cargo fmt", window, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let (filtered, view_len) = window.update(|_, cx| {
-            let view = root.read(cx).trajectory_view();
-            (root.read(cx).trajectory_list_rows(&view).len(), view.len())
-        });
-        assert!(
-            filtered > 0 && filtered < all,
-            "the query narrows the ledger"
-        );
-        // The overview dims rather than drops the records the query excluded,
-        // so the run's shape is still visible while searching.
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).trajectory_view().len()),
-            view_len
-        );
-        // A query with no matches says so instead of showing an empty ledger.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.capture_set_trajectory_query("zzzz-nothing", window, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert_eq!(
-            window.update(|_, cx| {
-                let view = root.read(cx).trajectory_view();
-                root.read(cx).trajectory_list_rows(&view).len()
-            }),
-            0
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_run_tabs_switch_back_to_the_chat_page(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_trajectory(cx);
-        assert!(window.debug_bounds("trajectory-page").is_some());
-        assert!(window.debug_bounds("desktop-transcript").is_none());
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.capture_set_run_tab(RunTab::Chat, cx));
-            window.draw(cx).clear(cx);
-        });
-        assert!(window.debug_bounds("trajectory-page").is_none());
-        assert!(window.debug_bounds("desktop-transcript").is_some());
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn overlay_focus_keeps_composer_inert(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_draft("", window, cx);
-                    prompt.focus(window, cx);
-                });
-            });
-        });
-        window.simulate_input("before");
-        let before = window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string());
-        assert_eq!(before, "before");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_draft("", window, cx);
-                });
-                this.open_model_picker(SettingId::Model, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.simulate_input("leak");
-        assert!(window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).is_empty()));
-
-        window.update(|window, cx| {
-            root.update(cx, |this, _| {
-                this.close_overlay();
-                this.open_overlay(Overlay::Extensions(ExtensionsTab::Mcp));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.simulate_input("git");
-        let (draft, query) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.extension_query.clone(),
-            )
-        });
-        assert!(draft.is_empty());
-        assert_eq!(query, "git");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn tab_cycles_inside_an_overlay_focus_trap(cx: &mut TestAppContext) {
-        let data_dir = probe_dir("overlay-trap");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, _events) = DesktopController::start(config).unwrap();
-        let shutdown = controller.clone();
-        let root_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<DesktopRoot>>>> =
-            Default::default();
-        let slot = root_slot.clone();
-        let (_, window) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            let root = cx.new(|cx| DesktopRoot::new_for_test(controller, window, cx));
-            *slot.borrow_mut() = Some(root.clone());
-            Root::new(root, window, cx)
-        });
-        let root = root_slot.borrow().clone().expect("desktop root");
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_draft("", window, cx);
-                    prompt.focus(window, cx);
-                });
-                this.open_overlay(Overlay::Extensions(ExtensionsTab::Mcp));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let composer = window.update(|_, cx| root.read(cx).prompt.read(cx).focus_handle(cx));
-        for key in ["tab", "tab", "tab", "tab", "tab", "tab", "tab", "shift-tab"] {
-            window.simulate_keystrokes(key);
-            window.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                assert!(
-                    gpui_base::active_focus_trap(window, cx).is_some(),
-                    "{key} escaped the overlay focus trap"
-                );
-                assert_ne!(
-                    window.focused(cx).as_ref(),
-                    Some(&composer),
-                    "{key} moved focus back to the inert composer"
-                );
-            });
-        }
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn a_plan_yields_to_its_run_group_across_turns() {
-        let demo = tact_desktop_core::fixtures::demo_transcript();
-        let group = demo
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::ToolGroup(_)))
-            .cloned()
-            .expect("tool group");
-        let plan = demo
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::Plan(_)))
-            .cloned()
-            .expect("plan");
-        let user = demo
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::User(_)))
-            .cloned()
-            .expect("user turn");
-        let mut plan_row = (*plan).clone();
-        if let RowBody::Plan(body) = &mut plan_row.body {
-            body.steps = Arc::from([tact_desktop_core::PlanStep {
-                tool_id: Some(Arc::from("tool-4")),
-                label: Arc::from("run the tests"),
-                status: RowStatus::Pending,
-                detail: Some(Arc::from("shell")),
-            }]);
-        }
-        let same_run = [group.clone(), Arc::new(plan_row.clone())];
-        assert!(
-            yielded_plans(&same_run).contains(&plan_row.id),
-            "a later turn's plan belongs to the run's existing group"
-        );
-        let next_run = [group, user, Arc::new(plan_row.clone())];
-        assert!(
-            !yielded_plans(&next_run).contains(&plan_row.id),
-            "a group from an earlier run must not hide a new run's plan"
-        );
-    }
-
-    /// The layout classifies each run independently: a plan that only repeats
-    /// its own run's tools yields, while an identical plan in the next run —
-    /// whose tools do not exist yet — keeps its card.
-    #[test]
-    fn only_the_run_that_owns_the_tools_yields_its_plan() {
-        let demo = tact_desktop_core::fixtures::demo_transcript();
-        let group = demo
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::ToolGroup(_)))
-            .cloned()
-            .expect("tool group");
-        let user = demo
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::User(_)))
-            .cloned()
-            .expect("user turn");
-        let plan = demo
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::Plan(_)))
-            .cloned()
-            .expect("plan");
-        let mut first = (*plan).clone();
-        first.body = RowBody::Plan(tact_desktop_core::PlanRow {
-            title: Arc::from("Execution plan"),
-            steps: Arc::from([tact_desktop_core::PlanStep {
-                tool_id: Some(Arc::from("tool-4")),
-                label: Arc::from("run the tests"),
-                status: RowStatus::Pending,
-                detail: Some(Arc::from("shell")),
-            }]),
-        });
-        let mut second = first.clone();
-        second.id = tact_desktop_core::RowId::new(second.id.value() + 1);
-        let rows = [
-            group,
-            Arc::new(first.clone()),
-            user,
-            Arc::new(second.clone()),
-        ];
-        let yielded = yielded_plans(&rows);
-        assert!(
-            yielded.contains(&first.id),
-            "the plan whose tools this run already has yields its card"
-        );
-        assert!(
-            !yielded.contains(&second.id),
-            "the same plan in the next run has no tool group yet and keeps its card"
-        );
-    }
-
-    #[test]
-    fn multi_file_review_rows_carry_their_decisions() {
-        let files = [
-            crate::ui::diff_review::FileDiff {
-                path: "a.rs".into(),
-                added: 2,
-                removed: 1,
-            },
-            crate::ui::diff_review::FileDiff {
-                path: "b.rs".into(),
-                added: 0,
-                removed: 3,
-            },
-        ];
-        let rows = diff_rows(
-            &files,
-            &[DiffProposalState::Accepted, DiffProposalState::Pending],
-        );
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].state_value(), DiffProposalState::Accepted);
-        assert_eq!(rows[1].state_value(), DiffProposalState::Pending);
-    }
-
-    #[test]
-    fn evidence_snippets_are_plain_and_bounded() {
-        assert_eq!(
-            evidence_snippet("## **Project:** tact\n\nmore"),
-            "Project: tact"
-        );
-        let long = "x".repeat(200);
-        assert_eq!(evidence_snippet(&long).chars().count(), 161);
-    }
-
-    #[test]
-    fn hook_context_preview_keeps_a_title_and_two_plain_lines() {
-        let markdown = "# **Auto Memory — session context**\n\n\
-                        The fenced block below is reference data.\n\n\
-                        ## Recent sessions (5)\n\
-                        - Codex checkpoint: tool lifecycle";
-        let title = hook_context_title(markdown, "plugin auto-memory-tact");
-        let summary = hook_context_summary(markdown, &title);
-        assert_eq!(title, "Auto Memory — session context");
-        assert!(summary.contains("reference data"));
-        assert!(summary.contains("Codex checkpoint"));
-        assert!(!summary.contains("**"));
-        assert!(!summary.contains("##"));
-    }
-
-    #[gpui::test]
-    fn plugin_context_card_stays_compact_and_opens_the_reader(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1800.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                    state.scroll_to_item(1, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let card = window
-            .debug_bounds("transcript-row-hook-context-1")
-            .expect("plugin context card");
-        assert!(
-            card.size.height <= px(80.),
-            "plugin context should stay compact: {card:?}"
-        );
-        window.simulate_click(card.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let reader = window.update(|_, cx| {
-            let Overlay::Reader(reader) = root.read(cx).overlay.as_ref()? else {
-                return None;
-            };
-            Some((reader.title.to_string(), reader.markdown.to_string()))
-        });
-        let (title, markdown) = reader.expect("plugin context reader");
-        assert!(title.contains("plugin auto-memory-tact"));
-        assert!(markdown.contains("No active tasks"));
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn overlays_own_wheel_and_the_transcript_stays_still(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        let rows = (0..40)
-            .map(|index| {
-                Arc::new(tact_desktop_core::TranscriptRow {
-                    id: RowId::new(index),
-                    message_ordinal: None,
-                    ordinal: index,
-                    loop_id: None,
-                    time: None,
-                    body: RowBody::Notice(tact_desktop_core::transcript::NoticeRow {
-                        text: Arc::from(format!("background row {index}")),
-                    }),
-                })
-            })
-            .collect::<Vec<_>>();
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = TranscriptView::from_rows(rows);
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                    state.scroll_to_item(5, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let background_before = window
-            .debug_bounds("transcript-row-notice-5")
-            .expect("visible transcript row");
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_overlay(Overlay::Reader(ReaderState::new(
-                    "Long reader",
-                    (0..160)
-                        .map(|line| format!("line {line}"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let overlay = window
-            .debug_bounds("reader-overlay")
-            .expect("reader overlay");
-        let content_before = window
-            .debug_bounds("reader-scroll-content")
-            .expect("reader content");
-        window.simulate_event(gpui::ScrollWheelEvent {
-            position: overlay.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
-            modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let background_after = window
-            .debug_bounds("transcript-row-notice-5")
-            .expect("visible transcript row after reader scroll");
-        let content_after = window
-            .debug_bounds("reader-scroll-content")
-            .expect("reader content after scroll");
-        assert_eq!(
-            background_after.origin.y, background_before.origin.y,
-            "the transcript behind the overlay must not scroll"
-        );
-        assert!(
-            content_after.origin.y < content_before.origin.y,
-            "the reader body must scroll: before={content_before:?}, after={content_after:?}"
-        );
-        for overlay in [
-            Overlay::CommandCenter,
-            Overlay::Settings,
-            Overlay::Hooks,
-            Overlay::Extensions(ExtensionsTab::Plugins),
-            Overlay::SessionManager,
-        ] {
-            window.update(|window, cx| {
-                root.update(cx, |this, cx| {
-                    this.overlay = None;
-                    this.overlay_stack.clear();
-                    this.open_overlay(overlay);
-                    cx.notify();
-                });
-                window.draw(cx).clear(cx);
-            });
-            let transcript_before = window
-                .debug_bounds("transcript-row-notice-5")
-                .expect("visible transcript row before dialog scroll");
-            window.simulate_event(gpui::ScrollWheelEvent {
-                position: point(px(640.), px(450.)),
-                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
-                modifiers: gpui::Modifiers::default(),
-                touch_phase: gpui::TouchPhase::Moved,
-            });
-            window.update(|window, cx| window.draw(cx).clear(cx));
-            let transcript_after = window
-                .debug_bounds("transcript-row-notice-5")
-                .expect("visible transcript row after dialog scroll");
-            assert_eq!(
-                transcript_after.origin.y, transcript_before.origin.y,
-                "the transcript must not move behind an open dialog"
-            );
-        }
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.overlay = None;
-                this.overlay_stack.clear();
-                this.open_overlay(Overlay::Settings);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let settings_list = window
-            .debug_bounds("settings-list")
-            .expect("settings scroll region");
-        let setting_before = window
-            .debug_bounds("setting-row-model")
-            .expect("first settings row");
-        window.simulate_event(gpui::ScrollWheelEvent {
-            position: settings_list.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
-            modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let setting_after = window
-            .debug_bounds("setting-row-model")
-            .expect("first settings row after scroll");
-        assert!(
-            setting_after.origin.y < setting_before.origin.y,
-            "non-reader overlay content must scroll: before={setting_before:?}, after={setting_after:?}"
-        );
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.overlay = None;
-                this.overlay_stack.clear();
-                this.refresh_slash_overlay("/", cx);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let slash = window
-            .debug_bounds("slash-overlay")
-            .expect("slash suggestion popup");
-        let transcript_before = window
-            .debug_bounds("transcript-row-notice-5")
-            .expect("visible transcript row before slash scroll");
-        window.simulate_event(gpui::ScrollWheelEvent {
-            position: slash.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
-            modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let transcript_after = window
-            .debug_bounds("transcript-row-notice-5")
-            .expect("visible transcript row after slash scroll");
-        assert_eq!(
-            transcript_after.origin.y, transcript_before.origin.y,
-            "the transcript must not scroll behind the slash popup"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn reader_single_click_does_not_select_text(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_overlay(Overlay::Reader(ReaderState::new(
-                    "Selectable reader",
-                    "Alpha beta gamma\n\nDelta epsilon",
-                )));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let content = window
-            .debug_bounds("selection-actions-surface")
-            .expect("reader selection surface");
-        let position = point(content.origin.x + px(40.), content.origin.y + px(16.));
-        window.simulate_event(gpui::MouseDownEvent {
-            position,
-            modifiers: gpui::Modifiers::default(),
-            button: gpui::MouseButton::Left,
-            click_count: 1,
-            first_mouse: true,
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let (held_selected, held_has_selection) = window.update(|window, cx| {
-            (
-                gpui_base::TextSelection::selected_text(window, cx),
-                gpui_base::TextSelection::has_selection(window, cx),
-            )
-        });
-        assert!(
-            held_selected.is_empty() && !held_has_selection,
-            "pressing the mouse without moving must not start a selection: {held_selected:?}"
-        );
-        window.simulate_event(gpui::MouseUpEvent {
-            position,
-            modifiers: gpui::Modifiers::default(),
-            button: gpui::MouseButton::Left,
-            click_count: 1,
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let (selected, has_selection) = window.update(|window, cx| {
-            (
-                gpui_base::TextSelection::selected_text(window, cx),
-                gpui_base::TextSelection::has_selection(window, cx),
-            )
-        });
-        assert!(
-            !has_selection,
-            "a single click must not leave a selection state"
-        );
-        assert!(
-            selected.is_empty(),
-            "a single click must not create a text selection: {selected:?}"
-        );
-        let reader_selection = window.update(|_, cx| {
-            let Overlay::Reader(reader) = root.read(cx).overlay.as_ref()? else {
-                return None;
-            };
-            reader
-                .selection
-                .as_ref()
-                .map(|selection| selection.read(cx).selected_text(cx).to_string())
-        });
-        assert_eq!(
-            reader_selection.as_deref(),
-            Some(""),
-            "the shared selection surface must also remain empty"
-        );
-        window.simulate_event(gpui::MouseDownEvent {
-            position,
-            modifiers: gpui::Modifiers::default(),
-            button: gpui::MouseButton::Left,
-            click_count: 2,
-            first_mouse: false,
-        });
-        window.simulate_event(gpui::MouseUpEvent {
-            position,
-            modifiers: gpui::Modifiers::default(),
-            button: gpui::MouseButton::Left,
-            click_count: 2,
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let selected = window.update(gpui_base::TextSelection::selected_text);
-        let reader_selection = window.update(|_, cx| {
-            let Overlay::Reader(reader) = root.read(cx).overlay.as_ref()? else {
-                return None;
-            };
-            reader
-                .selection
-                .as_ref()
-                .map(|selection| selection.read(cx).selected_text(cx).to_string())
-        });
-        assert!(
-            !selected.trim().is_empty()
-                || reader_selection
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty()),
-            "a double click must select the word under the pointer: window={selected:?}, surface={reader_selection:?}"
-        );
-        let clear_position = position;
-        window.simulate_event(gpui::MouseDownEvent {
-            position: clear_position,
-            modifiers: gpui::Modifiers::default(),
-            button: gpui::MouseButton::Left,
-            click_count: 1,
-            first_mouse: true,
-        });
-        window.simulate_event(gpui::MouseUpEvent {
-            position: clear_position,
-            modifiers: gpui::Modifiers::default(),
-            button: gpui::MouseButton::Left,
-            click_count: 1,
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let selected = window.update(gpui_base::TextSelection::selected_text);
-        let reader_selection = window.update(|_, cx| {
-            let Overlay::Reader(reader) = root.read(cx).overlay.as_ref()? else {
-                return None;
-            };
-            reader
-                .selection
-                .as_ref()
-                .map(|selection| selection.read(cx).selected_text(cx).to_string())
-        });
-        assert!(
-            selected.is_empty() && reader_selection.as_deref() == Some(""),
-            "a later single click must clear the selection: window={selected:?}, surface={reader_selection:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn cached_assistant_selection_follows_language_and_appearance(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let (row_id, selection) = window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            let this = root.read(cx);
-            let row_id = this
-                .snapshot
-                .transcript
-                .iter()
-                .find(|row| matches!(&row.body, RowBody::Assistant(_)))
-                .expect("assistant fixture")
-                .id;
-            let session_id = this.transcript_session_id();
-            let selection = this
-                .assistant_selections
-                .get(&("main".to_string(), session_id, row_id))
-                .expect("cached assistant selection")
-                .selection
-                .clone();
-            (row_id, selection)
-        });
-        let labels = window.update(|_, cx| selection.read(cx).action_labels());
-        assert_eq!(
-            labels.iter().map(SharedString::as_ref).collect::<Vec<_>>(),
-            ["Ask", "Explain", "Rewrite"]
-        );
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.language = tact_catalog::CatalogLocale::Zh;
-                snapshot.appearance = Appearance::Dark;
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let (labels, toolbar_label, dark) = window.update(|_, cx| {
-            let selection = root
-                .read(cx)
-                .assistant_selections
-                .get(&(
-                    "main".to_string(),
-                    root.read(cx).transcript_session_id(),
-                    row_id,
-                ))
-                .expect("cached assistant selection")
-                .selection
-                .read(cx);
-            (
-                selection.action_labels(),
-                selection.toolbar_label_text().clone(),
-                selection.text_is_dark(),
-            )
-        });
-        assert_eq!(
-            labels.iter().map(SharedString::as_ref).collect::<Vec<_>>(),
-            ["询问", "解释", "重写"]
-        );
-        assert_eq!(
-            toolbar_label.as_ref(),
-            i18n::text(tact_catalog::CatalogLocale::Zh, TextKey::SelectionActions)
-        );
-        assert!(dark, "cached selection style follows dark appearance");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn switching_back_to_a_cached_session_reuses_its_ui_state(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let transcript = tact_desktop_core::fixtures::demo_transcript();
-        let alpha = SessionId("cache-alpha".into());
-        let beta = SessionId("cache-beta".into());
-        let row_id = transcript
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::Assistant(_)))
-            .expect("assistant fixture")
-            .id;
-
-        let (alpha_view, alpha_selection) = window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "cache-alpha", 70, &transcript, cx);
-            });
-            window.draw(cx).clear(cx);
-            let this = root.read(cx);
-            (
-                this.transcript_rows
-                    .get(&(alpha.clone(), row_id))
-                    .expect("alpha row view")
-                    .clone(),
-                this.assistant_selections
-                    .get(&("main".to_string(), alpha.clone(), row_id))
-                    .expect("alpha selection")
-                    .selection
-                    .clone(),
-            )
-        });
-
-        let beta_view = window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "cache-beta", 71, &transcript, cx);
-            });
-            window.draw(cx).clear(cx);
-            let this = root.read(cx);
-            let beta_view = this
-                .transcript_rows
-                .get(&(beta.clone(), row_id))
-                .expect("beta row view")
-                .clone();
-            assert_ne!(
-                beta_view.entity_id(),
-                alpha_view.entity_id(),
-                "row ids must not be shared across sessions"
-            );
-            assert!(
-                this.transcript_rows.contains_key(&(alpha.clone(), row_id)),
-                "switching away must keep the cached session intact"
-            );
-            beta_view
-        });
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "cache-alpha", 72, &transcript, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            let this = root.read(cx);
-            let view = this
-                .transcript_rows
-                .get(&(alpha.clone(), row_id))
-                .expect("alpha row view after return");
-            let selection = this
-                .assistant_selections
-                .get(&("main".to_string(), alpha.clone(), row_id))
-                .expect("alpha selection after return");
-            assert_eq!(
-                view.entity_id(),
-                alpha_view.entity_id(),
-                "returning must reuse the row view"
-            );
-            assert_eq!(
-                selection.selection.entity_id(),
-                alpha_selection.entity_id(),
-                "returning must reuse the selection surface"
-            );
-            assert_eq!(
-                view.read(cx).snapshot.session.epoch,
-                SessionEpoch(72),
-                "the reused view must carry the adopted session epoch"
-            );
-            assert_eq!(
-                this.transcript_rows
-                    .get(&(beta.clone(), row_id))
-                    .expect("beta row view after return")
-                    .entity_id(),
-                beta_view.entity_id(),
-                "the other warm session's cache must survive"
-            );
-        });
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn transcript_cache_keeps_six_sessions_and_evicts_all_their_state(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let transcript = tact_desktop_core::fixtures::demo_transcript();
-        let row_id = transcript
-            .iter()
-            .find(|row| matches!(&row.body, RowBody::Assistant(_)))
-            .expect("assistant fixture")
-            .id;
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "cache-seed", 90, &transcript, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let seed = SessionId("cache-seed".into());
-                let row = this
-                    .transcript_rows
-                    .get(&(seed.clone(), row_id))
-                    .expect("seed row")
-                    .read(cx)
-                    .row
-                    .clone();
-                let view = this
-                    .transcript_rows
-                    .get(&(seed.clone(), row_id))
-                    .expect("seed row")
-                    .clone();
-                let selection = this
-                    .assistant_selections
-                    .get(&("main".to_string(), seed, row_id))
-                    .expect("seed selection")
-                    .selection
-                    .clone();
-                this.transcript_rows.clear();
-                this.assistant_selections.clear();
-                this.expanded_thinking.clear();
-                this.transcript_session_cache.clear();
-                for index in 0..7 {
-                    let session = SessionId(format!("cache-{index}"));
-                    this.transcript_rows
-                        .insert((session.clone(), row_id), view.clone());
-                    this.assistant_selections.insert(
-                        ("main".to_string(), session.clone(), row_id),
-                        AssistantSelection {
-                            row: row.clone(),
-                            selection: selection.clone(),
-                            language: this.snapshot.language,
-                            appearance: this.snapshot.appearance,
-                        },
-                    );
-                    this.expanded_thinking.insert((session.clone(), row_id));
-                    this.touch_transcript_session_cache(&session);
-                }
-                assert_eq!(
-                    this.transcript_session_cache.len(),
-                    TRANSCRIPT_SESSION_CACHE
-                );
-                let evicted = SessionId("cache-0".into());
-                assert!(
-                    !this
-                        .transcript_rows
-                        .keys()
-                        .any(|(session, _)| session == &evicted)
-                );
-                assert!(
-                    !this
-                        .assistant_selections
-                        .keys()
-                        .any(|(_, session, _)| session == &evicted)
-                );
-                assert!(
-                    !this
-                        .expanded_thinking
-                        .iter()
-                        .any(|(session, _)| session == &evicted)
-                );
-                assert!(
-                    this.transcript_rows
-                        .contains_key(&(SessionId("cache-1".into()), row_id)),
-                    "the next session stays cached"
-                );
-            });
-        });
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn thinking_expands_inline_without_a_reader(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let transcript = tact_desktop_core::fixtures::demo_transcript();
-        let alpha = SessionId("thinking-alpha".into());
-        let beta = SessionId("thinking-beta".into());
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "thinking-alpha", 80, &transcript, cx);
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(2, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let row = window
-            .debug_bounds("transcript-row-thinking-2")
-            .expect("thinking row");
-        // The disclosure toggle sits at the row's leading edge, just inside
-        // the Thinking component's header padding.
-        let toggle = gpui::point(row.origin.x + px(24.), row.origin.y + px(12.));
-        window.simulate_click(toggle, gpui::Modifiers::default());
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            let root = root.read(cx);
-            assert!(
-                root.expanded_thinking
-                    .contains(&(alpha.clone(), RowId::new(2))),
-                "the thought expands in place"
-            );
-            assert!(
-                root.overlay.is_none(),
-                "expanding a thought must not open a reader"
-            );
-        });
-        let (alpha_view, alpha_row) = window.update(|_, cx| {
-            let root = root.read(cx);
-            let view = root
-                .transcript_rows
-                .get(&(alpha.clone(), RowId::new(2)))
-                .expect("alpha thinking view")
-                .clone();
-            (view.entity_id(), view.read(cx).row.clone())
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "thinking-beta", 81, &transcript, cx);
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(2, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            let root = root.read(cx);
-            let beta_view = root
-                .transcript_rows
-                .get(&(beta, RowId::new(2)))
-                .expect("beta thinking view");
-            assert!(
-                !beta_view.read(cx).thinking_open,
-                "one session's disclosure must not expand another session"
-            );
-            assert!(
-                root.transcript_rows
-                    .get(&(alpha.clone(), RowId::new(2)))
-                    .expect("alpha thinking view after switch")
-                    .read(cx)
-                    .thinking_open,
-                "switching away must preserve the open thought"
-            );
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "thinking-alpha", 82, &transcript, cx);
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(2, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            let root = root.read(cx);
-            let view = root
-                .transcript_rows
-                .get(&(alpha.clone(), RowId::new(2)))
-                .expect("alpha thinking view after return");
-            assert_eq!(
-                view.entity_id(),
-                alpha_view,
-                "the expanded row must be the cached view"
-            );
-            assert!(
-                Arc::ptr_eq(&view.read(cx).row, &alpha_row),
-                "returning with unchanged content must not rebuild the row"
-            );
-            assert!(
-                view.read(cx).thinking_open,
-                "the session's expansion state must survive the round trip"
-            );
-        });
-        window.simulate_click(toggle, gpui::Modifiers::default());
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            let root = root.read(cx);
-            assert!(
-                !root.expanded_thinking.contains(&(alpha, RowId::new(2))),
-                "a second click collapses the thought"
-            );
-        });
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn transcript_rows_keep_a_tight_activity_rhythm(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let rows = demo
-                    .iter()
-                    .filter(|row| matches!(row.ordinal, 0 | 2))
-                    .cloned()
-                    .collect();
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let user = window
-            .debug_bounds("transcript-row-user-0")
-            .expect("user row");
-        let thinking = window
-            .debug_bounds("transcript-row-thinking-2")
-            .expect("thinking row");
-        assert_eq!(
-            thinking.origin.y - (user.origin.y + user.size.height),
-            px(12.),
-            "activity rows sit on the shell's tight rhythm, not the scroller default"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn process_runs_fold_to_one_line_and_expand_to_a_tight_stream(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1600.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let mut rows = demo
-                    .iter()
-                    .filter(|row| matches!(row.ordinal, 2 | 3))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if let Some(row) = rows.iter_mut().find(|row| row.ordinal == 3) {
-                    let mut clean = (**row).clone();
-                    if let RowBody::ToolGroup(group) = &mut clean.body {
-                        group.items = Arc::from(
-                            group
-                                .items
-                                .iter()
-                                .filter(|item| !matches!(item, ToolGroupItem::Gate(_)))
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        );
-                        group.collapsed = true;
-                    }
-                    *row = Arc::new(clean);
-                }
-                let tool_id = rows
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => group.items.iter().find_map(|item| {
-                            let ToolGroupItem::Tool(tool) = item else {
-                                return None;
-                            };
-                            Some(tool.tool_id.clone())
-                        }),
-                        _ => None,
-                    })
-                    .expect("tool id for the transparent plan");
-                rows.insert(
-                    1,
-                    Arc::new(TranscriptRow {
-                        id: RowId::new(20),
-                        message_ordinal: None,
-                        ordinal: 20,
-                        loop_id: None,
-                        time: None,
-                        body: RowBody::Plan(tact_desktop_core::PlanRow {
-                            title: Arc::from("execution"),
-                            steps: Arc::from([tact_desktop_core::PlanStep {
-                                tool_id: Some(tool_id),
-                                label: Arc::from("read the chart"),
-                                status: RowStatus::Success,
-                                detail: None,
-                            }]),
-                        }),
-                    }),
-                );
-                let mut next_thinking = (**rows
-                    .first()
-                    .expect("thinking row before the transparent plan"))
-                .clone();
-                next_thinking.id = RowId::new(21);
-                next_thinking.ordinal = 21;
-                rows.push(Arc::new(next_thinking));
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(0, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let summary = window
-            .debug_bounds("transcript-process-summary-2")
-            .expect("process summary");
-        assert!(
-            window.debug_bounds("transcript-row-thinking-2").is_none()
-                && window.debug_bounds("transcript-row-tool-group-3").is_none(),
-            "a collapsed process run must show one summary row, not each child"
-        );
-        window.simulate_click(summary.center(), gpui::Modifiers::default());
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let thinking = window
-            .debug_bounds("transcript-row-thinking-2")
-            .expect("thinking row");
-        let tools = window
-            .debug_bounds("transcript-row-tool-group-3")
-            .expect("tool group");
-        assert!(
-            tools.origin.y - thinking.bottom() <= px(8.),
-            "thinking and tool cards in one process stream must not pay the full row gap: \
-             thinking={thinking:?}, tools={tools:?}"
-        );
-        let next_thinking = window
-            .debug_bounds("transcript-row-thinking-21")
-            .expect("next thinking row");
-        assert!(
-            next_thinking.origin.y - tools.bottom() <= px(8.),
-            "the tool-to-thinking handoff must keep the same stream rhythm: \
-             tools={tools:?}, next_thinking={next_thinking:?}"
-        );
-        let expanded_summary = window
-            .debug_bounds("transcript-process-summary-2")
-            .expect("expanded process summary");
-        window.simulate_click(expanded_summary.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("transcript-row-thinking-2").is_none()
-                && window.debug_bounds("transcript-row-tool-group-3").is_none(),
-            "collapsing the summary must hide the process children again"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn pending_gate_rows_are_never_hidden_by_a_process_summary(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1200.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let rows = demo
-                    .iter()
-                    .filter(|row| matches!(row.ordinal, 2 | 3))
-                    .map(|row| {
-                        let mut row = (**row).clone();
-                        if let RowBody::ToolGroup(group) = &mut row.body {
-                            let mut items = group.items.to_vec();
-                            for item in &mut items {
-                                if let ToolGroupItem::Tool(tool) = item {
-                                    tool.status = RowStatus::Success;
-                                }
-                            }
-                            group.items = Arc::from(items);
-                        }
-                        Arc::new(row)
-                    })
-                    .collect::<Vec<_>>();
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(0, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window
-                .debug_bounds("transcript-process-summary-2")
-                .is_some(),
-            "the thinking and tool rows share one timed summary"
-        );
-        let layout = window.update(|_, cx| {
-            root.read(cx)
-                .transcript_scroller
-                .read(cx)
-                .process_layout
-                .clone()
-        });
-        let (groups, roles) = (&layout.groups, &layout.roles);
-        assert_eq!(groups.len(), 1);
-        assert!(
-            groups[0].active,
-            "the pending gate keeps the block's clock running"
-        );
-        assert_eq!(groups[0].commands, 1);
-        assert_eq!(groups[0].files_changed, 1);
-        assert_eq!(
-            roles[1],
-            ProcessRowRole::Normal,
-            "the actionable gate row stays outside the fold"
-        );
-        assert!(
-            window.debug_bounds("transcript-row-tool-group-3").is_some(),
-            "a pending approval must never be folded behind that summary"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn a_long_tool_group_title_keeps_the_header_one_row(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let mut row = (**demo
-                    .iter()
-                    .find(|row| row.ordinal == 3)
-                    .expect("tool group row"))
-                .clone();
-                if let tact_desktop_core::RowBody::ToolGroup(group) = &mut row.body {
-                    let mut items = group.items.to_vec();
-                    if let Some(tact_desktop_core::ToolGroupItem::Tool(tool)) = items.first_mut() {
-                        tool.arg_summary = Arc::from(
-                            "export https_proxy=http://127.0.0.1:7890\necho \"--- b\"\nbash python3 -c \"\nimport datetime\nprint(1)\n\" ".repeat(3),
-                        );
-                    }
-                    group.items = Arc::from(items);
-                }
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript =
-                    tact_desktop_core::TranscriptView::from_rows(vec![Arc::new(row)]);
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let header = window
-            .debug_bounds("tool-group-toggle-tool-group-3")
-            .expect("tool group header");
-        assert_eq!(
-            header.size.height,
-            px(37.),
-            "a long command must ellipsize, not wrap the compact header"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_reader_message_sits_on_the_right(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(vec![Arc::new(
-                    tact_desktop_core::TranscriptRow {
-                        id: RowId::new(0),
-                        message_ordinal: None,
-                        ordinal: 0,
-                        loop_id: None,
-                        time: None,
-                        body: tact_desktop_core::RowBody::User(
-                            tact_desktop_core::transcript::UserRow {
-                                text: Arc::from("hi"),
-                                attachments: Arc::from([]),
-                            },
-                        ),
-                    },
-                )]);
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                this.scroller.update(cx, |state, cx| state.reset(1, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let row = window
-            .debug_bounds("transcript-row-user-0")
-            .expect("user row");
-        let bubble = window.debug_bounds("user-message-0").expect("user bubble");
-        let trailing = (row.origin.x + row.size.width) - (bubble.origin.x + bubble.size.width);
-        assert!(
-            trailing > px(40.) && trailing < px(80.),
-            "the bubble must hug the trailing edge beside the mark, {trailing:?} away"
-        );
-        assert!(
-            bubble.origin.x > row.origin.x + row.size.width / 2.,
-            "a short message stays on the right half"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn a_user_message_footer_shows_the_time_and_copies_the_text(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let text = "summarize the migration";
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(vec![Arc::new(
-                    tact_desktop_core::TranscriptRow {
-                        id: RowId::new(0),
-                        message_ordinal: None,
-                        ordinal: 0,
-                        loop_id: None,
-                        time: Some(Arc::from("10:42")),
-                        body: tact_desktop_core::RowBody::User(
-                            tact_desktop_core::transcript::UserRow {
-                                text: Arc::from(text),
-                                attachments: Arc::from([]),
-                            },
-                        ),
-                    },
-                )]);
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                this.scroller.update(cx, |state, cx| state.reset(1, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let time = window
-            .debug_bounds("user-time-0")
-            .expect("the message time");
-        let bubble = window.debug_bounds("user-message-0").expect("user bubble");
-        assert!(
-            time.origin.y > bubble.origin.y,
-            "the time sits below the message, not in its header"
-        );
-        let copy = window
-            .debug_bounds("copy-user-0")
-            .expect("the copy control");
-        window.simulate_click(copy.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let copied = window
-            .update(|_, cx| cx.read_from_clipboard())
-            .and_then(|item| match item.entries.into_iter().next() {
-                Some(gpui::ClipboardEntry::String(entry)) => Some(entry.text),
-                _ => None,
-            });
-        assert_eq!(
-            copied.as_deref(),
-            Some(text),
-            "the copy control writes the message text"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn a_coalesced_commit_remeasures_the_rows_it_did_not_touch(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let rows = demo
-                    .iter()
-                    .filter(|row| matches!(row.ordinal, 7 | 3))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                this.scroller.update(cx, |state, cx| state.reset(2, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let short = window
-            .debug_bounds("transcript-row-assistant-7")
-            .expect("assistant row");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let mut assistant = (**demo
-                    .iter()
-                    .find(|row| row.ordinal == 7)
-                    .expect("assistant fixture"))
-                .clone();
-                if let tact_desktop_core::RowBody::Assistant(row) = &mut assistant.body {
-                    row.markdown = Arc::from("A paragraph the commit missed.\n\n".repeat(80));
-                }
-                let tool_group = (**demo
-                    .iter()
-                    .find(|row| row.ordinal == 3)
-                    .expect("tool group fixture"))
-                .clone();
-                let notice = (**demo
-                    .iter()
-                    .find(|row| row.ordinal == 9)
-                    .expect("notice fixture"))
-                .clone();
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(vec![
-                    Arc::new(assistant),
-                    Arc::new(tool_group),
-                    Arc::new(notice),
-                ]);
-                // The shell only sees the newest commit; the rows it skipped
-                // may have changed height too.
-                let revision = this.last_commit_revision.saturating_add(3);
-                snapshot.revision = revision;
-                this.handle_event(
-                    DesktopEvent::Committed(StateCommit {
-                        revision,
-                        snapshot: Arc::new(snapshot),
-                        dirty_rows: Arc::from([RowId::new(7)]),
-                        sections: SectionMask::TRANSCRIPT,
-                    }),
-                    cx,
-                );
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let grown = window
-            .debug_bounds("transcript-row-assistant-7")
-            .expect("assistant row");
-        assert!(
-            grown.size.height > short.size.height + px(200.),
-            "a coalesced commit kept a stale row height: {} -> {}",
-            short.size.height,
-            grown.size.height
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn transcript_readers_mount_their_typed_surfaces(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_reader_transcript();
-                this.snapshot = Arc::new(snapshot);
-                this.open_transcript_reader_for_test(ReaderRef::ToolOutput(RowId::new(1)), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("reader-ansi").is_some(),
-            "ANSI tool output must use the coloured reader"
-        );
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_transcript_reader_for_test(ReaderRef::ToolOutput(RowId::new(2)), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("reader-search").is_some(),
-            "web-search output must mount SearchResults"
-        );
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_transcript_reader_for_test(ReaderRef::Diff(RowId::new(3)), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("reader-diff-table").is_some(),
-            "a multi-file patch must mount DiffTable"
-        );
-        // `scoped_diff_id` prefixes the table-id length (11 for "reader-diff").
-        let accept = window
-            .debug_bounds("diff-table-accept-11:reader-difffile-0")
-            .expect("accept action for the first file");
-        window.simulate_click(accept.center(), gpui::Modifiers::default());
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        window.update(|_, cx| {
-            let decision = root.read(cx).overlay.as_ref().and_then(|overlay| {
-                let Overlay::Reader(reader) = overlay else {
-                    return None;
-                };
-                reader.decisions.first().copied()
-            });
-            assert_eq!(decision, Some(DiffProposalState::Accepted));
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_transcript_reader_for_test(ReaderRef::ToolOutput(RowId::new(5)), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("reader-artifact-panel").is_some(),
-            "a written file must mount ArtifactPanel"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn background_readers_preserve_ansi_output(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector.background =
-                    Arc::from([tact_desktop_core::BackgroundTaskView {
-                        id: Arc::from("ansi-background"),
-                        command: Arc::from("echo colored output"),
-                        status: tact_protocol::BackgroundTaskStatusSnapshot::Completed,
-                        started_at: 0,
-                        finished_at: Some(1),
-                        output_tail: Arc::from("\u{1b}[31mRED normal\u{1b}[0m"),
-                        output_path: None,
-                    }]);
-                this.snapshot = Arc::new(snapshot);
-                this.select_inspector(InspectorTab::Background, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let open = window
-            .debug_bounds("open-background-ansi-background")
-            .expect("the background task open action");
-        window.simulate_click(open.center(), gpui::Modifiers::default());
-        window.update(|_, cx| {
-            assert_eq!(
-                root.read(cx).pending_reader,
-                Some(ReaderRef::Background("ansi-background".into())),
-                "the background task action must preserve its typed reader reference"
-            );
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_transcript_reader_for_test(
-                    ReaderRef::Background("ansi-background".into()),
-                    cx,
-                );
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("reader-background-ansi").is_some(),
-            "background output with ANSI escapes must use the coloured reader"
-        );
-        assert!(
-            window.debug_bounds("reader-ansi").is_some(),
-            "the coloured background surface must mount"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_background_inspector_leads_with_running_work(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector.background = Arc::from([
-                    tact_desktop_core::BackgroundTaskView {
-                        id: Arc::from("finished"),
-                        command: Arc::from("cargo check"),
-                        status: tact_desktop_core::BackgroundTaskStatusSnapshot::Completed,
-                        started_at: 1,
-                        finished_at: Some(2),
-                        ..tact_desktop_core::BackgroundTaskView::default()
-                    },
-                    tact_desktop_core::BackgroundTaskView {
-                        id: Arc::from("newer"),
-                        command: Arc::from("sleep 30"),
-                        status: tact_desktop_core::BackgroundTaskStatusSnapshot::Running,
-                        started_at: 900,
-                        ..tact_desktop_core::BackgroundTaskView::default()
-                    },
-                    tact_desktop_core::BackgroundTaskView {
-                        id: Arc::from("older"),
-                        command: Arc::from("tail -f log"),
-                        status: tact_desktop_core::BackgroundTaskStatusSnapshot::Running,
-                        started_at: 500,
-                        ..tact_desktop_core::BackgroundTaskView::default()
-                    },
-                ]);
-                this.snapshot = Arc::new(snapshot);
-                this.select_inspector(InspectorTab::Background, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        // The tab is reachable as a fifth inspector facet, not a dialog.
-        assert!(
-            window.debug_bounds("inspector-tab-4").is_some(),
-            "Background is the fifth inspector tab"
-        );
-        assert!(
-            window
-                .debug_bounds("background-inspector-summary")
-                .is_some(),
-            "the tab paints its own summary rather than an overlay"
-        );
-
-        // Running work leads and the newest start wins within the group; the
-        // finished task keeps a row but sinks below both.
-        let newer = window
-            .debug_bounds("background-row-newer")
-            .expect("running task row");
-        let older = window
-            .debug_bounds("background-row-older")
-            .expect("running task row");
-        let finished = window
-            .debug_bounds("background-row-finished")
-            .expect("finished tasks stay listed");
-        assert!(
-            newer.origin.y < older.origin.y,
-            "newest running task leads: {newer:?} vs {older:?}"
-        );
-        assert!(
-            older.origin.y < finished.origin.y,
-            "a finished task sinks below running ones: {older:?} vs {finished:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn snapshot_refreshes_workspace_mentions(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let project = probe_dir("project");
-        std::fs::write(project.join("alpha.txt"), "probe").unwrap();
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.project.root = Some(project.clone());
-                this.snapshot = Arc::new(snapshot);
-                this.sync_prompt_state(cx);
-                this.prompt
-                    .update(cx, |prompt, cx| prompt.focus(window, cx));
-            });
-        });
-        window.simulate_input("@alp");
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(window.debug_bounds("prompt-bar-suggestions").is_some());
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-        let _ = std::fs::remove_dir_all(project);
-    }
-
-    #[gpui::test]
-    fn goal_commands_open_the_goals_inspector(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.id = Some(SessionId("goal-session".into()));
-                this.snapshot = Arc::new(snapshot);
-                this.execute_command(
-                    CommandId::Builtin(BuiltinCommand::Goal),
-                    CommandArguments::default(),
-                    window,
-                    cx,
-                );
-                assert!(this.right_visible);
-                this.execute_command(
-                    CommandId::BuiltinPath {
-                        root: BuiltinCommand::Goal,
-                        path: vec!["goal", "list"],
-                    },
-                    CommandArguments::default(),
-                    window,
-                    cx,
-                );
-                assert!(this.right_visible);
-            });
-        });
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn extension_subcommands_open_their_manager(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let cases = [
-            (BuiltinCommand::Mcp, ExtensionsTab::Mcp),
-            (BuiltinCommand::Plugin, ExtensionsTab::Plugins),
-            (BuiltinCommand::Skill, ExtensionsTab::Skills),
-        ];
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.project.id = Some(ProjectId("extension-project".into()));
-                snapshot.session.id = Some(SessionId("extension-session".into()));
-                this.snapshot = Arc::new(snapshot);
-                for (root, expected) in cases {
-                    this.close_overlay();
-                    this.execute_command(
-                        CommandId::BuiltinPath {
-                            root,
-                            path: vec![root.name(), "list"],
-                        },
-                        CommandArguments::default(),
-                        window,
-                        cx,
-                    );
-                    assert!(
-                        matches!(
-                            this.overlay,
-                            Some(Overlay::Extensions(tab)) if tab == expected
-                        ),
-                        "{root:?} subcommand did not open its manager"
-                    );
-                }
-                this.close_overlay();
-                this.execute_command(
-                    CommandId::BuiltinPath {
-                        root: BuiltinCommand::Hooks,
-                        path: vec!["hooks", "list"],
-                    },
-                    CommandArguments::default(),
-                    window,
-                    cx,
-                );
-                assert!(
-                    matches!(this.overlay, Some(Overlay::Hooks)),
-                    "hooks subcommand did not open the hooks sheet"
-                );
-            });
-        });
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn permission_picker_has_a_keyboard_focus_target(cx: &mut TestAppContext) {
-        struct PermissionHarness {
-            root: Entity<DesktopRoot>,
-        }
-
-        impl Render for PermissionHarness {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                self.root
-                    .update(cx, |root, cx| root.render_permission_picker(cx))
-            }
-        }
-
-        let data_dir = probe_dir("permission-focus");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, _events) = DesktopController::start(config).unwrap();
-        let shutdown = controller.clone();
-        let (_, window) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            let root = cx.new(|cx| DesktopRoot::new_for_test(controller, window, cx));
-            PermissionHarness { root }
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        window.update(|window, cx| window.focus_next(cx));
-        assert!(window.update(|window, cx| window.focused(cx).is_some()));
-        assert!(
-            window.debug_bounds("permission-picker-menu").is_none(),
-            "the permission choices must start collapsed"
-        );
-        let trigger = window
-            .debug_bounds("permission-picker")
-            .expect("permission picker trigger");
-        window.simulate_click(trigger.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let menu = window
-            .debug_bounds("permission-picker-menu")
-            .expect("clicking the permission trigger must open the anchored menu");
-        let viewport = window.update(|window, _| window.viewport_size());
-        assert!(
-            menu.origin.y >= px(0.0) && menu.origin.y + menu.size.height <= viewport.height,
-            "permission menu must fit above the composer trigger: menu={menu:?}, viewport={viewport:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn effort_picker_opens_and_takes_a_choice(cx: &mut TestAppContext) {
-        struct EffortHarness {
-            root: Entity<DesktopRoot>,
-        }
-
-        impl Render for EffortHarness {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                self.root
-                    .update(cx, |root, cx| root.render_effort_picker(cx))
-            }
-        }
-
-        let data_dir = probe_dir("effort-picker");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, _events) = DesktopController::start(config).unwrap();
-        let shutdown = controller.clone();
-        let (_, window) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            let root = cx.new(|cx| DesktopRoot::new_for_test(controller, window, cx));
-            EffortHarness { root }
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("effort-picker-menu").is_none(),
-            "the effort choices must start collapsed"
-        );
-        let trigger = window
-            .debug_bounds("effort-picker")
-            .expect("effort picker trigger");
-        window.simulate_click(trigger.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let menu = window
-            .debug_bounds("effort-picker-menu")
-            .expect("clicking the effort trigger must open the anchored menu");
-        let viewport = window.update(|window, _| window.viewport_size());
-        assert!(
-            menu.origin.y >= px(0.0) && menu.origin.y + menu.size.height <= viewport.height,
-            "effort menu must fit above the composer trigger: menu={menu:?}, viewport={viewport:?}"
-        );
-        let choice = window
-            .debug_bounds("effort-choice-max")
-            .expect("the effort menu offers max");
-        window.simulate_click(choice.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("effort-picker-menu").is_none(),
-            "choosing an effort must close the menu"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn inline_permission_gate_answers_with_the_clicked_option(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let gate = tact_desktop_core::fixtures::demo_gate();
-        let request_id = gate.request_id.0;
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.pending_gates = Arc::from([gate.clone()]);
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                    state.scroll_to_item(count.saturating_sub(1), cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("gate-inline-12").is_some(),
-            "a pending permission gate renders inline in the transcript"
-        );
-        let submitted = window.update(|_, cx| root.read(cx).submitted_gates.contains(&request_id));
-        assert!(!submitted, "rendering the gate must not answer it");
-
-        let deny = window.debug_bounds("gate-option-2").expect("deny option");
-        window.simulate_click(deny.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let submitted = window.update(|_, cx| root.read(cx).submitted_gates.contains(&request_id));
-        assert!(submitted, "clicking an option answers the gate");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn a_long_gate_command_preview_stays_bounded(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let script = (0..60)
-            .map(|line| format!("echo line {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let rows = tact_desktop_core::fixtures::demo_transcript()
-            .iter()
-            .map(|row| {
-                let mut row = (**row).clone();
-                if let RowBody::ToolGroup(group) = &mut row.body {
-                    let mut items = group.items.to_vec();
-                    let mut tool_id = None;
-                    if let Some(ToolGroupItem::Tool(tool)) = items.first_mut() {
-                        tool.arg_summary = Arc::from("bash · long script");
-                        tool.arg_full = Some(Arc::from(script.as_str()));
-                        tool_id = Some(tool.tool_id.clone());
-                    }
-                    if let Some(tool_id) = tool_id
-                        && let Some(ToolGroupItem::Gate(gate)) = items
-                            .iter_mut()
-                            .find(|item| matches!(item, ToolGroupItem::Gate(_)))
-                    {
-                        gate.origin = tact_desktop_core::GateOrigin::Tool { tool_id };
-                        gate.prompt = Arc::from("Allow Tact to run this script?");
-                    }
-                    group.items = Arc::from(items);
-                }
-                Arc::new(row)
-            })
-            .collect::<Vec<_>>();
-        let transcript = TranscriptView::from_rows(rows);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = transcript;
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                    state.scroll_to_item(5, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let preview = window
-            .debug_bounds("gate-command-preview")
-            .expect("the gate repeats the command it asks about");
-        assert!(
-            preview.size.height <= px(GATE_COMMAND_MAX_HEIGHT),
-            "the command preview is bounded so the decision stays in view: {:.1}px",
-            preview.size.height.as_f32()
-        );
-        assert!(
-            preview.size.height >= px(100.),
-            "the bounded preview still shows the command: {:.1}px",
-            preview.size.height.as_f32()
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn a_multiline_gate_prompt_keeps_the_banner_one_line(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let mut gate = tact_desktop_core::fixtures::demo_gate();
-        gate.prompt = Arc::from("Run command: python3 - <<'PY'\nimport json\nprint('x')\nPY");
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.pending_gates = Arc::from([gate.clone()]);
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let banner = window.debug_bounds("gate-banner").expect("gate banner");
-        assert!(
-            banner.size.height <= px(60.),
-            "a command prompt stays one line in the banner: {:.1}px",
-            banner.size.height.as_f32()
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn gate_review_focuses_the_primary_allow_option(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let gate = tact_desktop_core::fixtures::demo_gate();
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.pending_gates = Arc::from([gate.clone()]);
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let review = window.debug_bounds("review-gate").expect("review button");
-        window.simulate_click(review.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let (focused, primary) = window.update(|window, cx| {
-            let root = root.read(cx);
-            let row = root
-                .snapshot
-                .transcript
-                .iter()
-                .find(|row| matches!(row.body, RowBody::Gate(_)))
-                .expect("gate row");
-            let session_id = root.transcript_session_id();
-            let view = root
-                .transcript_rows
-                .get(&(session_id, row.id))
-                .expect("row view");
-            (window.focused(cx), view.read(cx).gate_focus.clone())
-        });
-        assert_eq!(
-            focused.as_ref(),
-            Some(&primary),
-            "Review must focus the primary allow option without answering the gate"
-        );
-        let submitted = window.update(|_, cx| root.read(cx).submitted_gates.contains(&12));
-        assert!(!submitted, "focusing the allow option must not submit it");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn multi_select_questions_keep_the_toggle_surface(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let mut gate = tact_desktop_core::fixtures::demo_gate();
-        gate.purpose = tact_desktop_core::UiRequestPurpose::Question;
-        gate.kind = GateKind::MultiSelect;
-        gate.selection = GateSelection::Multiple(Vec::new());
-        gate.options = Arc::from([Arc::from("first"), Arc::from("second")]);
-        let request_id = gate.request_id.0;
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let rows = tact_desktop_core::fixtures::demo_transcript()
-                    .iter()
-                    .map(|row| {
-                        let mut row = (**row).clone();
-                        if row.id.value() == request_id {
-                            row.body = RowBody::Gate(gate.clone());
-                        }
-                        Arc::new(row)
-                    })
-                    .collect::<Vec<_>>();
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::TranscriptView::from_rows(rows);
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                    state.scroll_to_item(count.saturating_sub(1), cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("gate-multi-12").is_some(),
-            "a multi-select question keeps its toggle surface"
-        );
-        assert!(
-            window.debug_bounds("gate-inline-12").is_none(),
-            "a multi-select question is not a one-click permission decision"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn goal_create_arguments_preserve_objective_and_acceptance_criteria() {
-        let args = goal_create_arguments(
-            "  ship desktop  ",
-            "Windows builds;\n Linux builds\n\nmacOS builds;",
-        );
-        assert_eq!(
-            args.tokens,
-            vec![
-                "create",
-                "ship desktop",
-                "--",
-                "Windows builds;Linux builds;macOS builds"
-            ]
-        );
-    }
-
-    #[gpui::test]
-    fn inspector_tabs_switch_through_the_real_controller(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.right_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let goals = window
-            .debug_bounds("inspector-tab-1")
-            .expect("Goals inspector tab");
-        window.simulate_click(goals.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).snapshot.inspector.tab),
-            InspectorTab::Goals
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn read_only_subagent_rows_hide_suggestions_retry_and_gate_actions(cx: &mut TestAppContext) {
-        struct ReadOnlyTranscriptProbe {
-            root: Entity<DesktopRoot>,
-        }
-
-        impl Render for ReadOnlyTranscriptProbe {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let root = self.root.read(cx);
-                let snapshot = root.snapshot.clone();
-                let weak = self.root.downgrade();
-                let transcript = tact_desktop_core::fixtures::demo_transcript();
-                let rows = [7_u64, 11, 12]
-                    .into_iter()
-                    .filter_map(|index| transcript.iter().find(|row| row.ordinal == index).cloned())
-                    .collect::<Vec<_>>();
-                v_flex().size_full().children(rows.into_iter().map(|row| {
-                    transcript_row_element(
-                        &row,
-                        &snapshot,
-                        weak.clone(),
-                        None,
-                        RowViewState {
-                            read_only: true,
-                            gate_focus: None,
-                            thinking_open: false,
-                            plan_yields: false,
-                            hovered: false,
-                        },
-                    )
-                }))
-            }
-        }
-
-        let data_dir = probe_dir("subagent-read-only");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, _events) = DesktopController::start(config).unwrap();
-        let shutdown = controller.clone();
-        let (_, window) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            let root = cx.new(|cx| DesktopRoot::new_for_test(controller, window, cx));
-            ReadOnlyTranscriptProbe { root }
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(window.debug_bounds("suggestion-0").is_none());
-        assert!(window.debug_bounds("retry-error-11").is_none());
-        assert!(window.debug_bounds("gate-read-only-12").is_some());
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn overlay_close_restores_trigger_focus(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt
-                    .update(cx, |prompt, cx| prompt.focus(window, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.remember_focus(window, cx);
-                this.open_overlay(Overlay::Extensions(ExtensionsTab::Mcp));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.close_overlay();
-                this.restore_focus(window, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let (actual, trigger) = window.update(|window, cx| {
-            (
-                window.focused(cx),
-                root.read(cx).prompt.read(cx).focus_handle(cx),
-            )
-        });
-        assert_eq!(
-            actual.as_ref(),
-            Some(&trigger),
-            "closing an overlay must restore the composer trigger focus"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn command_center_fits_a_constrained_window(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(600.), px(600.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.open_command_center(window, cx));
-            window.draw(cx).clear(cx);
-        });
-        let viewport = window.debug_bounds("tact-desktop-root").unwrap();
-        let search = window
-            .debug_bounds("command-search-tact-command-center")
-            .expect("command center search");
-        assert!(search.origin.x >= px(0.));
-        assert!(search.origin.x + search.size.width <= viewport.size.width);
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn desktop_root_renders_accessible_landmarks_with_nonzero_geometry(cx: &mut TestAppContext) {
-        let data_dir = std::env::temp_dir().join(format!(
-            "tact-desktop-root-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, events) = DesktopController::start(config).unwrap();
-        let controller_for_shutdown = controller.clone();
-
-        let (_, cx) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            drop(events);
-            let root = cx.new(|cx| DesktopRoot::new_for_test(controller, window, cx));
-            Root::new(root, window, cx)
-        });
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-
-        for selector in [
-            "tact-desktop-root",
-            "desktop-title-bar",
-            "command-center-trigger",
-            "toggle-inspector",
-            "composer-area",
-            "permission-picker",
-        ] {
-            let bounds = cx
-                .debug_bounds(selector)
-                .unwrap_or_else(|| panic!("missing rendered landmark {selector}"));
-            assert!(bounds.size.width > px(0.), "{selector}");
-            assert!(bounds.size.height > px(0.), "{selector}");
-        }
-
-        controller_for_shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn session_list_fills_the_rail_instead_of_an_empty_spacer(cx: &mut TestAppContext) {
-        use chrono::{TimeZone as _, Utc};
-        use tact_desktop_core::{ProjectId, SessionId, SessionSummaryView};
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let base = Utc
-            .with_ymd_and_hms(2026, 10, 31, 8, 0, 0)
-            .single()
-            .unwrap();
-        let items = (0..12)
-            .map(|index| SessionSummaryView {
-                id: format!("session-{index}"),
-                project_id: ProjectId("tact".into()),
-                root_dir: data_dir.clone(),
-                title: format!("Session {index}"),
-                updated_at: base - chrono::Duration::minutes(index),
-                archived_at: None,
-                pinned_at: None,
-                locked: false,
-                message_count: 10 + index,
-                search_score: 0,
-            })
-            .collect();
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.sessions.items = items;
-                snapshot.sessions.selected = Some(SessionId("session-0".into()));
-                root.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let list = window
-            .debug_bounds("session-list")
-            .expect("session list bounds");
-        let view_all = window
-            .debug_bounds("view-all-sessions")
-            .expect("view all sessions bounds");
-        let settings = window
-            .debug_bounds("open-settings")
-            .expect("rail settings row");
-        let list_bottom = list.origin.y + list.size.height;
-        assert!(
-            view_all.origin.y - list_bottom <= px(12.),
-            "session list ends at {list_bottom:?} but 'view all sessions' starts at {:?}; \
-             an empty flex spacer is stealing the rail's free height",
-            view_all.origin.y
-        );
-        assert!(
-            view_all.origin.y + view_all.size.height <= settings.origin.y + px(12.),
-            "view-all row overlaps the Settings entry"
-        );
-        assert!(
-            window.debug_bounds("rail-extensions").is_none(),
-            "the extensions block belongs to the Settings surface, not the rail"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// Renaming was only reachable from the Session Manager, so a reader
-    /// working in the rail had to open a full-screen overlay to fix a title.
-    /// The rail's own context menu now carries it, and the form it opens is
-    /// prefilled with the title the row currently shows.
-    #[gpui::test]
-    fn the_rail_session_row_offers_rename_and_prefills_the_title(cx: &mut TestAppContext) {
-        use tact_desktop_core::{ProjectId, SessionId, SessionSummaryView};
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let session_id = "session-rename-me";
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.sessions.items = vec![SessionSummaryView {
-                    id: session_id.into(),
-                    project_id: ProjectId("project".into()),
-                    root_dir: "/tmp/project".into(),
-                    title: "Original title".into(),
-                    updated_at: chrono::Utc::now(),
-                    archived_at: None,
-                    pinned_at: None,
-                    locked: false,
-                    message_count: 2,
-                    search_score: 0,
-                }];
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-        });
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        // The row itself is the entry point: a row that renders but carries no
-        // menu is the bug this guards against. `sidebar_nav`'s own
-        // `session_context_menu_emits_named_actions` proves the menu emits the
-        // action; this test proves the shell turns it into the rename form.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_rename_session(SessionId(session_id.into()), window, cx);
-            });
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        let form = window.update(|_, cx| root.read(cx).overlay.clone());
-        match form {
-            Some(Overlay::Form(state)) => {
-                assert!(
-                    matches!(&state.action, FormAction::RenameSession(id) if id.0 == session_id),
-                    "the form must rename the row it was opened from"
-                );
-                assert!(state.required, "a session must keep a title");
-            }
-            other => panic!("expected the rename form, got {}", other.is_some()),
-        }
-        // The prefill is what the reader edits rather than retypes.
-        let prefilled =
-            window.update(|_, cx| root.read(cx).form_input.read(cx).value().to_string());
-        assert_eq!(
-            prefilled, "Original title",
-            "the rename form must open with the row's current title"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A row locked by another process still offers the session's own actions.
-    ///
-    /// The lock says the live host belongs to someone else, so the row cannot
-    /// be resumed — it stays disabled as a navigation target. It says nothing
-    /// about the stored session, and Rename, Fork and Archive all write the
-    /// store. The regression this pins: a locked row used to fall through a
-    /// separate branch that attached only a session-*creating* entry, so
-    /// right-clicking such a row produced a menu whose single item did not act
-    /// on that session at all. Fork matters most there — it is the one way
-    /// into a session that is open elsewhere, because the branch is a new row.
-    #[gpui::test]
-    fn a_locked_row_offers_the_sessions_own_actions(cx: &mut TestAppContext) {
-        use tact_desktop_core::{ProjectId, SessionSummaryView};
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let session_id = "session-locked";
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.sessions.items = vec![SessionSummaryView {
-                    id: session_id.into(),
-                    project_id: ProjectId("project".into()),
-                    root_dir: "/tmp/project".into(),
-                    title: "Open elsewhere".into(),
-                    updated_at: chrono::Utc::now(),
-                    archived_at: None,
-                    pinned_at: None,
-                    locked: true,
-                    message_count: 12,
-                    search_score: 0,
-                }];
-                // The row must read as locked *and* not current: the shell
-                // treats the open session as owned, so a locked current row
-                // would exercise the wrong path.
-                snapshot.sessions.selected = None;
-                snapshot.session.id = None;
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-        });
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        // Right-click the row and confirm the first entry. With the bug, the
-        // only entry created a session in the row's project and left the
-        // overlay closed; now the first entry renames the row itself, so the
-        // rename form opens on this session.
-        let row = window
-            .debug_bounds("sidebar-nav-item-session-locked")
-            .expect("locked session row");
-        window.simulate_event(gpui::MouseDownEvent {
-            button: gpui::MouseButton::Right,
-            position: row.center(),
-            modifiers: Default::default(),
-            click_count: 1,
-            first_mouse: false,
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        window.simulate_keystrokes("down enter");
-        window.run_until_parked();
-
-        let overlay = window.update(|_, cx| root.read(cx).overlay.clone());
-        match overlay {
-            Some(Overlay::Form(state)) => assert!(
-                matches!(&state.action, FormAction::RenameSession(id) if id.0 == session_id),
-                "the locked row's first menu entry must act on that session"
-            ),
-            other => panic!(
-                "a locked row's context menu must offer Rename, Fork and Archive; \
-                 confirming the first entry left the overlay as {}",
-                other.is_some()
-            ),
-        }
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A real click on the `+`, not a snapshot mutation. The first version of
-    /// this test set `new_session_menu_open` directly, which proved the menu
-    /// renders but not that the button opens it.
-    #[gpui::test]
-    fn clicking_the_rail_new_session_button_opens_the_menu(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("new-session-menu").is_none(),
-            "the menu must start collapsed"
-        );
-        let trigger = window
-            .debug_bounds("new-session-trigger")
-            .expect("new session trigger");
-        window.simulate_click(trigger.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let menu = window.debug_bounds("new-session-menu");
-        let browse = window.debug_bounds("new-session-browse");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-        assert!(
-            menu.is_some(),
-            "clicking the New Session button must open the project menu"
-        );
-        assert!(
-            browse.is_some(),
-            "the opened menu must offer the folder picker"
-        );
-        let _ = root;
-    }
-
-    /// The Fork action lives under a finished answer and only appears when the
-    /// pointer is over it: the transcript reads as prose until the reader points
-    /// at one answer, and the button reserves no width until then.
-    #[gpui::test]
-    fn a_final_answer_reveals_fork_on_hover(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        // The row must be tall enough to paint, and tall enough to point at.
-        window.simulate_resize(size(px(1280.), px(1200.)));
-        let view = tact_desktop_core::TranscriptView::from_rows(vec![std::sync::Arc::new(
-            tact_desktop_core::TranscriptRow {
-                id: tact_desktop_core::RowId::new(1),
-                ordinal: 0,
-                loop_id: None,
-                time: None,
-                // A seeded row knows which stored message it came from, which
-                // is what the fork cuts on.
-                message_ordinal: Some(2),
-                body: tact_desktop_core::RowBody::Assistant(
-                    tact_desktop_core::transcript::AssistantRow {
-                        markdown: "the answer".into(),
-                        status: tact_desktop_core::RowStatus::Success,
-                        suggestions: [].into(),
-                        phase: Some(MessagePhase::FinalAnswer),
-                    },
-                ),
-            },
-        )]);
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                set_transcript_session(this, "fork-test", 1, &view, cx);
-            });
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        let row = window
-            .debug_bounds("transcript-row-assistant-0")
-            .expect("the answer is painted");
-        let fork = window
-            .debug_bounds("fork-from-answer-0")
-            .expect("the answer carries a fork action");
-
-        // The row opted into hover at all, which is what decides whether the
-        // action is even built.
-        let offers = window.update(|_, cx| root.update(cx, |this, cx| this.row_offers_fork(1, cx)));
-        assert_eq!(offers, Some(true), "a finished answer offers Fork");
-
-        // Away from the row, the action is invisible.
-        let hidden =
-            window.update(|_, cx| root.update(cx, |this, cx| this.hover_reveals_row(1, cx)));
-        assert_eq!(hidden, Some(false), "the action starts hidden");
-
-        // Pointing at the row reveals it.
-        window.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let revealed =
-            window.update(|_, cx| root.update(cx, |this, cx| this.hover_reveals_row(1, cx)));
-        assert_eq!(
-            revealed,
-            Some(true),
-            "hovering the answer must reveal its fork action"
-        );
-
-        // And it sits inside the row, so it follows the answer it belongs to.
-        assert!(
-            fork.origin.y >= row.origin.y && fork.origin.y <= row.origin.y + row.size.height,
-            "the action belongs to its row: action={fork:?}, row={row:?}"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The workspace switcher sits in the title bar and opens the folder
-    /// picker. It must be clickable: the title bar's own drag handling runs
-    /// `start_window_move` on any pointer movement, which steals the click.
-    #[gpui::test]
-    fn the_workspace_switcher_opens_the_folder_picker(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        let switcher = window
-            .debug_bounds("workspace-switcher")
-            .expect("the title bar shows the workspace switcher");
-        fn prompts(window: &mut VisualTestContext, root: &Entity<DesktopRoot>) -> usize {
-            window.update(|_, cx| {
-                root.read(cx)
-                    .platform_prompts
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-        }
-        let before = prompts(window, &root);
-        window.simulate_click(switcher.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            prompts(window, &root) > before,
-            "clicking the workspace switcher must open the folder picker"
-        );
-
-        // The bar turns any pointer movement while the button is held into a
-        // window drag, and macOS then owns the gesture: the mouse-up never
-        // reaches gpui, so the click never fires. Mouse jitter between press
-        // and release is exactly what a hand does, so the press must be claimed
-        // before the bar's handler sees it.
-        let before = prompts(window, &root);
-        window.simulate_mouse_down(
-            switcher.center(),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        window.simulate_mouse_move(
-            switcher.center() + point(px(2.), px(0.)),
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
-        );
-        window.simulate_mouse_up(
-            switcher.center() + point(px(2.), px(0.)),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            prompts(window, &root) > before,
-            "a press with pointer jitter must still count as a click, not a window drag"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The `+` is the rail's New Session entry point: it sits beside the search
-    /// field, opens a menu of every registered project, and offers the folder
-    /// picker for a workspace that is not registered yet.
-    #[gpui::test]
-    fn the_rail_offers_new_session_beside_the_search_field(cx: &mut TestAppContext) {
-        use tact_desktop_core::{ProjectId, ProjectView};
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let search = window.debug_bounds("rail-search").expect("rail search row");
-        let trigger = window
-            .debug_bounds("new-session-trigger")
-            .expect("the rail must offer a New Session entry beside the search field");
-        assert_eq!(
-            trigger.origin.y, search.origin.y,
-            "the button shares the search field's row rather than stacking below it"
-        );
-        assert!(
-            trigger.origin.x > search.origin.x,
-            "the button belongs to the right of the search row: button={trigger:?}, row={search:?}"
-        );
-        assert!(
-            trigger.origin.x + trigger.size.width <= search.origin.x + search.size.width + px(1.),
-            "the button must stay inside the rail: button={trigger:?}, row={search:?}"
-        );
-
-        // The menu lists a registered project and the folder picker. A project
-        // the registry knows is the only way to start a session there, so its
-        // absence would leave the menu unable to do the job it exists for.
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.projects = vec![ProjectView {
-                    id: Some(ProjectId("registered".into())),
-                    root: Some(std::path::PathBuf::from("/tmp/registered")),
-                    display_name: "registered".into(),
-                    branch: None,
-                    head: None,
-                    repository: None,
-                    available: true,
-                }]
-                .into();
-                this.snapshot = Arc::new(snapshot);
-                this.new_session_menu_open = true;
-                cx.notify();
-            });
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("new-session-menu").is_some(),
-            "the New Session button must open its project menu"
-        );
-        assert!(
-            window.debug_bounds("new-session-project-0").is_some(),
-            "the menu must list the registered projects"
-        );
-        assert!(
-            window.debug_bounds("new-session-browse").is_some(),
-            "the menu must offer a directory that is not registered yet"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The rail lists sessions by most recent activity, and a pinned session
-    /// leaves its project group for a block above every project.
-    ///
-    /// Both halves are asserted on the rendered geometry rather than on the
-    /// section list, so the order the reader actually sees is what is pinned.
-    #[gpui::test]
-    fn pinned_sessions_lead_the_rail_and_the_rest_follow_recent_activity(cx: &mut TestAppContext) {
-        use chrono::{TimeZone as _, Utc};
-        use tact_desktop_core::{ProjectId, SessionSummaryView};
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let base = Utc
-            .with_ymd_and_hms(2026, 11, 24, 12, 0, 0)
-            .single()
-            .unwrap();
-        let session =
-            |id: &str, minutes_ago: i64, pinned: bool, project: &str| SessionSummaryView {
-                id: id.into(),
-                project_id: ProjectId(project.into()),
-                root_dir: data_dir.clone(),
-                title: id.into(),
-                updated_at: base - chrono::Duration::minutes(minutes_ago),
-                archived_at: None,
-                // A pin moment, when pinned; `None` otherwise.
-                pinned_at: pinned.then(|| base - chrono::Duration::minutes(minutes_ago)),
-                locked: false,
-                message_count: 4,
-                search_score: 0,
-            };
-        // Deliberately supplied out of order: the rail must sort, not trust the
-        // order the snapshot happens to carry.
-        window.update(|_window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.sessions.items = vec![
-                    session("stale", 600, false, "alpha"),
-                    session("fresh", 1, false, "alpha"),
-                    session("middle", 60, false, "beta"),
-                    session("pinned-old", 900, true, "beta"),
-                ];
-                // No session is active: the active row rewrites its own
-                // debug selector to `sidebar-nav-active-*`, which would hide
-                // the row from the ordering assertions below.
-                snapshot.session.id = None;
-                snapshot.sessions.selected = None;
-                root.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-        });
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        // One read per selector, collected up front: `debug_bounds` needs
-        // `&mut window`, so a closure would have to borrow it mutably across
-        // every comparison.
-        let mut bounds = |selector: &'static str| {
-            window
-                .debug_bounds(selector)
-                .unwrap_or_else(|| panic!("missing {selector}"))
-                .origin
-                .y
-        };
-        let (pinned_heading, alpha_heading, beta_heading) = (
-            bounds("sidebar-nav-section-sessions-pinned"),
-            bounds("sidebar-nav-section-sessions-project-alpha"),
-            bounds("sidebar-nav-section-sessions-project-beta"),
-        );
-        let (pinned_row, fresh, stale) = (
-            bounds("sidebar-nav-item-pinned-old"),
-            bounds("sidebar-nav-item-fresh"),
-            bounds("sidebar-nav-item-stale"),
-        );
-
-        // The pinned block is the first section in the rail, above every
-        // project heading, and its row is drawn above the project rows.
-        assert!(
-            pinned_heading < alpha_heading,
-            "the Pinned block must precede every project group"
-        );
-        assert!(
-            pinned_row < fresh,
-            "a pinned session must be drawn above the project groups' rows"
-        );
-
-        // Within a project, newest activity wins: `fresh` (1m) outranks
-        // `stale` (600m) although the snapshot supplied them the other way
-        // round.
-        assert!(
-            fresh < stale,
-            "sessions must be ordered by most recent activity: fresh={fresh:?} stale={stale:?}"
-        );
-
-        // Projects are listed by their own newest activity too: alpha's newest
-        // is 1m old, beta's is 60m.
-        assert!(
-            alpha_heading < beta_heading,
-            "project groups must follow their most recent session: \
-             alpha={alpha_heading:?} beta={beta_heading:?}"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_rail_highlights_the_clicked_session_before_the_switch_lands(cx: &mut TestAppContext) {
-        use tact_desktop_core::{ProjectId, SessionId, SessionSummaryView};
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let items = ["session-a", "session-b"]
-            .into_iter()
-            .map(|id| SessionSummaryView {
-                id: id.to_string(),
-                project_id: ProjectId("tact".into()),
-                root_dir: data_dir.clone(),
-                title: id.to_string(),
-                updated_at: chrono::Utc::now(),
-                archived_at: None,
-                pinned_at: None,
-                locked: false,
-                message_count: 1,
-                search_score: 0,
-            })
-            .collect();
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.sessions.items = items;
-                // The click lands before the new host reports its own id, so
-                // the selection and the open session disagree for one frame.
-                snapshot.session.id = Some(SessionId("session-a".into()));
-                snapshot.session.phase = SessionPhase::Ready;
-                snapshot.sessions.selected = Some(SessionId("session-b".into()));
-                root.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        assert!(
-            window
-                .debug_bounds("sidebar-nav-active-session-b")
-                .is_some(),
-            "the row the reader clicked must be highlighted immediately"
-        );
-        assert!(
-            window
-                .debug_bounds("sidebar-nav-active-session-a")
-                .is_none(),
-            "the previous session must not keep the rail's active fill"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn permission_gate_summaries_use_localized_decisions() {
-        let options: Vec<Arc<str>> =
-            vec!["Allow once".into(), "Deny".into(), "Always allow".into()];
-        assert_eq!(
-            gate_option_label(
-                tact_desktop_core::UiRequestPurpose::Permission,
-                &options,
-                0,
-                tact_catalog::CatalogLocale::Zh,
-            ),
-            Some("已批准")
-        );
-        assert_eq!(
-            gate_option_label(
-                tact_desktop_core::UiRequestPurpose::Permission,
-                &options,
-                1,
-                tact_catalog::CatalogLocale::Zh,
-            ),
-            Some("已拒绝")
-        );
-        assert_eq!(
-            gate_option_label(
-                tact_desktop_core::UiRequestPurpose::Permission,
-                &options,
-                2,
-                tact_catalog::CatalogLocale::Zh,
-            ),
-            Some("始终允许")
-        );
-    }
-
-    #[gpui::test]
-    fn extension_manage_search_filters_visible_rows(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.surface = Some(SurfaceSnapshot::McpServers(vec![
-                    tact_protocol::McpServerSnapshot {
-                        name: "filesystem".into(),
-                        transport: "stdio".into(),
-                        source: "test".into(),
-                        status: tact_desktop_core::McpServerStatusSnapshot::NotConnected,
-                    },
-                    tact_protocol::McpServerSnapshot {
-                        name: "github".into(),
-                        transport: "http".into(),
-                        source: "test".into(),
-                        status: tact_desktop_core::McpServerStatusSnapshot::NotConnected,
-                    },
-                ]));
-                this.snapshot = Arc::new(snapshot);
-                this.open_overlay(Overlay::Extensions(ExtensionsTab::Mcp));
-                this.extension_manage = true;
-                // Opening resets the popover filter, so a test that wants a
-                // filtered manager must type into it after it opens.
-                this.extension_query = "filesystem".into();
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let count = window.update(|_, cx| {
-            root.read(cx)
-                .extensions_table
-                .read(cx)
-                .filters()
-                .iter()
-                .find(|filter| filter.id() == "mcp")
-                .expect("MCP filter")
-                .count()
-        });
-        assert_eq!(count, 1);
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn queued_prompts_start_as_a_count_badge(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.composer.queue = Arc::from([
-                    tact_desktop_core::QueuedPromptView {
-                        id: 0,
-                        text: Arc::from("first queued prompt"),
-                        attachments: Arc::from([]),
-                    },
-                    tact_desktop_core::QueuedPromptView {
-                        id: 1,
-                        text: Arc::from("second queued prompt"),
-                        attachments: Arc::from([]),
-                    },
-                ]);
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("queue-item-composer-queue-0").is_none(),
-            "queued prompts should start collapsed behind the count badge"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The queue badge is a composer accessory, not a second input: it keeps
-    /// its own text width and shares the composer's left gutter.
-    #[gpui::test]
-    fn the_queue_badge_is_a_narrow_accessory_above_the_composer(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.composer.queue = Arc::from([tact_desktop_core::QueuedPromptView {
-                    id: 0,
-                    text: Arc::from("first queued prompt"),
-                    attachments: Arc::from([]),
-                }]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let badge = window
-            .debug_bounds("composer-queue-toggle")
-            .expect("queue badge");
-        let composer = window
-            .debug_bounds("composer-frame")
-            .expect("composer frame");
-        assert!(
-            badge.size.width < composer.size.width / 2.,
-            "the badge keeps its own text width instead of stretching to the composer: badge={badge:?}, composer={composer:?}"
-        );
-        assert_eq!(
-            badge.origin.x, composer.origin.x,
-            "the badge shares the composer's left gutter"
-        );
-        assert_eq!(
-            composer.origin.y - badge.bottom(),
-            px(crate::ui::layout::ACCESSORY_GAP),
-            "the queue sits one tight gap above the composer: badge={badge:?}, composer={composer:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A window too narrow for the accessory's own width must clamp it, not
-    /// overflow the composer column.
-    #[gpui::test]
-    fn a_narrow_window_clamps_the_accessories_to_the_composer(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(900.), px(700.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.composer.queue = Arc::from([tact_desktop_core::QueuedPromptView {
-                    id: 0,
-                    text: Arc::from("first queued prompt"),
-                    attachments: Arc::from([]),
-                }]);
-                snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.sticky_tasks_collapsed = false;
-            });
-            window.draw(cx).clear(cx);
-        });
-        let composer = window
-            .debug_bounds("composer-frame")
-            .expect("composer frame");
-        let badge = window
-            .debug_bounds("composer-queue-toggle")
-            .expect("queue badge");
-        let card = window
-            .debug_bounds("sticky-task-card")
-            .expect("sticky task card");
-        for (name, bounds) in [("badge", badge), ("sticky card", card)] {
-            assert!(
-                bounds.size.width <= composer.size.width,
-                "the {name} must clamp to the composer, not overflow it: {bounds:?} vs {composer:?}"
-            );
-            assert!(
-                bounds.right() <= composer.right(),
-                "the {name} must not extend past the composer's right edge: {bounds:?} vs {composer:?}"
-            );
-        }
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The sticky card is the composer's own column: it matches the frame's
-    /// width, shares its edges, and settles one tight gap above it.
-    #[gpui::test]
-    fn the_sticky_card_matches_the_composer_column(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.sticky_tasks_collapsed = false;
-            });
-            window.draw(cx).clear(cx);
-        });
-        let card = window
-            .debug_bounds("sticky-task-card")
-            .expect("sticky task card");
-        let composer = window
-            .debug_bounds("composer-frame")
-            .expect("composer frame");
-        assert_eq!(
-            card.size.width, composer.size.width,
-            "the card is the composer's own column, not a narrower accessory: card={card:?}, composer={composer:?}"
-        );
-        assert_eq!(
-            card.origin.x, composer.origin.x,
-            "the card shares the composer's left gutter"
-        );
-        assert_eq!(
-            composer.origin.y - card.bottom(),
-            px(crate::ui::layout::ACCESSORY_GAP),
-            "the card settles one tight gap above the composer: card={card:?}, composer={composer:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The retry offered on a failed row continues the turn; it does not
-    /// restart the session. The banner's own Retry keeps the restart, because a
-    /// host that failed to start has no turn to continue.
-    #[gpui::test]
-    fn a_failed_row_retry_continues_the_turn(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        // Tall enough that the virtualized transcript paints the retryable row
-        // rather than only measuring it.
-        window.simulate_resize(size(px(1280.), px(2600.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let retry = window
-            .debug_bounds("retry-error-11")
-            .expect("the retryable error row offers a retry");
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).text(TextKey::TryAgain)),
-            "Try again",
-            "the row's action reads as a continuation, not a restart"
-        );
-        let submitted_before = window.update(|_, cx| {
-            root.read(cx)
-                .dispatched_intents
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
-        window.simulate_click(retry.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.update(|_, cx| root
-                .read(cx)
-                .dispatched_intents
-                .load(std::sync::atomic::Ordering::Relaxed))
-                > submitted_before,
-            "clicking the row's retry must reach the controller"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn every_catalog_entry_executes_in_the_shell(cx: &mut TestAppContext) {
-        // Counting loop iterations proves nothing: `execute_command` returns
-        // early on an unavailable entry, so a shell where every command is
-        // inert still counted as "executed". Two sessions cover both sides of
-        // availability, and each entry must show a real effect on the shell.
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let report = window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let entries = tact_desktop_core::catalog_entries(tact_catalog::builtins())
-                    .cloned()
-                    .collect::<Vec<_>>();
-                assert!(
-                    entries.len() >= 80,
-                    "catalog is unexpectedly small: {}",
-                    entries.len()
-                );
-                let mut inert = Vec::new();
-                let mut unavailable = Vec::new();
-                let mut executed = 0;
-                for session in ["no-session", "live-session"] {
-                    for descriptor in &entries {
-                        if matches!(descriptor.id, CommandId::Builtin(BuiltinCommand::Quit)) {
-                            continue;
-                        }
-                        this.close_overlay();
-                        this.toast = None;
-                        this.recent_commands.clear();
-                        let revision_before = this.snapshot.revision;
-                        let overlay_before = this.overlay_kind();
-                        let inspector_before = (this.snapshot.inspector.tab, this.right_visible);
-                        let dispatched_before = this
-                            .dispatched_intents
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        let prompts_before = this
-                            .platform_prompts
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        this.execute_command(
-                            descriptor.id.clone(),
-                            CommandArguments::default(),
-                            window,
-                            cx,
-                        );
-                        let toasted = this.toast.is_some();
-                        // Any real route either opens a surface, moves the
-                        // inspector, changes the snapshot, or sends an intent
-                        // to the controller. Recording the command is not an
-                        // effect: a visible-but-inert entry would still be
-                        // remembered.
-                        let moved = this.overlay_kind() != overlay_before
-                            || this.snapshot.revision != revision_before
-                            || (this.snapshot.inspector.tab, this.right_visible)
-                                != inspector_before
-                            || this
-                                .dispatched_intents
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                != dispatched_before
-                            || this
-                                .platform_prompts
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                != prompts_before;
-                        if toasted {
-                            unavailable.push(format!("{session}:{:?}", descriptor.path));
-                        } else if moved {
-                            executed += 1;
-                        } else {
-                            inert.push(format!("{session}:{:?}", descriptor.path));
-                        }
-                    }
-                }
-                (executed, inert, unavailable)
-            })
-        });
-        let (executed, inert, unavailable) = report;
-        assert!(executed > 0, "no catalog entry produced any shell effect");
-        assert!(
-            inert.is_empty(),
-            "{} catalog entries showed no effect and no unavailable notice: {:?}",
-            inert.len(),
-            &inert[..inert.len().min(12)]
-        );
-        eprintln!(
-            "executed {executed}, unavailable {} across two sessions",
-            unavailable.len()
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// An attachment belongs to the prompt that carried it. Leaving the chip
-    /// behind would silently attach the same image to the next prompt too.
-    #[gpui::test]
-    fn submitting_a_prompt_clears_its_attachments(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let image =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/app-icon.png");
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.attachments.push(image.clone());
-                this.sync_prompt_attachments(cx);
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_draft("describe this image", window, cx);
-                    prompt.focus(window, cx);
-                });
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("prompt-bar-attachments").is_some(),
-            "the pasted image must show a chip before it is submitted"
-        );
-
-        window.simulate_keystrokes("enter");
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        assert!(
-            window.update(|_, cx| root.read(cx).attachments.is_empty()),
-            "the submitted prompt owns the attachment; the composer must not keep it armed"
-        );
-        assert!(
-            window.debug_bounds("prompt-bar-attachments").is_none(),
-            "the chip must leave with the submission"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn composer_recalls_input_history_with_arrow_keys(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.composer.history =
-                    Arc::from([Arc::from("newer prompt"), Arc::from("older prompt")]);
-                this.snapshot = Arc::new(snapshot);
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_draft("", window, cx);
-                    prompt.focus(window, cx);
-                });
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.simulate_keystrokes("up");
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string()),
-            "newer prompt"
-        );
-        window.simulate_keystrokes("up");
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string()),
-            "older prompt"
-        );
-        window.simulate_keystrokes("down");
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string()),
-            "newer prompt"
-        );
-        window.simulate_keystrokes("down");
-        assert_eq!(
-            window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string()),
-            ""
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn tab_traverses_the_shell_controls(cx: &mut TestAppContext) {
-        let (_root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            window.focus_next(cx);
-        });
-        let first =
-            window.update(|window, cx| window.focused(cx).map(|handle| format!("{handle:?}")));
-        window.update(|window, cx| window.focus_next(cx));
-        let second =
-            window.update(|window, cx| window.focused(cx).map(|handle| format!("{handle:?}")));
-        assert!(first.is_some(), "Tab did not focus any shell control");
-        assert!(second.is_some(), "a second Tab lost focus");
-        assert_ne!(first, second, "Tab stayed on the same control");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn run_inspector_renders_the_latest_tool_chip(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.text_scale = 1.5;
-                snapshot.runtime.latest_tool =
-                    Some("read_file 工具调用工具调用🙂🙂🙂 README.md".into());
-                snapshot.runtime.latest_tool_detail = Some(LatestToolView {
-                    tool_id: "call-latest".into(),
-                    group: None,
-                    row: None,
-                    label: "read_file 工具调用工具调用🙂🙂🙂 README.md".into(),
-                    duration_ms: Some(120),
-                    status: RowStatus::Running,
-                });
-                this.snapshot = Arc::new(snapshot);
-                this.right_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let inspector = window.debug_bounds("run-inspector").expect("run inspector");
-        let chip = window
-            .debug_bounds("inspector-latest-tool")
-            .expect("latest tool chip");
-        assert!(chip.size.width > px(0.), "chip has no width");
-        assert!(
-            chip.origin.x >= inspector.origin.x
-                && chip.origin.x + chip.size.width <= inspector.origin.x + inspector.size.width,
-            "chip={chip:?} outside inspector={inspector:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn command_cards_render_their_output_not_the_command() {
-        let tool = ToolRow {
-            id: RowId::new(1),
-            tool_id: "bash-1".into(),
-            name: "bash".into(),
-            arg_summary: "cargo test".into(),
-            arg_full: Some("cargo test".into()),
-            status: RowStatus::Failed,
-            body: ToolBody::None,
-            output: ToolOutputView {
-                preview: "error: missing".into(),
-                detail: Some("error: missing crate".into()),
-                truncated: false,
-            },
-            meta: ToolMetaView::default(),
-            subagent: None,
-            expanded: true,
-            keep_live: false,
-            destructive: false,
-            duration_ms: None,
-        };
-
-        assert_eq!(
-            tool_body_markdown(&tool, tact_catalog::CatalogLocale::En),
-            "error: missing crate"
-        );
-    }
-
-    #[test]
-    fn truncated_tool_outputs_say_that_only_the_tail_is_retained() {
-        let tool = ToolRow {
-            id: RowId::new(1),
-            tool_id: "bash-1".into(),
-            name: "bash".into(),
-            arg_summary: "long output".into(),
-            arg_full: None,
-            status: RowStatus::Success,
-            body: ToolBody::None,
-            output: ToolOutputView {
-                preview: "tail".into(),
-                detail: Some("tail".into()),
-                truncated: true,
-            },
-            meta: ToolMetaView::default(),
-            subagent: None,
-            expanded: true,
-            keep_live: false,
-            destructive: false,
-            duration_ms: None,
-        };
-
-        assert_eq!(
-            tool_body_markdown(&tool, tact_catalog::CatalogLocale::En),
-            "_Only the last 50,000 characters are retained._\n\ntail"
-        );
-    }
-
-    #[test]
-    fn read_image_output_keeps_metadata_and_exposes_the_file_path() {
-        let tool = ToolRow {
-            id: RowId::new(1),
-            tool_id: "image-1".into(),
-            name: "read_image".into(),
-            arg_summary: "charts/crop_bottom.png".into(),
-            arg_full: None,
-            status: RowStatus::Success,
-            body: ToolBody::None,
-            output: ToolOutputView {
-                preview: Arc::from(""),
-                detail: Some(
-                    "<path>/home/rg/Work/charts/crop_bottom.png</path>\n\
-                     <type>image</type>\n\
-                     <content>\n\
-                     image/jpeg image, 1280x354 px, 39578 bytes\n\
-                     </content>"
-                        .into(),
-                ),
-                truncated: false,
-            },
-            meta: ToolMetaView::default(),
-            subagent: None,
-            expanded: true,
-            keep_live: false,
-            destructive: false,
-            duration_ms: None,
-        };
-
-        let envelope = tool.output.detail.as_deref().expect("read_image detail");
-        let image = read_image_output(envelope).expect("read_image envelope");
-        assert_eq!(
-            image.path,
-            PathBuf::from("/home/rg/Work/charts/crop_bottom.png")
-        );
-        assert_eq!(
-            image.summary,
-            "`/home/rg/Work/charts/crop_bottom.png` · image/jpeg · 1280x354 px · 39578 bytes"
-        );
-        assert_eq!(
-            tool_body_markdown(&tool, tact_catalog::CatalogLocale::En),
-            image.summary
-        );
-        assert!(read_image_output("not an image envelope").is_none());
-    }
-
-    #[test]
-    fn cancelled_and_unknown_tools_keep_distinct_progress_states() {
-        assert_eq!(
-            progress_state(RowStatus::Cancelled, tact_catalog::CatalogLocale::En),
-            ProgressState::Cancelled
-        );
-        assert_eq!(
-            progress_state(RowStatus::Unknown, tact_catalog::CatalogLocale::Zh),
-            ProgressState::Unknown
-        );
-    }
-
-    #[test]
-    fn chip_labels_truncate_by_display_columns() {
-        assert_eq!(truncate_display_text("工具调用工具调用", 6), "工具…");
-        assert_eq!(truncate_display_text("abcdef", 3), "ab…");
-        assert_eq!(truncate_display_text("a\u{301}bcdef", 3), "a\u{301}b…");
-        assert_eq!(truncate_display_text("🙂🙂🙂", 5), "🙂🙂…");
-        assert_eq!(
-            truncate_display_text("read_file README.md", 34),
-            "read_file README.md"
-        );
-        for text in ["工具调用工具调用", "abcdef", "🙂🙂🙂"] {
-            for max in 0..=8 {
-                assert!(
-                    unicode_width::UnicodeWidthStr::width(
-                        truncate_display_text(text, max).as_str(),
-                    ) <= max,
-                    "{text:?} exceeded {max} columns"
-                );
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn the_latest_tool_chip_closes_the_narrow_inspector(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(900.), px(700.)));
-        let mut expected_tool = None;
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let transcript = tact_desktop_core::fixtures::demo_transcript();
-                let (group, tool) = transcript
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => {
-                            group.items.iter().find_map(|item| match item {
-                                ToolGroupItem::Tool(tool) => Some((row.id, tool.id)),
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .expect("a tool group");
-                expected_tool = Some(tool);
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = transcript;
-                snapshot.runtime.latest_tool = Some("read_file README.md".into());
-                snapshot.runtime.latest_tool_detail = Some(LatestToolView {
-                    tool_id: "call-latest".into(),
-                    group: Some(group),
-                    row: Some(tool),
-                    label: "read_file README.md".into(),
-                    duration_ms: Some(120),
-                    status: RowStatus::Running,
-                });
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-                this.right_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let chip = window
-            .debug_bounds("inspector-latest-tool")
-            .expect("latest tool chip");
-        window.simulate_click(chip.center(), gpui::Modifiers::default());
-        window.update(|window, cx| {
-            root.update(cx, |this, _| {
-                assert!(
-                    !this.right_visible,
-                    "the chip must close the overlay it cannot scroll behind"
-                );
-                assert_eq!(
-                    this.pending_reader,
-                    Some(ReaderRef::ToolOutput(
-                        expected_tool.expect("expected tool row")
-                    )),
-                    "the chip must open the exact tool row"
-                );
-            });
-            window.draw(cx).clear(cx);
-        });
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn back_to_bottom_floats_above_the_sticky_strip(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(600.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.tail_following = false;
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.session.phase = SessionPhase::Ready;
-                snapshot.session.id = Some(SessionId("back-to-bottom-session".into()));
-                snapshot.project.id = Some(ProjectId("back-to-bottom-project".into()));
-                this.snapshot = Arc::new(snapshot);
-                this.transcript_rows.clear();
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-                // The pill is anchored to the transcript, not the window: with
-                // the inspector open it must not float over the inspector.
-                this.right_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let tail_following =
-            window.update(|_, cx| root.read(cx).transcript_scroller.read(cx).tail_following);
-        assert!(!tail_following, "back-to-bottom state reached the scroller");
-        assert!(
-            window.debug_bounds("back-to-bottom").is_none(),
-            "the pill must hide while the transcript is already at the last line"
-        );
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(0, cx));
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.run_until_parked();
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.update(|_, cx| root.read(cx).scroller.read(cx).is_scrolled_up()),
-            "the fixture must actually scroll away from the tail"
-        );
-        let sticky = window.debug_bounds("sticky-strip").expect("sticky strip");
-        let back = window
-            .debug_bounds("back-to-bottom")
-            .expect("back-to-bottom control");
-        let inspector = window.debug_bounds("run-inspector").expect("run inspector");
-        assert!(
-            back.origin.y + back.size.height <= sticky.origin.y,
-            "back={back:?}, sticky={sticky:?}"
-        );
-        assert!(
-            back.origin.x + back.size.width <= inspector.origin.x,
-            "back={back:?} overlaps inspector={inspector:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn extensions_overlays_match_prototype_sizes(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.open_overlay(Overlay::Extensions(ExtensionsTab::Mcp));
-                this.extension_manage = false;
-            });
-            window.draw(cx).clear(cx);
-        });
-        let popover = window
-            .debug_bounds("extensions-overlay")
-            .expect("extensions popover");
-        assert_eq!(popover.size.width, px(520.), "popover width");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.extension_manage = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let manager = window
-            .debug_bounds("extensions-overlay")
-            .expect("extensions manager");
-        assert_eq!(manager.size.width, px(780.), "manager width");
-        assert!(
-            (px(320.)..=px(620.)).contains(&manager.size.height),
-            "manager height {:?}",
-            manager.size.height
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn extensions_popover_is_centered_in_the_window(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|_, cx| cx.set_reduce_motion(true));
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                this.extension_manage = false;
-            });
-            window.draw(cx).clear(cx);
-        });
-        let popover = window
-            .debug_bounds("extensions-overlay")
-            .expect("extensions popover");
-        let viewport = window.update(|window, _| window.viewport_size());
-        let expected_x = (f32::from(viewport.width) - f32::from(popover.size.width)) / 2.0;
-        let expected_y = (f32::from(viewport.height) - f32::from(popover.size.height)) / 2.0;
-        assert!(
-            (f32::from(popover.origin.x) - expected_x).abs() <= 1.0,
-            "popover x {} must center at {expected_x}",
-            f32::from(popover.origin.x)
-        );
-        assert!(
-            (f32::from(popover.origin.y) - expected_y).abs() <= 1.0,
-            "popover y {} must center at {expected_y}",
-            f32::from(popover.origin.y)
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.extension_manage = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let manager = window
-            .debug_bounds("extensions-overlay")
-            .expect("extensions manager");
-        let expected_x = (f32::from(viewport.width) - f32::from(manager.size.width)) / 2.0;
-        let expected_y = (f32::from(viewport.height) - f32::from(manager.size.height)) / 2.0;
-        assert!(
-            (f32::from(manager.origin.x) - expected_x).abs() <= 1.0,
-            "manager x {} must center at {expected_x}",
-            f32::from(manager.origin.x)
-        );
-        assert!(
-            (f32::from(manager.origin.y) - expected_y).abs() <= 1.0,
-            "manager y {} must center at {expected_y}",
-            f32::from(manager.origin.y)
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn pressing_enter_on_a_searched_skill_inserts_it_into_the_composer(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                root.extension_query = "rust".into();
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                root.extension_search.update(cx, |input, cx| {
-                    input.set_value("rust", window, cx);
-                    input.focus(window, cx);
-                });
-            });
-        });
-
-        window.simulate_keystrokes("enter");
-
-        let (draft, overlay) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.overlay.is_some(),
-            )
-        });
-        assert_eq!(draft, "/skill rust-skills ");
-        assert!(!overlay, "inserting a skill closes the extensions popover");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn popover_search_enter_with_no_query_does_not_insert_a_skill(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                root.extension_search
-                    .update(cx, |input, cx| input.focus(window, cx));
-            });
-        });
-
-        window.simulate_keystrokes("enter");
-
-        let (draft, overlay) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.overlay.is_some(),
-            )
-        });
-        assert_eq!(draft, "", "an empty search must not insert a skill");
-        assert!(overlay, "an empty search Enter keeps the popover open");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn enter_inserts_only_a_skill_the_list_shows(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                root.extension_query = "guidelines".into();
-                root.extension_search.update(cx, |input, cx| {
-                    input.set_value("guidelines", window, cx);
-                    input.focus(window, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        assert!(
-            window.debug_bounds("skill-row-rust-skills").is_some(),
-            "a description match must still render its row"
-        );
-
-        window.simulate_keystrokes("enter");
-        window.run_until_parked();
-        let draft = window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string());
-        assert_eq!(draft, "/skill rust-skills ");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn inserting_a_skill_never_toggles_it(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let row = window
-            .debug_bounds("skill-row-rust-skills")
-            .expect("skill row");
-        window.simulate_click(row.center(), gpui::Modifiers::default());
-        window.run_until_parked();
-
-        let (draft, enabled) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.snapshot
-                    .extensions
-                    .snapshot
-                    .skills
-                    .first()
-                    .map(|skill| skill.enabled)
-                    .unwrap_or(false),
-            )
-        });
-        assert_eq!(draft, "/skill rust-skills ");
-        assert!(enabled, "inserting a skill must not disable it");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn reopening_the_popover_drops_the_previous_filter(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = ["alpha", "zeta"]
-                    .into_iter()
-                    .map(|name| tact_host::SkillSnapshot {
-                        name: name.into(),
-                        description: format!("{name} skill"),
-                        enabled: true,
-                        path: format!("/skills/{name}/SKILL.md"),
-                    })
-                    .collect();
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_query = "zeta".into();
-                root.extension_search.update(cx, |input, cx| {
-                    input.set_value("zeta", window, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| root.insert_skill("zeta", window, cx));
-        });
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let (query, input_value) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.extension_query.clone(),
-                root.extension_search.read(cx).value().to_string(),
-            )
-        });
-        assert_eq!(query, "", "reopening must not keep the old query");
-        assert_eq!(input_value, "", "reopening must clear the search field");
-        assert!(
-            window.debug_bounds("skill-row-alpha").is_some(),
-            "an unfiltered popover lists every skill"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn an_unmatched_query_shows_the_empty_state_and_inserts_nothing(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_query = "kubernetes".into();
-                root.extension_search.update(cx, |input, cx| {
-                    input.set_value("kubernetes", window, cx);
-                    input.focus(window, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        assert!(
-            window.debug_bounds("extensions-empty").is_some(),
-            "an unmatched query shows the empty state"
-        );
-        assert!(window.debug_bounds("skill-row-rust-skills").is_none());
-
-        window.simulate_keystrokes("enter");
-        window.run_until_parked();
-        let draft = window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string());
-        assert_eq!(draft, "", "Enter must not insert a hidden skill");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn popover_skills_sort_alphabetically_without_a_query(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = ["zeta", "alpha"]
-                    .into_iter()
-                    .map(|name| tact_host::SkillSnapshot {
-                        name: name.into(),
-                        description: format!("{name} description"),
-                        enabled: true,
-                        path: format!("/skills/{name}/SKILL.md"),
-                    })
-                    .collect();
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let alpha = window
-            .debug_bounds("skill-row-alpha")
-            .expect("alpha skill row");
-        let zeta = window
-            .debug_bounds("skill-row-zeta")
-            .expect("zeta skill row");
-        assert!(
-            alpha.origin.y < zeta.origin.y,
-            "alpha {alpha:?} must render before zeta {zeta:?}"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn clicking_a_skill_row_inserts_it_into_the_composer(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let row = window
-            .debug_bounds("skill-row-rust-skills")
-            .expect("skill row");
-        window.simulate_click(row.center(), gpui::Modifiers::default());
-        window.run_until_parked();
-
-        let (draft, overlay) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.overlay.is_some(),
-            )
-        });
-        assert_eq!(draft, "/skill rust-skills ");
-        assert!(!overlay, "inserting a skill closes the extensions popover");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn manager_search_enter_keeps_the_manager_open(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = true;
-                root.extension_query = "rust".into();
-                root.extension_search.update(cx, |input, cx| {
-                    input.set_value("rust", window, cx);
-                    input.focus(window, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        window.simulate_keystrokes("enter");
-        window.run_until_parked();
-
-        let (draft, overlay, manage) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.overlay.is_some(),
-                root.extension_manage,
-            )
-        });
-        assert_eq!(draft, "", "manager search must not insert a skill");
-        assert!(overlay, "manager search must keep the manager open");
-        assert!(manage, "manager search must keep manager mode");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn manager_skill_activation_toggles_instead_of_inserting(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let action = window
-            .debug_bounds("filter-table-open-skill|toggle|rust-skills")
-            .expect("skill toggle action");
-        window.simulate_click(action.center(), gpui::Modifiers::default());
-        window.run_until_parked();
-
-        let (draft, overlay, manage) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.overlay.is_some(),
-                root.extension_manage,
-            )
-        });
-        assert_eq!(draft, "", "the manager must not insert a skill");
-        assert!(overlay, "the manager must stay open");
-        assert!(manage, "the manager must stay in manager mode");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn popover_skill_toggle_does_not_insert(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description: "Comprehensive Rust coding guidelines".into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let toggle = window
-            .debug_bounds("skill-toggle-rust-skills")
-            .expect("skill toggle");
-        window.simulate_click(toggle.center(), gpui::Modifiers::default());
-        window.run_until_parked();
-
-        let (draft, overlay) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (
-                root.prompt.read(cx).draft(cx).to_string(),
-                root.overlay.is_some(),
-            )
-        });
-        assert_eq!(draft, "", "the inline toggle must not insert the skill");
-        assert!(overlay, "toggling keeps the popover open");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn popover_skill_toggle_stays_inside_the_popover_with_a_long_description(
-        cx: &mut TestAppContext,
-    ) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |root, cx| {
-                let mut snapshot = (*root.snapshot).clone();
-                snapshot.extensions.snapshot.skills = vec![tact_host::SkillSnapshot {
-                    name: "rust-skills".into(),
-                    description:
-                        "Comprehensive Rust coding guidelines with a deliberately long tail that used to push the inline toggle out of the popover"
-                            .into(),
-                    enabled: true,
-                    path: "/skills/rust-skills/SKILL.md".into(),
-                }];
-                root.snapshot = Arc::new(snapshot);
-                root.open_overlay(Overlay::Extensions(ExtensionsTab::Skills));
-                root.extension_manage = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let popover = window
-            .debug_bounds("extensions-overlay")
-            .expect("extensions popover");
-        let toggle = window
-            .debug_bounds("skill-toggle-rust-skills")
-            .expect("skill toggle");
-        assert!(
-            toggle.origin.x + toggle.size.width <= popover.origin.x + popover.size.width,
-            "skill toggle {:?} must stay inside popover {:?}",
-            toggle,
-            popover
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn composer_shows_stop_and_send_while_running(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_progress(ProgressState::Running, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("prompt-bar-stop-control").is_some(),
-            "stop control"
-        );
-        assert!(
-            window.debug_bounds("prompt-bar-send-control").is_some(),
-            "send control"
-        );
-        // The control is a spinner, not a static block: a run that has not
-        // produced anything yet must still read as in progress.
-        assert!(
-            window.debug_bounds("prompt-bar-stop-spinner").is_some(),
-            "the stop control shows a spinner"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn composer_and_transcript_share_one_column_with_the_inspector(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1600.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                this.snapshot = Arc::new(snapshot);
-                this.right_visible = true;
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| {
-                    state.reset(count, cx);
-                    state.scroll_to_item(0, cx);
-                });
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let row = window
-            .debug_bounds("transcript-row-user-0")
-            .expect("user row");
-        let composer = window
-            .debug_bounds("composer-frame")
-            .expect("composer frame");
-        assert!(
-            (row.origin.x - composer.origin.x).abs() <= px(1.),
-            "row x {} vs composer x {}",
-            row.origin.x,
-            composer.origin.x
-        );
-        assert!(
-            (row.size.width - composer.size.width).abs() <= px(1.),
-            "row width {} vs composer width {}",
-            row.size.width,
-            composer.size.width
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn escape_denies_the_pending_gate(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.pending_gates = Arc::from([tact_desktop_core::fixtures::demo_gate()]);
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.dismiss_topmost(window, cx));
-        });
-        let (overlay_closed, submitted) = window.update(|_, cx| {
-            let root = root.read(cx);
-            (root.overlay.is_none(), root.submitted_gates.contains(&12))
-        });
-        assert!(
-            overlay_closed,
-            "a pending gate no longer opens a dialog to close"
-        );
-        assert!(submitted, "escape must deny the pending gate");
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn escape_cancels_a_run_before_closing_the_rail(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.left_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.dismiss_topmost(window, cx));
-        });
-        let left_visible = window.update(|_, cx| root.read(cx).left_visible);
-        assert!(
-            left_visible,
-            "escape must interrupt the run instead of hiding the rail"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The final fallback is the only Esc route that can cancel a run the
-    /// session phase does not call `Running`.
-    ///
-    /// `SessionPhase` and `RunPhase` are separate axes. A Goal activation and
-    /// any `/`-command that starts work go straight to the host through
-    /// `send_command`, which never touches `SessionPhase::Running`. So the
-    /// phase stays `Ready` while a run is live, the `Running` arm of
-    /// `dismiss_topmost` misses it, and without the trailing
-    /// `request_cancel_run` Esc could only fold chrome (or do nothing) while
-    /// the reader is watching a working agent.
-    #[gpui::test]
-    fn escape_still_cancels_a_run_the_session_phase_calls_ready(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1400.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Ready;
-                snapshot.runtime.current_phase = tact_desktop_core::RunPhase::RunningTools;
-                this.snapshot = Arc::new(snapshot);
-                this.left_visible = true;
-                this.right_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let before = window.update(|_, cx| {
-            root.read(cx)
-                .dispatched_intents
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.dismiss_topmost(window, cx));
-        });
-        let after = window.update(|_, cx| {
-            (
-                root.read(cx)
-                    .dispatched_intents
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                root.read(cx).left_visible,
-                root.read(cx).right_visible,
-            )
-        });
-        assert!(
-            after.0 > before,
-            "Esc must still reach CancelRun while a run is live"
-        );
-        assert!(
-            after.1 && after.2,
-            "an in-flight run is cancelled before chrome is folded"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// Esc must retire exactly one surface per press, innermost first, and the
-    /// surfaces it reaches must be the ones the reader can see.
-    ///
-    /// The order is the whole contract. A press that closes two things at once
-    /// reads as a dropped press; a press that closes something further out
-    /// while an inner surface is still up reads as a stuck key. This walks the
-    /// real stacking order rather than inspecting `dismiss_topmost` in
-    /// isolation, because the two surfaces that are *not* overlays (a pending
-    /// gate and a queued prompt) are handled in the same function.
-    #[gpui::test]
-    fn escape_retires_one_surface_per_press_innermost_first(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.pending_gates = Arc::from([tact_desktop_core::fixtures::demo_gate()]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.left_visible = true;
-                this.right_visible = true;
-            });
-        });
-        draw(window);
-
-        // 1. A pending gate is the innermost surface: Esc denies it, and does
-        //    not also close the settings overlay behind it.
-        window.update(|_, cx| {
-            root.update(cx, |this, _| this.open_overlay(Overlay::Settings));
-        });
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                // The gate is only reachable with no overlay up, so close the
-                // settings overlay that the gate must not disturb and re-open
-                // it once the gate is answered.
-                this.close_overlay();
-                this.dismiss_topmost(window, cx);
-            });
-        });
-        let after_gate = window.update(|_, cx| {
-            let this = root.read(cx);
-            (
-                this.overlay.is_none(),
-                this.submitted_gates.contains(&12),
-                this.left_visible,
-            )
-        });
-        assert_eq!(
-            after_gate,
-            (true, true, true),
-            "Esc denies the pending gate and touches nothing else"
-        );
-
-        draw(window);
-
-        // 2. With a gate still pending, the gate keeps priority over a live
-        //    run: answering is what unblocks the turn.
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.pending_gates = Arc::from([tact_desktop_core::fixtures::demo_gate()]);
-                snapshot.session.phase = SessionPhase::Running;
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-        });
-        draw(window);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.submitted_gates.clear();
-                this.dismiss_topmost(window, cx);
-            });
-        });
-        let gone = window.update(|_, cx| root.read(cx).submitted_gates.contains(&12));
-        assert!(
-            gone,
-            "a pending gate outranks a running turn: the turn is blocked on it"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The two surfaces that live *inside* a page, not above it, must still be
-    /// reachable with Esc.
-    ///
-    /// The queue panel and the trajectory detail panel are neither overlays
-    /// nor gates, so `dismiss_topmost` never sees them: pressing Esc with
-    /// either open falls through to the rail, the inspector or the run. Both
-    /// are dismissible only by clicking their own toggle, which is how a panel
-    /// can end up covering the transcript with no obvious way out.
-    #[gpui::test]
-    fn escape_closes_the_queue_and_trajectory_detail_panels(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.composer.queue = Arc::from([tact_desktop_core::QueuedPromptView {
-                    id: 0,
-                    text: Arc::from("queued prompt"),
-                    attachments: Arc::from([]),
-                }]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.left_visible = true;
-                this.right_visible = true;
-                this.queue_expanded = true;
-            });
-        });
-        draw(window);
-        assert!(
-            window.debug_bounds("queue-item-composer-queue-0").is_some(),
-            "the queue panel is open before the press"
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.dismiss_topmost(window, cx));
-        });
-        let (queue_open, rail_open, inspector_open) = window.update(|_, cx| {
-            let this = root.read(cx);
-            (this.queue_expanded, this.left_visible, this.right_visible)
-        });
-        assert!(!queue_open, "Esc must close the queue panel it is showing");
-        assert!(
-            rail_open && inspector_open,
-            "closing the queue panel must not also collapse navigation chrome"
-        );
-
-        // Same question for the trajectory detail panel, which is drawn inside
-        // the Trajectory page.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.capture_set_run_tab(RunTab::Trajectory, cx);
-                let id = this.trajectory_view().record(0).map(|record| record.id);
-                if let Some(id) = id {
-                    this.trajectory_selected = Some(id);
-                }
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let detail_open = window.debug_bounds("trajectory-detail").is_some();
-        assert!(detail_open, "the detail panel is open before the press");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.dismiss_topmost(window, cx));
-        });
-        let detail_still_open = window.debug_bounds("trajectory-detail").is_some();
-        assert!(
-            !detail_still_open,
-            "Esc must close the trajectory detail panel it is showing"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn overlays_match_prototype_sizes(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_command_center(window, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let palette = window
-            .debug_bounds("command-center-overlay")
-            .expect("command center");
-        assert_eq!(palette.size.width, px(700.), "palette width");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.close_overlay();
-                this.open_overlay(Overlay::SessionManager);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let manager = window
-            .debug_bounds("session-manager-overlay")
-            .expect("session manager");
-        assert_eq!(manager.size.width, px(1040.), "session manager width");
-        assert_eq!(manager.size.height, px(720.), "session manager height");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.close_overlay();
-                this.open_overlay(Overlay::Subagent("child-2".to_owned()));
-            });
-            window.draw(cx).clear(cx);
-        });
-        let drawer = window
-            .debug_bounds("subagent-overlay")
-            .expect("subagent drawer");
-        assert_eq!(drawer.size.width, px(520.), "subagent drawer width");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.close_overlay();
-                this.open_overlay(Overlay::Hooks);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let hooks = window.debug_bounds("hooks-overlay").expect("hooks sheet");
-        assert_eq!(hooks.size.width, px(780.), "hooks sheet width");
-        assert!(
-            (px(320.)..=px(620.)).contains(&hooks.size.height),
-            "hooks height {:?}",
-            hooks.size.height
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn session_manager_takes_focus_away_from_the_composer(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt
-                    .update(cx, |prompt, cx| prompt.focus(window, cx));
-                this.open_overlay(Overlay::SessionManager);
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        let (focused, composer, search) = window.update(|window, cx| {
-            let root = root.read(cx);
-            (
-                window.focused(cx),
-                root.prompt.read(cx).focus_handle(cx),
-                root.session_search.read(cx).focus_handle(cx),
-            )
-        });
-        assert_ne!(
-            focused.as_ref(),
-            Some(&composer),
-            "the chat composer must not keep focus behind the Session Manager"
-        );
-        assert_eq!(
-            focused.as_ref(),
-            Some(&search),
-            "the manager's search field owns focus while it is open"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn closing_session_manager_discards_its_search_query(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.open_overlay(Overlay::SessionManager);
-                this.session_search.update(cx, |input, cx| {
-                    input.set_value("spawn", window, cx);
-                });
-                this.close_overlay();
-                assert!(
-                    this.reset_session_search_on_open,
-                    "closing the manager must schedule the visible query to clear"
-                );
-            });
-        });
-
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.open_overlay(Overlay::SessionManager);
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-
-        window.update(|_, cx| {
-            let root = root.read(cx);
-            assert_eq!(
-                root.session_search.read(cx).value().as_ref(),
-                "",
-                "the next manager opening must start with the stale query cleared"
-            );
-            assert!(!root.reset_session_search_on_open);
-        });
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn global_shortcuts_do_not_act_behind_an_overlay(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.left_visible = false;
-                this.prompt
-                    .update(cx, |prompt, cx| prompt.focus(window, cx));
-                this.open_overlay(Overlay::SessionManager);
-            });
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-        });
-        window.simulate_keystrokes("secondary-b");
-        let left_visible = window.update(|_, cx| root.read(cx).left_visible);
-        assert!(
-            !left_visible,
-            "the rail toggle must not act on the page behind the manager"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn voice_transcript_lands_in_the_composer(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt.update(cx, |prompt, cx| {
-                    prompt.set_draft("", window, cx);
-                    prompt.focus(window, cx);
-                });
-                this.voice.enabled = true;
-                this.handle_event(
-                    DesktopEvent::Voice(tact_desktop_core::VoiceEvent::RecordingStarted),
-                    cx,
-                );
-                assert!(this.voice.listening);
-                this.handle_event(
-                    DesktopEvent::Voice(tact_desktop_core::VoiceEvent::Transcript(
-                        "hello from voice".into(),
-                    )),
-                    cx,
-                );
-                assert!(!this.voice.listening);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let draft = window.update(|_, cx| root.read(cx).prompt.read(cx).draft(cx).to_string());
-        assert_eq!(draft, "hello from voice");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn session_switch_keeps_composer_focus(cx: &mut TestAppContext) {
-        // A session switch arrives as one `Committed` event whose snapshot has a
-        // new epoch and a Ready phase. The composer must end up focused, which
-        // is what lets the user type into the new session immediately. Asserting
-        // a queue index under this name passes without ever switching a session.
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut running = (*this.snapshot).clone();
-                running.session.phase = SessionPhase::Running;
-                running.session.epoch = SessionEpoch(1);
-                running.session.id = Some(SessionId("old-session".into()));
-                this.snapshot = Arc::new(running);
-
-                let mut switched = (*this.snapshot).clone();
-                switched.session.phase = SessionPhase::Ready;
-                switched.session.epoch = SessionEpoch(2);
-                switched.session.id = Some(SessionId("new-session".into()));
-                switched.revision = this.snapshot.revision.saturating_add(1);
-                this.handle_event(
-                    DesktopEvent::Committed(StateCommit {
-                        revision: switched.revision,
-                        snapshot: Arc::new(switched),
-                        dirty_rows: Arc::from([]),
-                        sections: SectionMask::SESSION,
-                    }),
-                    cx,
-                );
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let (phase, focused, composer) = window.update(|window, cx| {
-            let (phase, composer) = {
-                let this = root.read(cx);
-                (
-                    this.snapshot.session.phase.clone(),
-                    this.prompt.read(cx).focus_handle(cx),
-                )
-            };
-            (phase, window.focused(cx), composer)
-        });
-        assert_eq!(phase, SessionPhase::Ready);
-        assert_eq!(
-            focused.as_ref(),
-            Some(&composer),
-            "a session switch must leave the composer focused for the new session"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn empty_tasks_reader_explains_there_are_no_tasks(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, _cx| {
-                this.open_typed_reader(ReaderKind::TasksDag, "Tasks");
-                this.refresh_typed_reader();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let markdown = window.update(|_, cx| match &root.read(cx).overlay {
-            Some(Overlay::Reader(reader)) => reader.markdown.to_string(),
-            _ => String::new(),
-        });
-        assert!(
-            markdown.contains("No tasks"),
-            "empty tasks reader showed {markdown:?}"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn hook_sources_with_pending_items_stay_untrusted() {
-        use tact_desktop_core::HookItemSnapshot;
-        let item = |source: &str, command: &str| HookItemSnapshot {
-            source: source.to_string(),
-            event: "post_tool".into(),
-            matcher: None,
-            command: command.to_string(),
-        };
-        let trusted = [item("a", "fmt")];
-        let pending = [item("a", "check"), item("b", "notify")];
-        let sources = group_hook_sources(&trusted, &pending);
-        let a = sources
-            .iter()
-            .find(|(source, _, _)| source == "a")
-            .expect("source a");
-        assert!(!a.2, "a source with a pending hook must stay untrusted");
-        let b = sources
-            .iter()
-            .find(|(source, _, _)| source == "b")
-            .expect("source b");
-        assert!(!b.2);
-    }
-
-    #[test]
-    fn run_titles_split_a_second_line_into_the_summary() {
-        let (title, subtitle) = split_run_text("分析这个库\n以第2个目标来设计".into());
-        assert_eq!(title, "分析这个库");
-        assert_eq!(subtitle.as_deref(), Some("以第2个目标来设计"));
-        let (title, subtitle) = split_run_text("single line".into());
-        assert_eq!(title, "single line");
-        assert_eq!(subtitle, None);
-        let (title, subtitle) = split_run_text("\n  正文".into());
-        assert_eq!(title, "正文");
-        assert_eq!(subtitle, None);
-        let (title, _) = split_run_text("headline\n  ".into());
-        assert_eq!(title, "headline");
-        let (title, subtitle) = split_run_text("\n\n分析这个库\n以第2个目标来设计\n".into());
-        assert_eq!(title, "分析这个库");
-        assert_eq!(subtitle.as_deref(), Some("以第2个目标来设计"));
-        let (title, subtitle) = split_run_text("headline\nbody one\nbody two".into());
-        assert_eq!(title, "headline");
-        assert_eq!(subtitle.as_deref(), Some("body one"));
-        let (title, subtitle) = split_run_text("\nheadline\n\nbody".into());
-        assert_eq!(title, "headline");
-        assert_eq!(subtitle.as_deref(), Some("body"));
-        let (title, subtitle) = split_run_text(" \n\t \n".into());
-        assert_eq!(title, "");
-        assert_eq!(subtitle, None);
-    }
-
-    #[test]
-    fn only_avatar_rows_start_at_the_transcript_edge() {
-        let transcript = tact_desktop_core::fixtures::demo_transcript();
-        let find = |predicate: fn(&RowBody) -> bool| {
-            transcript
-                .iter()
-                .find(|row| predicate(&row.body))
-                .expect("fixture row")
-        };
-        let user = find(|body| matches!(body, RowBody::User(_)));
-        let assistant = find(|body| matches!(body, RowBody::Assistant(_)));
-        let plan = find(|body| matches!(body, RowBody::Plan(_)));
-        assert!(!row_starts_at_message_column(&user.body));
-        assert!(!row_starts_at_message_column(&assistant.body));
-        assert!(
-            row_starts_at_message_column(&plan.body),
-            "a plan card aligns with the message column, not the transcript edge"
-        );
-    }
-
-    #[test]
-    fn plan_step_label_agrees_with_the_count() {
-        assert_eq!(
-            plan_step_label(1, tact_catalog::CatalogLocale::En),
-            "PLAN / 1 STEP"
-        );
-        assert_eq!(
-            plan_step_label(4, tact_catalog::CatalogLocale::En),
-            "PLAN / 4 STEPS"
-        );
-        assert_eq!(
-            plan_step_label(1, tact_catalog::CatalogLocale::Zh),
-            "计划 / 1 步"
-        );
-        assert_eq!(
-            plan_status_label(true, tact_catalog::CatalogLocale::Zh),
-            "执行中"
-        );
-        assert_eq!(
-            plan_status_label(false, tact_catalog::CatalogLocale::En),
-            "COMPLETE"
-        );
-    }
-
-    #[test]
-    fn new_activity_only_tracks_unseen_running_content() {
-        assert!(!next_new_activity(false, true, true, false, true, false));
-        assert!(next_new_activity(false, true, true, true, true, false));
-        assert!(next_new_activity(false, false, false, true, true, false));
-        assert!(!next_new_activity(false, false, true, true, true, false));
-        assert!(!next_new_activity(true, true, true, true, false, false));
-        assert!(!next_new_activity(true, true, true, true, true, true));
-        assert!(next_new_activity(true, true, true, false, true, false));
-    }
-
-    #[test]
-    fn gate_prompt_command_reads_the_quoted_command() {
-        assert_eq!(
-            gate_prompt_command("Allow Tact to run `cargo test --workspace`?").as_deref(),
-            Some("cargo test --workspace")
-        );
-        assert_eq!(gate_prompt_command("Allow this action?"), None);
-        assert_eq!(gate_prompt_command("Run `  `?"), None);
-    }
-
-    #[test]
-    fn gate_help_matches_the_tool_kind() {
-        use tact_desktop_core::CatalogLocale::{En, Zh};
-        assert!(
-            gate_description(En, Some("bash"))
-                .unwrap()
-                .contains("command")
-        );
-        assert!(
-            gate_description(En, Some("worktree_run"))
-                .unwrap()
-                .contains("command")
-        );
-        assert!(
-            gate_description(En, Some("background_run"))
-                .unwrap()
-                .contains("command")
-        );
-        assert!(
-            gate_description(En, Some("ask_user"))
-                .unwrap()
-                .contains("question")
-        );
-        assert!(
-            gate_description(En, Some("spawn_subagent"))
-                .unwrap()
-                .contains("subagent")
-        );
-        assert_eq!(gate_description(En, Some("read_file")), None);
-        assert_eq!(gate_description(En, None), None);
-        assert!(gate_description(Zh, Some("ask_user")).is_some());
-    }
-
-    #[test]
-    fn tool_only_plans_yield_to_the_tool_rows() {
-        let base = tact_desktop_core::fixtures::demo_transcript();
-        // Rewrite the demo plan with `steps` and report whether its card yields
-        // to the run's tool group, all else unchanged.
-        let plan_yields = |steps: [tact_desktop_core::PlanStep; 2]| {
-            let rows = base
-                .iter()
-                .map(|row| {
-                    let mut row = (**row).clone();
-                    if matches!(row.body, RowBody::Plan(_)) {
-                        row.body = RowBody::Plan(tact_desktop_core::PlanRow {
-                            title: Arc::from("Execution plan"),
-                            steps: Arc::from(steps.clone()),
-                        });
-                    }
-                    Arc::new(row)
-                })
-                .collect::<Vec<_>>();
-            let plan_id = rows
-                .iter()
-                .find(|row| matches!(row.body, RowBody::Plan(_)))
-                .expect("plan row")
-                .id;
-            let yielded = yielded_plans(&rows);
-            yielded.contains(&plan_id)
-        };
-        let step =
-            |tool_id: Option<&str>, label: &str, status: RowStatus| tact_desktop_core::PlanStep {
-                tool_id: tool_id.map(Arc::from),
-                label: Arc::from(label),
-                status,
-                detail: Some(Arc::from("shell")),
-            };
-
-        assert!(
-            plan_yields([
-                step(Some("tool-4"), "Run the store tests", RowStatus::Success),
-                step(Some("tool-5"), "Edit the store", RowStatus::Running),
-            ]),
-            "a multi-step plan that only repeats tool rows must not draw a second card"
-        );
-        assert!(
-            !plan_yields([
-                step(None, "Inspect the store", RowStatus::Success),
-                step(Some("tool-4"), "Run the tests", RowStatus::Running),
-            ]),
-            "a conceptual step keeps the plan card"
-        );
-    }
-
-    #[test]
-    fn avatars_use_two_uppercase_initials() {
-        assert_eq!(initials_from_name("rg"), "RG");
-        assert_eq!(initials_from_name(""), "Y");
-        assert_eq!(initials_from_name("rg.agent"), "RG");
-    }
-
-    #[test]
-    fn project_groups_share_the_repository_directory_identity() {
-        let project = tact_desktop_core::ProjectView {
-            id: Some(ProjectId("p".into())),
-            root: Some("/tmp/gateway".into()),
-            display_name: "gateway".into(),
-            branch: None,
-            head: None,
-            repository: Some("acme/gateway".into()),
-            available: true,
-        };
-        let label = project_identity_label(&project);
-        assert_eq!(label, "acme/gateway");
-        assert_eq!(project_initials(&label), "AG");
-
-        let local = tact_desktop_core::ProjectView {
-            repository: None,
-            display_name: "dotfiles".into(),
-            ..project
-        };
-        assert_eq!(project_identity_label(&local), "dotfiles");
-        assert_eq!(project_initials("dotfiles"), "D");
-    }
-
-    #[test]
-    fn run_titles_drop_a_leading_url() {
-        assert_eq!(
-            strip_leading_url("https://labcoder.github.io/gpui-ai 分析下这个库"),
-            "分析下这个库"
-        );
-        assert_eq!(strip_leading_url("  plain title"), "  plain title");
-    }
-
-    #[test]
-    fn process_summary_counts_commands_files_and_skills() {
-        let group = ProcessGroup {
-            first_index: 0,
-            end_index: 4,
-            first_row: RowId::new(0),
-            first_ordinal: 0,
-            commands: 25,
-            files_read: 12,
-            files_changed: 0,
-            skills: 1,
-            other_tools: 0,
-            thoughts: 3,
-            active: false,
-        };
-        assert_eq!(
-            process_summary_text(&group, tact_catalog::CatalogLocale::En),
-            "3 thoughts, ran 25 commands, read 12 files, ran 1 skill"
-        );
-        assert_eq!(
-            process_summary_text(&group, tact_catalog::CatalogLocale::Zh),
-            "3 段思考，运行了 25 条命令，读取了 12 个文件，运行了 1 个 skill"
-        );
-        let mut without_thoughts = group.clone();
-        without_thoughts.thoughts = 0;
-        assert_eq!(
-            process_summary_text(&without_thoughts, tact_catalog::CatalogLocale::En),
-            "Ran 25 commands, read 12 files, ran 1 skill"
-        );
-        assert_eq!(
-            process_summary_text(&without_thoughts, tact_catalog::CatalogLocale::Zh),
-            "运行了 25 条命令，读取了 12 个文件，运行了 1 个 skill"
-        );
-    }
-
-    #[test]
-    fn commentary_assistant_text_joins_the_process_group() {
-        use tact_desktop_core::transcript::AssistantRow;
-        let assistant = |phase| {
-            RowBody::Assistant(AssistantRow {
-                markdown: Arc::from("note"),
-                status: RowStatus::Success,
-                suggestions: Arc::from([]),
-                phase,
-            })
-        };
-        assert!(is_process_row(&assistant(Some(MessagePhase::Commentary))));
-        assert!(!is_process_row(&assistant(Some(MessagePhase::FinalAnswer))));
-        assert!(!is_process_row(&assistant(None)));
-    }
-
-    #[test]
-    fn answers_only_keeps_pending_gates_and_errors() {
-        use tact_desktop_core::{ToolGroupItem, ToolGroupRow, transcript::ErrorRow};
-        let gate = tact_desktop_core::fixtures::demo_gate();
-        assert!(answers_only_visible(&RowBody::Gate(gate.clone())));
-        let loop_id = tact_desktop_core::fixtures::demo_transcript()
-            .iter()
-            .find_map(|row| match &row.body {
-                RowBody::ToolGroup(group) => Some(group.loop_id),
-                _ => None,
-            })
-            .expect("demo tool group");
-        assert!(answers_only_visible(&RowBody::ToolGroup(ToolGroupRow {
-            loop_id,
-            items: Arc::from([ToolGroupItem::Gate(gate)]),
-            summary: Arc::from("permission"),
-            collapsed: false,
-            collapse_override: None,
-        })));
-        assert!(answers_only_visible(&RowBody::Error(ErrorRow {
-            message: Arc::from("boom"),
-            retryable: false,
-        })));
-    }
-
-    #[gpui::test]
-    fn hidden_tool_plans_do_not_split_the_activity_group(cx: &mut TestAppContext) {
-        use tact_desktop_core::{
-            PlanRow, PlanStep, ToolBody, ToolGroupItem, ToolGroupRow, ToolMetaView, ToolOutputView,
-            ToolRow,
-            transcript::{AssistantRow, ThinkingRow},
-        };
-
-        fn row(
-            id: u64,
-            loop_id: Option<tact_desktop_core::LoopId>,
-            body: RowBody,
-        ) -> Arc<TranscriptRow> {
-            Arc::new(TranscriptRow {
-                id: RowId::new(id),
-                message_ordinal: None,
-                ordinal: id,
-                loop_id,
-                time: None,
-                body,
-            })
-        }
-
-        fn thinking() -> RowBody {
-            RowBody::Thinking(ThinkingRow {
-                markdown: Arc::from("thinking"),
-                status: RowStatus::Success,
-                duration_ms: None,
-            })
-        }
-
-        fn tool_plan(tool_id: &str) -> RowBody {
-            RowBody::Plan(PlanRow {
-                title: Arc::from("plan"),
-                steps: Arc::from([PlanStep {
-                    tool_id: Some(Arc::from(tool_id)),
-                    label: Arc::from("run"),
-                    status: RowStatus::Success,
-                    detail: None,
-                }]),
-            })
-        }
-
-        fn tool_group(loop_id: tact_desktop_core::LoopId, id: u64, tool_id: &str) -> RowBody {
-            RowBody::ToolGroup(ToolGroupRow {
-                loop_id,
-                items: Arc::from([ToolGroupItem::Tool(ToolRow {
-                    id: RowId::new(id + 100),
-                    tool_id: Arc::from(tool_id),
-                    name: Arc::from("bash"),
-                    arg_summary: Arc::from("echo hi"),
-                    arg_full: None,
-                    status: RowStatus::Success,
-                    body: ToolBody::None,
-                    output: ToolOutputView::default(),
-                    meta: ToolMetaView::default(),
-                    subagent: None,
-                    expanded: false,
-                    keep_live: false,
-                    destructive: false,
-                    duration_ms: None,
-                })]),
-                summary: Arc::from("bash"),
-                collapsed: true,
-                collapse_override: None,
-            })
-        }
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1200.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let loop_id = demo
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => Some(group.loop_id),
-                        _ => None,
-                    })
-                    .expect("demo tool group");
-                let rows = vec![
-                    row(0, Some(loop_id), thinking()),
-                    row(1, Some(loop_id), tool_plan("tool-1")),
-                    row(2, Some(loop_id), tool_group(loop_id, 2, "tool-1")),
-                    row(3, Some(loop_id), thinking()),
-                    row(4, Some(loop_id), tool_plan("tool-2")),
-                    row(5, Some(loop_id), tool_group(loop_id, 5, "tool-2")),
-                    row(
-                        6,
-                        Some(loop_id),
-                        RowBody::Assistant(AssistantRow {
-                            markdown: Arc::from("answer"),
-                            status: RowStatus::Success,
-                            suggestions: Arc::from(Vec::<Arc<str>>::new()),
-                            phase: None,
-                        }),
-                    ),
-                ];
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = TranscriptView::from_rows(rows);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let layout = window.update(|_, cx| {
-            root.read(cx)
-                .transcript_scroller
-                .read(cx)
-                .process_layout
-                .clone()
-        });
-        assert_eq!(
-            layout.groups.len(),
-            1,
-            "hidden tool plans must not split the activity group"
-        );
-        let groups = &layout.groups;
-        assert_eq!(groups[0].thoughts, 2);
-        assert_eq!(groups[0].commands, 2);
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn commentary_text_joins_the_activity_group_but_the_answer_stays_out(cx: &mut TestAppContext) {
-        use tact_desktop_core::{
-            ToolBody, ToolGroupItem, ToolGroupRow, ToolMetaView, ToolOutputView, ToolRow,
-            transcript::{AssistantRow, ThinkingRow},
-        };
-
-        fn row(id: u64, body: RowBody) -> Arc<TranscriptRow> {
-            Arc::new(TranscriptRow {
-                id: RowId::new(id),
-                message_ordinal: None,
-                ordinal: id,
-                loop_id: None,
-                time: None,
-                body,
-            })
-        }
-
-        fn assistant(text: &str, phase: MessagePhase) -> RowBody {
-            RowBody::Assistant(AssistantRow {
-                markdown: Arc::from(text),
-                status: RowStatus::Success,
-                suggestions: Arc::from([]),
-                phase: Some(phase),
-            })
-        }
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let loop_id = tact_desktop_core::fixtures::demo_transcript()
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => Some(group.loop_id),
-                        _ => None,
-                    })
-                    .expect("demo tool group");
-                let rows = vec![
-                    row(
-                        0,
-                        RowBody::Thinking(ThinkingRow {
-                            markdown: Arc::from("plan"),
-                            status: RowStatus::Success,
-                            duration_ms: None,
-                        }),
-                    ),
-                    row(1, assistant("checking the store", MessagePhase::Commentary)),
-                    row(
-                        2,
-                        RowBody::ToolGroup(ToolGroupRow {
-                            loop_id,
-                            items: Arc::from([ToolGroupItem::Tool(ToolRow {
-                                id: RowId::new(12),
-                                tool_id: Arc::from("tool-1"),
-                                name: Arc::from("bash"),
-                                arg_summary: Arc::from("echo hi"),
-                                arg_full: None,
-                                status: RowStatus::Success,
-                                body: ToolBody::None,
-                                output: ToolOutputView::default(),
-                                meta: ToolMetaView::default(),
-                                subagent: None,
-                                expanded: false,
-                                keep_live: false,
-                                destructive: false,
-                                duration_ms: None,
-                            })]),
-                            summary: Arc::from("bash"),
-                            collapsed: true,
-                            collapse_override: None,
-                        }),
-                    ),
-                    row(3, assistant("done", MessagePhase::FinalAnswer)),
-                ];
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = TranscriptView::from_rows(rows);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let layout = window.update(|_, cx| {
-            root.read(cx)
-                .transcript_scroller
-                .read(cx)
-                .process_layout
-                .clone()
-        });
-        let (groups, roles) = (&layout.groups, &layout.roles);
-        assert_eq!(groups.len(), 1, "commentary must stay in one process group");
-        assert_eq!(groups[0].thoughts, 1);
-        assert_eq!(groups[0].commands, 1);
-        assert_eq!(
-            roles[1],
-            ProcessRowRole::Hidden(0),
-            "the narration row is part of the group"
-        );
-        assert_eq!(
-            roles[3],
-            ProcessRowRole::Normal,
-            "the final answer stays outside the group"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn answers_only_hides_process_rows_and_keeps_the_answer(cx: &mut TestAppContext) {
-        use tact_desktop_core::{
-            ToolBody, ToolGroupItem, ToolGroupRow, ToolMetaView, ToolOutputView, ToolRow,
-            transcript::{AssistantRow, ThinkingRow, UserRow},
-        };
-
-        fn row(id: u64, body: RowBody) -> Arc<TranscriptRow> {
-            Arc::new(TranscriptRow {
-                id: RowId::new(id),
-                message_ordinal: None,
-                ordinal: id,
-                loop_id: None,
-                time: None,
-                body,
-            })
-        }
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1400.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let loop_id = tact_desktop_core::fixtures::demo_transcript()
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => Some(group.loop_id),
-                        _ => None,
-                    })
-                    .expect("demo tool group");
-                let rows = vec![
-                    row(
-                        0,
-                        RowBody::User(UserRow {
-                            text: Arc::from("question"),
-                            attachments: Arc::from([]),
-                        }),
-                    ),
-                    row(
-                        1,
-                        RowBody::Thinking(ThinkingRow {
-                            markdown: Arc::from("plan"),
-                            status: RowStatus::Success,
-                            duration_ms: None,
-                        }),
-                    ),
-                    row(
-                        2,
-                        RowBody::ToolGroup(ToolGroupRow {
-                            loop_id,
-                            items: Arc::from([ToolGroupItem::Tool(ToolRow {
-                                id: RowId::new(12),
-                                tool_id: Arc::from("tool-1"),
-                                name: Arc::from("bash"),
-                                arg_summary: Arc::from("echo hi"),
-                                arg_full: None,
-                                status: RowStatus::Success,
-                                body: ToolBody::None,
-                                output: ToolOutputView::default(),
-                                meta: ToolMetaView::default(),
-                                subagent: None,
-                                expanded: false,
-                                keep_live: false,
-                                destructive: false,
-                                duration_ms: None,
-                            })]),
-                            summary: Arc::from("bash"),
-                            collapsed: true,
-                            collapse_override: None,
-                        }),
-                    ),
-                    row(
-                        3,
-                        RowBody::Assistant(AssistantRow {
-                            markdown: Arc::from("checking"),
-                            status: RowStatus::Success,
-                            suggestions: Arc::from([]),
-                            phase: Some(MessagePhase::Commentary),
-                        }),
-                    ),
-                    row(
-                        4,
-                        RowBody::Assistant(AssistantRow {
-                            markdown: Arc::from("answer"),
-                            status: RowStatus::Success,
-                            suggestions: Arc::from([]),
-                            phase: Some(MessagePhase::FinalAnswer),
-                        }),
-                    ),
-                ];
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = TranscriptView::from_rows(rows);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let toggle = window
-            .debug_bounds("run-tab-answers-only")
-            .expect("answers-only toggle");
-        window.simulate_click(toggle.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-
-        assert!(
-            window.debug_bounds("transcript-row-user-0").is_some(),
-            "the user's question stays"
-        );
-        assert!(
-            window.debug_bounds("transcript-row-assistant-4").is_some(),
-            "the final answer stays"
-        );
-        assert!(
-            window.debug_bounds("transcript-row-thinking-1").is_none()
-                && window.debug_bounds("transcript-row-tool-group-2").is_none()
-                && window.debug_bounds("transcript-row-assistant-3").is_none(),
-            "process rows are hidden"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn the_process_summary_label_switches_from_live_to_counts() {
-        let group = ProcessGroup {
-            first_index: 0,
-            end_index: 2,
-            first_row: RowId::new(0),
-            first_ordinal: 0,
-            commands: 4,
-            files_read: 0,
-            files_changed: 0,
-            skills: 0,
-            other_tools: 0,
-            thoughts: 3,
-            active: true,
-        };
-        assert_eq!(
-            process_summary_label(
-                &group,
-                Some("Running · edit_file bridge.rs"),
-                Some("2s"),
-                tact_catalog::CatalogLocale::En,
-            ),
-            "2s · Running · edit_file bridge.rs"
-        );
-        let mut settled = group.clone();
-        settled.active = false;
-        assert_eq!(
-            process_summary_label(&settled, None, Some("2s"), tact_catalog::CatalogLocale::En),
-            "2s · 3 thoughts, ran 4 commands"
-        );
-    }
-
-    fn summary_row(id: u64, body: RowBody) -> Arc<TranscriptRow> {
-        Arc::new(TranscriptRow {
-            id: RowId::new(id),
-            message_ordinal: None,
-            ordinal: id,
-            loop_id: None,
-            time: None,
-            body,
-        })
-    }
-
-    fn summary_thinking(status: RowStatus) -> RowBody {
-        RowBody::Thinking(tact_desktop_core::transcript::ThinkingRow {
-            markdown: Arc::from("plan"),
-            status,
-            duration_ms: None,
-        })
-    }
-
-    fn summary_tool_group(loop_id: tact_desktop_core::LoopId, status: RowStatus) -> RowBody {
-        use tact_desktop_core::{
-            ToolBody, ToolGroupItem, ToolGroupRow, ToolMetaView, ToolOutputView, ToolRow,
-        };
-        RowBody::ToolGroup(ToolGroupRow {
-            loop_id,
-            items: Arc::from([ToolGroupItem::Tool(ToolRow {
-                id: RowId::new(12),
-                tool_id: Arc::from("tool-1"),
-                name: Arc::from("bash"),
-                arg_summary: Arc::from("echo hi"),
-                arg_full: None,
-                status,
-                body: ToolBody::None,
-                output: ToolOutputView::default(),
-                meta: ToolMetaView::default(),
-                subagent: None,
-                expanded: false,
-                keep_live: false,
-                destructive: false,
-                duration_ms: None,
-            })]),
-            summary: Arc::from("bash"),
-            collapsed: true,
-            collapse_override: None,
-        })
-    }
-
-    #[gpui::test]
-    fn the_process_summary_shows_the_live_status_and_keeps_its_clock(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1400.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let loop_id = tact_desktop_core::fixtures::demo_transcript()
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => Some(group.loop_id),
-                        _ => None,
-                    })
-                    .expect("demo tool group");
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                snapshot.runtime.current_phase = tact_desktop_core::RunPhase::RunningTools;
-                snapshot.runtime.latest_tool_detail = Some(LatestToolView {
-                    tool_id: "call-live".into(),
-                    group: None,
-                    row: None,
-                    label: "Editing root.rs".into(),
-                    duration_ms: None,
-                    status: RowStatus::Running,
-                });
-                snapshot.transcript = TranscriptView::from_rows(vec![
-                    summary_row(0, summary_thinking(RowStatus::Running)),
-                    summary_row(1, summary_tool_group(loop_id, RowStatus::Pending)),
-                ]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        assert!(
-            window
-                .debug_bounds("transcript-process-summary-0")
-                .is_some(),
-            "the running status lives on the process summary"
-        );
-        let started_at = window.update(|_, cx| {
-            root.read(cx)
-                .transcript_scroller
-                .read(cx)
-                .group_started
-                .get(&RowId::new(0))
-                .copied()
-        });
-        assert!(started_at.is_some(), "an active group gets a clock");
-        assert!(
-            window.debug_bounds("composer-live-activity").is_none(),
-            "the standalone composer chip is gone"
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let loop_id = tact_desktop_core::fixtures::demo_transcript()
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => Some(group.loop_id),
-                        _ => None,
-                    })
-                    .expect("demo tool group");
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = TranscriptView::from_rows(vec![
-                    summary_row(0, summary_thinking(RowStatus::Success)),
-                    summary_row(1, summary_tool_group(loop_id, RowStatus::Running)),
-                ]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert_eq!(
-            window.update(|_, cx| {
-                root.read(cx)
-                    .transcript_scroller
-                    .read(cx)
-                    .group_started
-                    .get(&RowId::new(0))
-                    .copied()
-            }),
-            started_at,
-            "the clock spans thinking into tools without restarting"
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let loop_id = tact_desktop_core::fixtures::demo_transcript()
-                    .iter()
-                    .find_map(|row| match &row.body {
-                        RowBody::ToolGroup(group) => Some(group.loop_id),
-                        _ => None,
-                    })
-                    .expect("demo tool group");
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Ready;
-                snapshot.transcript = TranscriptView::from_rows(vec![
-                    summary_row(0, summary_thinking(RowStatus::Success)),
-                    summary_row(1, summary_tool_group(loop_id, RowStatus::Success)),
-                ]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let (started, elapsed) = window.update(|_, cx| {
-            let scroller = root.read(cx).transcript_scroller.read(cx);
-            (
-                scroller.group_started.contains_key(&RowId::new(0)),
-                scroller.group_elapsed.get(&RowId::new(0)).cloned(),
-            )
-        });
-        assert!(!started, "the clock stops when the group settles");
-        assert!(
-            elapsed.is_some_and(|elapsed| !elapsed.is_empty()),
-            "the settled summary keeps the elapsed time"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_process_summary_clock_survives_a_tool_batch_boundary(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(1400.)));
-        let loop_id = tact_desktop_core::fixtures::demo_transcript()
-            .iter()
-            .find_map(|row| match &row.body {
-                RowBody::ToolGroup(group) => Some(group.loop_id),
-                _ => None,
-            })
-            .expect("demo tool group");
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                snapshot.runtime.current_phase = tact_desktop_core::RunPhase::RunningTools;
-                snapshot.transcript = TranscriptView::from_rows(vec![
-                    summary_row(0, summary_thinking(RowStatus::Running)),
-                    summary_row(1, summary_tool_group(loop_id, RowStatus::Pending)),
-                ]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let started_at = window
-            .update(|_, cx| {
-                root.read(cx)
-                    .transcript_scroller
-                    .read(cx)
-                    .group_started
-                    .get(&RowId::new(0))
-                    .copied()
-            })
-            .expect("an active group gets a clock");
-
-        // The model is between requests: no row runs until the next thinking
-        // chunk arrives, so the group goes idle for a moment.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                snapshot.transcript = TranscriptView::from_rows(vec![
-                    summary_row(0, summary_thinking(RowStatus::Success)),
-                    summary_row(1, summary_tool_group(loop_id, RowStatus::Success)),
-                ]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert_eq!(
-            window.update(|_, cx| {
-                root.read(cx)
-                    .transcript_scroller
-                    .read(cx)
-                    .group_started
-                    .get(&RowId::new(0))
-                    .copied()
-            }),
-            Some(started_at),
-            "an idle gap must not restart the group's clock"
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                snapshot.runtime.current_phase = tact_desktop_core::RunPhase::Thinking;
-                snapshot.transcript = TranscriptView::from_rows(vec![
-                    summary_row(0, summary_thinking(RowStatus::Success)),
-                    summary_row(1, summary_tool_group(loop_id, RowStatus::Success)),
-                    summary_row(2, summary_thinking(RowStatus::Running)),
-                ]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert_eq!(
-            window.update(|_, cx| {
-                root.read(cx)
-                    .transcript_scroller
-                    .read(cx)
-                    .group_started
-                    .get(&RowId::new(0))
-                    .copied()
-            }),
-            Some(started_at),
-            "the clock keeps its original start when the group wakes up again"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_run_header_clock_repaints_while_a_run_is_active(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Running;
-                snapshot.runtime.turn_started_at =
-                    Some(chrono::Utc::now() - chrono::Duration::seconds(5));
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.update(|_, cx| root.read(cx).run_clock_timer.is_some()),
-            "a running turn owns a one-second header clock"
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Ready;
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.update(|_, cx| root.read(cx).run_clock_timer.is_none()),
-            "the settled run drops its timer"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn chrome_matches_prototype_metrics(cx: &mut TestAppContext) {
-        let (_root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let titlebar = window.debug_bounds("desktop-title-bar").expect("title bar");
-        // The prototype's 58px includes its 1px bottom border; debug bounds
-        // report the content box.
-        assert_eq!(titlebar.size.height + px(1.), px(58.), "titlebar height");
-
-        let rail = window.debug_bounds("session-rail").expect("session rail");
-        assert_eq!(rail.size.width, px(250.), "rail width");
-
-        let area = window.debug_bounds("composer-area").expect("composer area");
-        let composer = window
-            .debug_bounds("composer-frame")
-            .expect("composer frame");
-        assert_eq!(composer.size.width, px(900.), "composer width");
-        assert_eq!(
-            composer.origin.x,
-            area.origin.x + (area.size.width - px(900.)) / 2.,
-            "composer x"
-        );
-
-        // The strip itself is the full-width band above the composer; the
-        // column it centers is the composer's own column, which is what makes
-        // the card share the input's gutter at every window width.
-        let column = window.debug_bounds("sticky-column").expect("sticky column");
-        assert_eq!(
-            column.size.width,
-            px(crate::ui::layout::COMPOSER_WIDTH),
-            "the sticky column matches the composer column"
-        );
-        assert_eq!(
-            column.origin.x, composer.origin.x,
-            "the sticky column shares the composer gutter"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn run_header_sits_close_to_the_chat_tabs(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let tabs = window.debug_bounds("run-tabs").expect("run tabs");
-        let meta = window
-            .debug_bounds("transcript-run-meta")
-            .expect("run header meta");
-        assert!(
-            meta.origin.y - tabs.bottom() <= px(28.),
-            "the run header must not leave a large gap under the tabs: tabs={tabs:?}, meta={meta:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn panel_dividers_resize_the_rail_and_the_inspector(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1440.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.left_visible = true;
-                this.right_visible = true;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        let rail = window.debug_bounds("session-rail").expect("session rail");
-        let rail_before = rail.size.width;
-        let boundary = window
-            .debug_bounds("rail-divider")
-            .expect("rail divider")
-            .center();
-        window.simulate_mouse_down(
-            boundary,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        window.simulate_mouse_move(
-            boundary + point(px(60.), px(0.)),
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
-        );
-        window.simulate_mouse_up(
-            boundary + point(px(60.), px(0.)),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        draw(window);
-        let rail_after = window
-            .debug_bounds("session-rail")
-            .expect("session rail after drag")
-            .size
-            .width;
-        assert!(
-            rail_after > rail_before + px(40.),
-            "dragging the left divider must widen the rail: {rail_before:?} -> {rail_after:?}"
-        );
-
-        let inspector = window.debug_bounds("run-inspector").expect("run inspector");
-        let inspector_before = inspector.size.width;
-        let boundary = window
-            .debug_bounds("inspector-divider")
-            .expect("inspector divider")
-            .center();
-        window.simulate_mouse_down(
-            boundary,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        window.simulate_mouse_move(
-            boundary - point(px(60.), px(0.)),
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
-        );
-        window.simulate_mouse_up(
-            boundary - point(px(60.), px(0.)),
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        draw(window);
-        let inspector_after = window
-            .debug_bounds("run-inspector")
-            .expect("run inspector after drag")
-            .size
-            .width;
-        assert!(
-            inspector_after > inspector_before + px(40.),
-            "dragging the right divider must widen the inspector: \
-             {inspector_before:?} -> {inspector_after:?}"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn composer_controls_live_inside_the_prompt_frame(cx: &mut TestAppContext) {
-        let (_root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let editor = window
-            .debug_bounds("prompt-bar-editor")
-            .expect("prompt editor");
-        let permission = window
-            .debug_bounds("permission-picker")
-            .expect("permission picker");
-        let composer = window.debug_bounds("composer-area").expect("composer area");
-        assert!(
-            permission.origin.y >= editor.origin.y + editor.size.height,
-            "permission chip sits above the prompt editor: editor={editor:?}, permission={permission:?}"
-        );
-        assert!(
-            permission.origin.y + permission.size.height
-                <= composer.origin.y + composer.size.height,
-            "permission chip escapes the composer area: permission={permission:?}, composer={composer:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_session_list_takes_the_space_the_durable_block_used_to(cx: &mut TestAppContext) {
-        let (_root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        // The durable block (heading + three rows) was removed because it
-        // duplicated the inspector's Goals/Subagents/Background tabs. That
-        // space belongs to the session list, so the list must be taller than
-        // the old cap rather than merely no longer overlapping.
-        let list = window
-            .debug_bounds("session-list")
-            .expect("session list bounds");
-        // The list now takes its design share of the window (~32%) instead of
-        // the 20% cap the durable block forced. Tie the assertion to that
-        // share so it fails if the old cap comes back.
-        let viewport = window.update(|window, _| window.viewport_size());
-        assert!(
-            list.size.height >= viewport.height * 0.30,
-            "the session list should take about a third of the window, got {list:?} of {viewport:?}"
-        );
-
-        // The extensions block no longer competes with the session list; the
-        // rail keeps only the Settings entry at its bottom.
-        let view_all = window
-            .debug_bounds("view-all-sessions")
-            .expect("view all sessions bounds");
-        assert!(
-            window.debug_bounds("rail-extensions").is_none(),
-            "extension entries belong to Settings, not the rail"
-        );
-        assert!(
-            view_all.origin.y
-                < window
-                    .debug_bounds("open-settings")
-                    .expect("rail settings row")
-                    .origin
-                    .y,
-            "Settings stays below the session list"
-        );
-
-        // The duplicate rows are gone for good: a second copy of the
-        // Goals/Subagents/Background links must not come back.
-        for selector in [
-            "rail-durable",
-            "rail-goals",
-            "rail-subagents",
-            "rail-background",
-        ] {
-            assert!(
-                window.debug_bounds(selector).is_none(),
-                "{selector} duplicates an inspector tab"
-            );
-        }
-
-        let settings = window
-            .debug_bounds("open-settings")
-            .expect("rail settings row");
-        assert!(
-            settings.origin.y + settings.size.height <= viewport.height,
-            "removing the durable block must not push Settings off the rail"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn session_rail_groups_sessions_by_project(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, install_two_project_sessions);
-            window.draw(cx).clear(cx);
-        });
-        let first_header = window
-            .debug_bounds("sidebar-nav-section-sessions-project-project-a")
-            .expect("project A heading");
-        let first_row = window
-            .debug_bounds("sidebar-nav-item-session-a")
-            .expect("project A session");
-        let second_header = window
-            .debug_bounds("sidebar-nav-section-sessions-project-project-b")
-            .expect("project B heading");
-        let second_row = window
-            .debug_bounds("sidebar-nav-item-session-b")
-            .expect("project B session");
-        assert!(
-            window
-                .debug_bounds("sidebar-nav-section-leading-sessions-project-project-a")
-                .is_some(),
-            "project A's heading must carry the shared project avatar"
-        );
-        assert!(
-            window
-                .debug_bounds("sidebar-nav-section-count-sessions-project-project-a")
-                .is_some(),
-            "project A's heading must carry its session count"
-        );
-        assert!(
-            first_header.origin.y < first_row.origin.y
-                && first_row.origin.y < second_header.origin.y
-                && second_header.origin.y < second_row.origin.y,
-            "sessions must sit under their project headings in recency order: {first_header:?}, {first_row:?}, {second_header:?}, {second_row:?}"
-        );
-        let children = window
-            .debug_bounds("sidebar-nav-section-children-sessions-project-project-a")
-            .expect("project A child tree");
-        assert!(
-            children.origin.x > first_header.origin.x && first_row.origin.x > first_header.origin.x,
-            "session rows must indent under their project node: header={first_header:?}, children={children:?}, row={first_row:?}"
-        );
-        window.simulate_click(first_header.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("sidebar-nav-item-session-a").is_none(),
-            "collapsing a project must hide its session children"
-        );
-        window.update(|_, cx| {
-            assert!(
-                root.read(cx)
-                    .collapsed_session_projects
-                    .contains(&tact_desktop_core::ProjectId("project-a".into())),
-                "the rail must report the collapsed project"
-            );
-        });
-        window.simulate_click(first_header.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("sidebar-nav-item-session-a").is_some(),
-            "expanding a project must restore its session children"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A busy project must not push its neighbours out of the rail.
-    ///
-    /// The rail is one column of project blocks. Before the per-section cap,
-    /// 40 sessions in project A put project B's heading at y=2053 inside a
-    /// rail that ends at y=900: the heading was off screen and reachable only
-    /// by scrolling the whole navigation, which is what looked like project A
-    /// squeezing project B. The fix bounds each project's list and gives it
-    /// its own scroll owner, so every heading stays on screen.
-    #[gpui::test]
-    fn a_long_project_scrolls_inside_itself_instead_of_displacing_its_neighbours(
-        cx: &mut TestAppContext,
-    ) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, install_one_long_and_one_short_project);
-            window.draw(cx).clear(cx);
-        });
-        let rail = window.debug_bounds("session-rail").expect("session rail");
-        let short_header = window
-            .debug_bounds("sidebar-nav-section-sessions-project-project-b")
-            .expect("project B heading");
-        assert!(
-            short_header.origin.y + short_header.size.height <= rail.origin.y + rail.size.height,
-            "a deep project must not push its neighbour's heading below the rail: \
-             rail={rail:?}, project B heading={short_header:?}"
-        );
-
-        let scroller = window
-            .debug_bounds("sidebar-nav-section-scroll-sessions-project-project-a")
-            .expect("project A owns a scroll container");
-        assert!(
-            scroller.size.height
-                <= px(crate::ui::sidebar_nav::COMPACT_SESSION_ROW_HEIGHT
-                    * RAIL_SECTION_ROW_CAP as f32
-                    + 1.),
-            "project A's list must stop at the row cap: {scroller:?}"
-        );
-
-        // Scrolling inside project A must move its own rows and leave the
-        // neighbour's heading where it was.
-        assert_scrolls_past_cap(
-            window,
-            scroller.center(),
-            "sidebar-nav-item-session-a-0",
-            "sidebar-nav-item-session-a-39",
-        );
-        let short_after = window
-            .debug_bounds("sidebar-nav-section-sessions-project-project-b")
-            .expect("project B heading after scrolling A");
-        assert_eq!(
-            short_after.origin.y, short_header.origin.y,
-            "scrolling one project must not move another project's heading"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn project_remove_entry_opens_a_confirmation(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, install_two_project_sessions);
-            window.draw(cx).clear(cx);
-        });
-        let remove = window
-            .debug_bounds("sidebar-nav-section-action-sessions-project-project-a")
-            .expect("project remove action");
-        window.simulate_click(remove.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("command-form-overlay").is_some(),
-            "the project remove action must open a confirmation surface"
-        );
-        assert!(
-            window.debug_bounds("form-choice-remove").is_some()
-                && window.debug_bounds("form-choice-cancel").is_some(),
-            "the confirmation must offer remove and cancel"
-        );
-        let remove_choice = window
-            .debug_bounds("form-choice-remove")
-            .expect("remove choice");
-        window.simulate_click(remove_choice.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("command-form-overlay").is_none(),
-            "confirming removal must dismiss the confirmation surface"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A session row stays clickable while the host is still starting.
-    ///
-    /// `Starting` spans `bootstrap_session`, which connects every MCP server
-    /// before the first `HostEvent::Ready` (60s init plus a 30s tool list per
-    /// server). The transcript is empty for that whole window, so a row that
-    /// refuses the click leaves the user with nothing to do but wait for the
-    /// slowest server. The controller accepts the switch; the row must offer it.
-    #[gpui::test]
-    fn session_rows_stay_clickable_while_the_host_is_starting(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                install_two_project_sessions(this, cx);
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.session.phase = SessionPhase::Starting;
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.session_project_filter = None;
-                this.open_overlay(Overlay::SessionManager);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let row = window
-            .debug_bounds("manager-session-session-a")
-            .expect("the starting session's row must render");
-
-        let before = window.update(|_, cx| {
-            root.update(cx, |this, _| {
-                this.dispatched_intents
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-        });
-        window.simulate_click(row.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let after = window.update(|_, cx| {
-            root.update(cx, |this, _| {
-                this.dispatched_intents
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-        });
-
-        assert!(
-            after > before,
-            "a click on a session row while the host is starting dispatched nothing"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn session_manager_groups_sessions_by_project(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                install_two_project_sessions(this, cx);
-                this.session_project_filter = None;
-                this.open_overlay(Overlay::SessionManager);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let first_header = window
-            .debug_bounds("manager-project-group-project-a")
-            .expect("manager project A heading");
-        let first_row = window
-            .debug_bounds("manager-session-session-a")
-            .expect("manager project A session");
-        let second_header = window
-            .debug_bounds("manager-project-group-project-b")
-            .expect("manager project B heading");
-        let second_row = window
-            .debug_bounds("manager-session-session-b")
-            .expect("manager project B session");
-        assert!(
-            window
-                .debug_bounds("manager-project-group-leading-project-a")
-                .is_some(),
-            "manager project A heading must carry the shared project avatar"
-        );
-        assert!(
-            window
-                .debug_bounds("manager-project-group-count-project-a")
-                .is_some(),
-            "manager project A heading must carry its session count"
-        );
-        assert!(
-            window
-                .debug_bounds("manager-remove-project-project-a")
-                .is_some(),
-            "the manager project directory must expose a remove action"
-        );
-        assert!(
-            window.debug_bounds("archive-session-session-a").is_some(),
-            "the session manager must expose archive for each session"
-        );
-        assert!(
-            first_header.origin.y < first_row.origin.y
-                && first_row.origin.y < second_header.origin.y
-                && second_header.origin.y < second_row.origin.y,
-            "manager rows must sit under their project headings: {first_header:?}, {first_row:?}, {second_header:?}, {second_row:?}"
-        );
-        assert!(
-            first_row.origin.x > first_header.origin.x,
-            "manager session rows must indent under their project node"
-        );
-        window.simulate_click(first_header.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("manager-session-session-a").is_none(),
-            "collapsing a manager project must hide its session children"
-        );
-        assert!(
-            window.debug_bounds("manager-session-session-b").is_some(),
-            "collapsing one project must leave other project nodes visible"
-        );
-        window.simulate_click(first_header.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("manager-session-session-a").is_some(),
-            "expanding a manager project must restore its session children"
-        );
-        let project_b = window
-            .debug_bounds("manager-project-project-b")
-            .expect("project B filter");
-        window.simulate_click(project_b.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("manager-session-session-a").is_none(),
-            "the project filter must hide sessions from other projects"
-        );
-        assert!(
-            window.debug_bounds("manager-session-session-b").is_some(),
-            "the selected project's sessions must remain visible"
-        );
-        assert!(
-            window.debug_bounds("session-manager-overlay").is_some(),
-            "filtering by project must not close the manager"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn composer_has_no_project_directory_or_new_run_entry(cx: &mut TestAppContext) {
-        let (_root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(900.)));
-        window.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("composer-frame").is_some(),
-            "the composer itself must remain"
-        );
-        assert!(
-            window.debug_bounds("composer-project").is_none(),
-            "the composer must not repeat the project directory"
-        );
-        assert!(
-            window.debug_bounds("open-project").is_none(),
-            "the old rail project switcher must be gone"
-        );
-        assert!(
-            window.debug_bounds("new-run").is_none(),
-            "New Run must not be a standalone rail entry"
-        );
-        assert!(
-            window.debug_bounds("composer-new-run").is_none(),
-            "New Run must not be attached to the removed project bar"
-        );
-        assert!(
-            window.debug_bounds("workspace-switcher").is_some(),
-            "project switching remains available from the title bar"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn title_bar_shows_the_branch_and_commit_without_repeating_a_detached_head(
-        cx: &mut TestAppContext,
-    ) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.project.branch = Some(Arc::from("feat/live"));
-                snapshot.project.head = Some(Arc::from("9a511b5"));
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("title-bar-branch").is_some(),
-            "the branch must occupy the title bar"
-        );
-        assert!(
-            window.debug_bounds("title-bar-commit").is_some(),
-            "the commit must occupy the title bar next to the branch"
-        );
-
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.project.branch = Some(Arc::from("9a511b5"));
-                snapshot.project.head = Some(Arc::from("9a511b5"));
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("title-bar-commit").is_none(),
-            "a detached HEAD already shows its commit as the branch"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn short_window_keeps_rail_settings_visible_at_150_percent(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(900.), px(700.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.text_scale = 1.5;
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let settings = window
-            .debug_bounds("open-settings")
-            .expect("rail settings row");
-        let viewport = window.update(|window, _| window.viewport_size());
-        assert!(
-            settings.origin.y + settings.size.height <= viewport.height,
-            "rail settings must stay visible: settings={settings:?}, viewport={viewport:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn sticky_strip_renders_a_task_card(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        let card = window
-            .debug_bounds("sticky-task-card")
-            .expect("sticky task card");
-        assert!(card.size.height > px(40.), "card={card:?}");
-        assert!(
-            window.debug_bounds("toggle-sticky-tasks").is_some(),
-            "the card lost its collapse control"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn an_all_completed_quiet_board_hides_the_task_card(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector.tasks = std::sync::Arc::from([tact_desktop_core::TaskView {
-                    id: 1,
-                    subject: "done deal".into(),
-                    status: tact_desktop_core::TaskStatusSnapshot::Completed,
-                    ..tact_desktop_core::TaskView::default()
-                }]);
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        // The TUI sticky hides once nothing is open; "TASKS 1/1" on its own is
-        // not a reason to keep the card up.
-        assert!(
-            window.debug_bounds("sticky-task-card").is_none(),
-            "a fully completed task list must not keep the card up"
-        );
-
-        // But any other domain the TUI strip would keep does: a running
-        // background task summons the card back for its chip.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector.background =
-                    std::sync::Arc::from([tact_desktop_core::BackgroundTaskView {
-                        status: tact_desktop_core::BackgroundTaskStatusSnapshot::Running,
-                        ..tact_desktop_core::BackgroundTaskView::default()
-                    }]);
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("sticky-task-card").is_some(),
-            "a running background task keeps the card up for its chip"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn multistep_forms_restore_the_original_trigger_focus(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.prompt
-                    .update(cx, |prompt, cx| prompt.focus(window, cx));
-                this.remember_focus(window, cx);
-                this.set_form(
-                    FormState {
-                        title: "Add MCP server".into(),
-                        action: FormAction::McpAddTransport("probe".into()),
-                        field: Some("URL".into()),
-                        required: true,
-                        choice: None,
-                    },
-                    window,
-                    cx,
-                );
-                this.form_input.update(cx, |input, cx| {
-                    input.set_value("https://example.com", window, cx)
-                });
-                this.submit_form(window, cx);
-                this.choose_form_option("url".into(), window, cx);
-                this.close_overlay();
-                this.restore_focus(window, cx);
-            });
-            window.draw(cx).clear(cx);
-        });
-        let (actual, trigger) = window.update(|window, cx| {
-            (
-                window.focused(cx),
-                root.read(cx).prompt.read(cx).focus_handle(cx),
-            )
-        });
-        assert_eq!(actual.as_ref(), Some(&trigger));
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn localized_component_labels_are_not_english(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        type CapturedLabels = Arc<std::sync::Mutex<(Option<String>, Option<String>)>>;
-        struct LabelProbe {
-            captured: CapturedLabels,
-        }
-        impl Render for LabelProbe {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let captured = self.captured.clone();
-                gpui::canvas(
-                    move |_, window, cx| {
-                        let strip = gpui::RenderOnce::render(
-                            AttachmentStrip::new("localized-attachment-label")
-                                .label(i18n::text(
-                                    tact_catalog::CatalogLocale::Zh,
-                                    TextKey::Attachment,
-                                ))
-                                .items([AttachmentItem::new("notes.md", "notes.md")]),
-                            window,
-                            cx,
-                        )
-                        .into_element();
-                        let usage = ContextUsage::new(100, 1_000);
-                        let meter = gpui::RenderOnce::render(
-                            ContextMeter::new("localized-context-label", &usage).label(i18n::text(
-                                tact_catalog::CatalogLocale::Zh,
-                                TextKey::Context,
-                            )),
-                            window,
-                            cx,
-                        )
-                        .into_element();
-                        let mut strip_node = gpui::accesskit::Node::new(Role::Unknown);
-                        let mut meter_node = gpui::accesskit::Node::new(Role::Unknown);
-                        strip.write_a11y_info(&mut strip_node);
-                        meter.write_a11y_info(&mut meter_node);
-                        *captured.lock().unwrap() = (
-                            strip_node.label().map(ToOwned::to_owned),
-                            meter_node.label().map(ToOwned::to_owned),
-                        );
-                    },
-                    |_, _, _, _| {},
-                )
-            }
-        }
-        let captured = CapturedLabels::default();
-        let probe_capture = captured.clone();
-        let (_, window) = cx.add_window_view(move |_, _| LabelProbe {
-            captured: probe_capture,
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let captured = captured.lock().unwrap().clone();
-        assert_eq!(
-            (captured.0.as_deref(), captured.1.as_deref()),
-            (Some("附件"), Some("上下文"))
-        );
-    }
-
-    #[gpui::test]
-    fn localized_answer_and_suggestion_labels_are_not_english(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        type CapturedLabels = Arc<std::sync::Mutex<(Option<String>, Option<String>)>>;
-        struct LabelProbe {
-            captured: CapturedLabels,
-        }
-        impl Render for LabelProbe {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let captured = self.captured.clone();
-                gpui::canvas(
-                    move |_, window, cx| {
-                        let markdown: Arc<str> = "已完成的回复".into();
-                        let content = streamed_text(
-                            &markdown,
-                            RowStatus::Success,
-                            tact_catalog::CatalogLocale::Zh,
-                        );
-                        let answer = gpui::RenderOnce::render(
-                            StreamingText::new("localized-answer", &content).label(i18n::text(
-                                tact_catalog::CatalogLocale::Zh,
-                                TextKey::AssistantResponse,
-                            )),
-                            window,
-                            cx,
-                        )
-                        .into_element();
-                        let suggestions = gpui::RenderOnce::render(
-                            Suggestions::new("localized-suggestions")
-                                .label(i18n::text(
-                                    tact_catalog::CatalogLocale::Zh,
-                                    TextKey::Suggestions,
-                                ))
-                                .items([Suggestion::new("follow-up", "继续")]),
-                            window,
-                            cx,
-                        )
-                        .into_element();
-                        let mut answer_node = gpui::accesskit::Node::new(Role::Unknown);
-                        let mut suggestions_node = gpui::accesskit::Node::new(Role::Unknown);
-                        answer.write_a11y_info(&mut answer_node);
-                        suggestions.write_a11y_info(&mut suggestions_node);
-                        *captured.lock().unwrap() = (
-                            answer_node.label().map(ToOwned::to_owned),
-                            suggestions_node.label().map(ToOwned::to_owned),
-                        );
-                    },
-                    |_, _, _, _| {},
-                )
-            }
-        }
-        let captured = CapturedLabels::default();
-        let probe_capture = captured.clone();
-        let (_, window) = cx.add_window_view(move |_, _| LabelProbe {
-            captured: probe_capture,
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let captured = captured.lock().unwrap().clone();
-        assert_eq!(
-            (captured.0.as_deref(), captured.1.as_deref()),
-            (Some("助手回复"), Some("建议"))
-        );
-    }
-
-    #[gpui::test]
-    fn command_center_fits_a_short_window(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(600.), px(300.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| this.open_command_center(window, cx));
-            window.draw(cx).clear(cx);
-        });
-        let search = window
-            .debug_bounds("command-search-tact-command-center")
-            .expect("command center search");
-        assert!(
-            search.origin.y >= px(0.) && search.origin.y + search.size.height <= px(300.),
-            "command center search escapes a 600x300 window: {search:?}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A long plan stays inside the strip: the window paints at most
-    /// `sticky::MAX_VISIBLE_ROWS` rows and reports the rest in one marker row,
-    /// the way the TUI sticky host does.
-    #[gpui::test]
-    fn a_long_task_list_scrolls_inside_the_strip(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                let mut inspector = tact_desktop_core::fixtures::demo_inspector();
-                inspector.tasks = std::sync::Arc::from(
-                    (1..=14u64)
-                        .map(|id| tact_desktop_core::TaskView {
-                            id,
-                            subject: format!("step {id}").into(),
-                            status: tact_desktop_core::TaskStatusSnapshot::Pending,
-                            created_at: Some(id as i64),
-                            ..tact_desktop_core::TaskView::default()
-                        })
-                        .collect::<Vec<_>>(),
-                );
-                snapshot.inspector = inspector;
-                this.snapshot = std::sync::Arc::new(snapshot);
-                this.sticky_tasks_collapsed = false;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        // Pending sorts newest first, so the window opens on 14 and stops at 5.
-        assert!(
-            window.debug_bounds("sticky-task-row-14").is_some(),
-            "the newest task is in the window"
-        );
-        assert!(
-            window.debug_bounds("sticky-task-row-1").is_none(),
-            "the oldest task is past the window, not painted over the transcript"
-        );
-        assert!(
-            window.debug_bounds("sticky-tasks-more").is_some(),
-            "the marker row reports the remainder"
-        );
-
-        // Scrolling swaps which rows are painted and flips the marker, rather
-        // than growing the strip.
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.sticky_tasks_scroll = 4;
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("sticky-task-row-1").is_some(),
-            "the oldest task is reachable"
-        );
-        assert!(
-            window.debug_bounds("sticky-task-row-14").is_none(),
-            "the newest scrolled out of the window"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn sticky_tasks_expand_grouped_with_open_work_first(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("sticky-task-row-2").is_none(),
-            "the collapsed strip shows the current task in its header only"
-        );
-        let toggle = window
-            .debug_bounds("toggle-sticky-tasks")
-            .expect("sticky task toggle");
-        window.simulate_click(toggle.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            window.debug_bounds("sticky-task-row-2").is_some(),
-            "expanding the strip renders the task rows"
-        );
-
-        // The demo inspector is one task per status: 1 done, 2 in progress,
-        // 3 pending. In progress paints above pending, and the completed task
-        // is hidden the same way the TUI sticky hides it.
-        // `debug_bounds` takes a `&'static str`, so the probes are spelled out
-        // rather than built from a loop.
-        let doing = window
-            .debug_bounds("sticky-task-row-2")
-            .expect("in progress");
-        let todo = window.debug_bounds("sticky-task-row-3").expect("pending");
-        assert!(
-            doing.origin.y < todo.origin.y,
-            "in progress paints above pending: {doing:?} {todo:?}"
-        );
-        assert!(
-            window.debug_bounds("sticky-task-row-1").is_none(),
-            "completed work stays out of the strip; the n/m counter reports it"
-        );
-        // Both painted groups are labelled, so the split is readable rather
-        // than two unannounced blocks.
-        for selector in ["sticky-task-group-InProgress", "sticky-task-group-Pending"] {
-            assert!(
-                window.debug_bounds(selector).is_some(),
-                "{selector} header is painted"
-            );
-        }
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn sticky_background_opens_a_task_popover(cx: &mut TestAppContext) {
-        struct StickyProbe {
-            root: Entity<DesktopRoot>,
-        }
-        impl Render for StickyProbe {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                self.root.update(cx, |_, cx| {
-                    v_flex()
-                        .id("sticky-host")
-                        .debug_selector(|| "sticky-host".into())
-                        .size(px(240.))
-                        .items_center()
-                        .justify_center()
-                        .child(sticky_shortcut("Background", InspectorTab::Background, cx))
-                })
-            }
-        }
-        let data_dir = probe_dir("sticky-background");
-        let config = DesktopConfig::load(data_dir.clone()).unwrap();
-        install_test_config(&config);
-        let (controller, _events) = DesktopController::start(config).unwrap();
-        let shutdown = controller.clone();
-        let (probe, window) = cx.add_window_view(move |window, cx| {
-            gpui_component::init(cx);
-            crate::theme::apply(DesktopTheme::Tact, Appearance::Light, Some(window), cx);
-            let root = cx.new(|cx| DesktopRoot::new_for_test(controller, window, cx));
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.inspector.background =
-                    Arc::from([tact_desktop_core::BackgroundTaskView {
-                        id: Arc::from("task-1"),
-                        command: Arc::from("sleep 10"),
-                        status: tact_desktop_core::BackgroundTaskStatusSnapshot::Running,
-                        ..tact_desktop_core::BackgroundTaskView::default()
-                    }]);
-                this.snapshot = Arc::new(snapshot);
-                cx.notify();
-            });
-            StickyProbe { root }
-        });
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        let bounds = window.debug_bounds("sticky-host").expect("sticky probe");
-        window.simulate_click(bounds.center(), gpui::Modifiers::default());
-        window.update(|window, cx| window.draw(cx).clear(cx));
-        // The strip's Background shortcut opens the Background tab rather
-        // than a dialog: one surface per data set, and it lives beside the
-        // other inspector facets.
-        assert!(window.update(|_, cx| {
-            let root = probe.read(cx).root.read(cx);
-            root.overlay.is_none() && root.snapshot.inspector.tab == InspectorTab::Background
-        }));
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-    #[gpui::test]
-    fn every_transcript_row_kind_renders(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(2600.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.update(|_, cx| root.read(cx).transcript_rows.len()) >= 9,
-            "the virtualized transcript must build the visible row kinds"
-        );
-        for selector in [
-            "transcript-row-user-0",
-            "transcript-row-thinking-2",
-            "transcript-row-plan-13",
-            "transcript-row-tool-group-3",
-            "transcript-row-assistant-7",
-            "transcript-row-diff-8",
-        ] {
-            assert!(
-                window.debug_bounds(selector).is_some(),
-                "row {selector} did not render"
-            );
-        }
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(12, cx));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        for selector in [
-            "transcript-row-notice-9",
-            "transcript-row-hook-status-10",
-            "transcript-row-error-11",
-            "transcript-row-gate-12",
-        ] {
-            assert!(
-                window.debug_bounds(selector).is_some(),
-                "row {selector} did not render after scrolling to the tail"
-            );
-        }
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn tool_only_plan_rows_do_not_render_above_their_tool_group(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(2600.)));
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let demo = tact_desktop_core::fixtures::demo_transcript();
-                let rows = demo
-                    .iter()
-                    .map(|row| {
-                        let mut next = (**row).clone();
-                        if let RowBody::Plan(plan) = &row.body {
-                            next.body = RowBody::Plan(tact_desktop_core::PlanRow {
-                                title: plan.title.clone(),
-                                steps: Arc::from([
-                                    tact_desktop_core::PlanStep {
-                                        tool_id: Some(Arc::from("tool-4")),
-                                        label: Arc::from("Run the store tests"),
-                                        status: RowStatus::Success,
-                                        detail: Some(Arc::from("shell")),
-                                    },
-                                    tact_desktop_core::PlanStep {
-                                        tool_id: Some(Arc::from("tool-5")),
-                                        label: Arc::from("Edit the store"),
-                                        status: RowStatus::Running,
-                                        detail: Some(Arc::from("edit")),
-                                    },
-                                ]),
-                            });
-                        }
-                        Arc::new(next)
-                    })
-                    .collect::<Vec<_>>();
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = TranscriptView::from_rows(rows);
-                snapshot.session.phase = SessionPhase::Running;
-                this.snapshot = Arc::new(snapshot);
-                this.pending_row_updates
-                    .extend(this.snapshot.transcript.iter().map(|row| row.id));
-                let count = this.snapshot.transcript.len();
-                this.scroller.update(cx, |state, cx| state.reset(count, cx));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("transcript-row-plan-13").is_none(),
-            "a tool-only plan must not render above the same tool rows"
-        );
-        assert!(
-            window.debug_bounds("transcript-row-tool-group-3").is_some(),
-            "the execution group remains the canonical tool surface"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn the_model_picker_keeps_its_slot_while_the_composer_initialises(cx: &mut TestAppContext) {
-        fn trigger_x(
-            window: &mut VisualTestContext,
-            root: &Entity<DesktopRoot>,
-            models: &[&str],
-            model: &str,
-            phase: SessionPhase,
-        ) -> f32 {
-            window.update(|_, cx| {
-                root.update(cx, |this, cx| {
-                    let mut snapshot = (*this.snapshot).clone();
-                    snapshot.composer.models = models
-                        .iter()
-                        .map(|model| Arc::from(*model))
-                        .collect::<Vec<_>>()
-                        .into();
-                    snapshot.composer.model = Arc::from(model);
-                    snapshot.session.phase = phase;
-                    this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                });
-            });
-            draw(window);
-            window
-                .debug_bounds("prompt-bar-model-trigger")
-                .expect("model trigger renders")
-                .origin
-                .x
-                .as_f32()
-        }
-
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        draw(window);
-        let initial = window
-            .debug_bounds("prompt-bar-model-trigger")
-            .expect("model trigger renders")
-            .origin
-            .x
-            .as_f32();
-        let model = "opencode-go/deepseek-v4.1-flash";
-        let loaded = trigger_x(window, &root, &[model], model, SessionPhase::Ready);
-        let starting = trigger_x(window, &root, &[model], model, SessionPhase::Starting);
-        assert_eq!(
-            initial, loaded,
-            "the model trigger must not move when the model list loads: \
-             initial={initial}, loaded={loaded}"
-        );
-        assert_eq!(
-            loaded, starting,
-            "the model trigger must not move while the session starts: \
-             loaded={loaded}, starting={starting}"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn model_menu_scrolls_past_its_first_screenful(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.transcript = tact_desktop_core::fixtures::demo_transcript();
-                snapshot.composer.models = (0..28)
-                    .map(|index| Arc::from(format!("model-{index:02}")))
-                    .collect::<Vec<_>>()
-                    .into();
-                snapshot.composer.model = Arc::from("model-00");
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.scroller
-                    .update(cx, |state, cx| state.scroll_to_item(2, cx));
-            });
-        });
-        draw(window);
-        let trigger = window
-            .debug_bounds("prompt-bar-model-trigger")
-            .expect("model trigger renders");
-        window.simulate_click(trigger.center(), gpui::Modifiers::default());
-        draw(window);
-        let menu = window
-            .debug_bounds("prompt-bar-model-picker")
-            .expect("model menu opens");
-        assert!(
-            menu.size.height <= px(270.) && menu.bottom() <= trigger.top(),
-            "the menu stays capped and flips above the composer: menu={menu:?}, trigger={trigger:?}"
-        );
-        let transcript_before = window
-            .debug_bounds("transcript-row-thinking-2")
-            .expect("transcript row behind the menu");
-        let model_list = window
-            .debug_bounds("prompt-bar-model-list")
-            .expect("model rows render");
-        let wheel_at = point(model_list.origin.x + px(20.), model_list.origin.y + px(20.));
-        let transcript_view = window
-            .debug_bounds("desktop-transcript")
-            .expect("transcript viewport renders");
-        assert!(
-            transcript_view.contains(&wheel_at),
-            "the wheel must land over the transcript for the isolation check to mean \
-             anything: viewport={transcript_view:?}, wheel={wheel_at:?}"
-        );
-        assert!(
-            window.debug_bounds("prompt-bar-model-search").is_some(),
-            "a model list longer than eight rows needs its own search"
-        );
-        window.simulate_event(gpui::ScrollWheelEvent {
-            position: wheel_at,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2000.))),
-            ..Default::default()
-        });
-        draw(window);
-        assert!(
-            window
-                .debug_bounds("prompt-bar-model-option-model-00")
-                .is_none(),
-            "row scrolling must window out rows above the viewport"
-        );
-        assert!(
-            window
-                .debug_bounds("prompt-bar-model-option-model-27")
-                .is_some(),
-            "the last model remains visible after row scrolling"
-        );
-        let search = window
-            .debug_bounds("prompt-bar-model-search")
-            .expect("model search field");
-        window.simulate_click(search.center(), gpui::Modifiers::default());
-        window.simulate_input("27");
-        draw(window);
-        assert!(
-            window
-                .debug_bounds("prompt-bar-model-option-model-27")
-                .is_some()
-                && window
-                    .debug_bounds("prompt-bar-model-option-model-00")
-                    .is_none(),
-            "typing in the model search must filter the row window"
-        );
-        let last_after = window
-            .debug_bounds("prompt-bar-model-option-model-27")
-            .expect("the filtered model row");
-        let transcript_after = window
-            .debug_bounds("transcript-row-thinking-2")
-            .expect("transcript row after scrolling");
-        assert_eq!(
-            transcript_after.origin.y, transcript_before.origin.y,
-            "the wheel over the menu must not scroll the transcript behind it"
-        );
-        window.simulate_click(last_after.center(), gpui::Modifiers::default());
-        draw(window);
-        assert!(
-            window.debug_bounds("prompt-bar-model-picker").is_none(),
-            "an option reached by scrolling must still be clickable"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// A queued prompt keeps the files it was submitted with. The image is the
-    /// one attachment a reader has to *see* to know it survived the queue:
-    /// text alone would look identical whether or not the picture is still
-    /// there.
-    #[gpui::test]
-    fn a_queued_prompt_shows_its_image_attachment(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        let image = data_dir.join("queued-shot.png");
-        std::fs::write(&image, [0x89, b'P', b'N', b'G']).expect("write a placeholder image");
-        let text_file = data_dir.join("notes.txt");
-        std::fs::write(&text_file, b"notes").expect("write a placeholder file");
-
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.composer.queue = Arc::from([tact_desktop_core::QueuedPromptView {
-                    id: 0,
-                    text: Arc::from("describe these"),
-                    attachments: Arc::from([image.clone(), text_file.clone()]),
-                }]);
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.queue_expanded = true;
-                cx.notify();
-            });
-        });
-        draw(window);
-
-        assert!(
-            window
-                .debug_bounds("queue-attachment-queued-shot.png")
-                .is_some(),
-            "the queued image must be visible, not dropped on the way through the queue"
-        );
-        assert!(
-            window.debug_bounds("queue-attachment-notes.txt").is_some(),
-            "a non-image attachment must show as a file chip"
-        );
-
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn composer_queue_scrolls_past_its_cap(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.composer.queue = (0..30)
-                    .map(|index| tact_desktop_core::QueuedPromptView {
-                        id: index,
-                        text: Arc::from(format!("queued prompt {index}")),
-                        attachments: Arc::from([]),
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.queue_expanded = true;
-                cx.notify();
-            });
-        });
-        draw(window);
-        let at = window
-            .debug_bounds("queue-item-composer-queue-0")
-            .expect("first queued row renders")
-            .center();
-        assert_scrolls_past_cap(
-            window,
-            at,
-            "queue-item-composer-queue-0",
-            "queue-item-composer-queue-29",
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn hooks_list_scrolls_past_its_cap(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.simulate_resize(size(px(1280.), px(840.)));
-        window.update(|_, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.surface = Some(SurfaceSnapshot::Hooks(tact_desktop_core::HookSnapshot {
-                    trusted: (0..30)
-                        .map(|index| tact_desktop_core::HookItemSnapshot {
-                            source: format!("source-{index:02}"),
-                            event: "post_tool".into(),
-                            matcher: None,
-                            command: format!("hook {index}"),
-                        })
-                        .collect(),
-                    pending: Vec::new(),
-                }));
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.open_overlay(Overlay::Hooks);
-                cx.notify();
-            });
-        });
-        draw(window);
-        let at = window
-            .debug_bounds("hook-source-source-00")
-            .expect("first hook row renders")
-            .center();
-        assert_scrolls_past_cap(window, at, "hook-source-source-00", "hook-source-source-29");
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[gpui::test]
-    fn mention_suggestions_scroll_past_their_cap(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        let project = probe_dir("mentions");
-        for index in 0..30 {
-            std::fs::write(project.join(format!("mention-{index:02}.txt")), "probe").unwrap();
-        }
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                let mut snapshot = (*this.snapshot).clone();
-                snapshot.project.root = Some(project.clone());
-                this.set_snapshot_for_capture(Arc::new(snapshot), cx);
-                this.prompt
-                    .update(cx, |prompt, cx| prompt.focus(window, cx));
-            });
-        });
-        window.simulate_input("@mention");
-        draw(window);
-        let at = window
-            .debug_bounds("prompt-bar-suggestion-0")
-            .expect("first mention row renders")
-            .center();
-        window.simulate_event(gpui::ScrollWheelEvent {
-            position: at,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2000.))),
-            ..Default::default()
-        });
-        draw(window);
-        assert!(
-            window.debug_bounds("prompt-bar-suggestion-0").is_none(),
-            "row scrolling must window out suggestions above the viewport"
-        );
-        assert!(
-            window.debug_bounds("prompt-bar-suggestion-29").is_some(),
-            "the last mention must remain reachable after row scrolling"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-        let _ = std::fs::remove_dir_all(project);
-    }
-
-    #[gpui::test]
-    fn informational_toasts_hide_after_three_seconds(cx: &mut TestAppContext) {
-        let (root, window, shutdown, data_dir) = probe_root(cx);
-        window.update(|window, cx| {
-            root.update(cx, |this, cx| {
-                this.show_toast(
-                    Toast {
-                        title: "Settings".into(),
-                        body: "Updated".into(),
-                    },
-                    true,
-                    cx,
-                );
-            });
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            window.debug_bounds("desktop-toast").is_some(),
-            "the notification starts visible"
-        );
-
-        window
-            .cx
-            .background_executor
-            .advance_clock(std::time::Duration::from_secs(4));
-        window.run_until_parked();
-        draw(window);
-
-        assert!(
-            window.debug_bounds("desktop-toast").is_none(),
-            "informational notifications dismiss themselves after three seconds"
-        );
-        shutdown.shutdown_blocking().unwrap();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-}
+mod tests;

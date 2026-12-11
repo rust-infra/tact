@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use tact_desktop_core::AccountView;
 
 use crate::i18n::{self, TextKey};
@@ -36,15 +34,10 @@ pub fn balance_markdown(
     }
 }
 
-pub fn currency_symbol(account: &AccountView) -> Option<Arc<str>> {
-    match account {
-        AccountView::Balance { currency, .. } => Some(currency.clone()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use gpui::TestAppContext;
 
     use super::*;

@@ -1,4 +1,4 @@
-use tact_desktop_core::{QueuedPromptView, Submission};
+use tact_desktop_core::Submission;
 
 pub fn submission(text: impl Into<String>) -> Option<Submission> {
     let text = text.into();
@@ -9,12 +9,4 @@ pub fn submission(text: impl Into<String>) -> Option<Submission> {
         model: None,
         permission_mode: None,
     })
-}
-
-pub fn queue_summary(queue: &[QueuedPromptView]) -> String {
-    match queue.len() {
-        0 => "No queued prompts".into(),
-        1 => "1 queued prompt".into(),
-        count => format!("{count} queued prompts"),
-    }
 }

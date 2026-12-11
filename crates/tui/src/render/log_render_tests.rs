@@ -167,7 +167,7 @@ fn a_press_moves_one_line_inside_a_tall_table() {
 
     // Fixture: the table must be taller than the viewport, or it is a short
     // row and this test would be about the wrong branch.
-    let total = *app.log_scroll.visual_start.last().expect("cache built");
+    let total = *app.log_scroll.visual_starts().last().expect("cache built");
     let viewport = app.log_scroll.height as usize;
     assert!(
         total > viewport,
@@ -237,7 +237,7 @@ fn a_press_moves_one_line_through_wrapped_rows_both_ways() {
     let rendered = render_log_panel_text(&mut app, width, height);
 
     // Fixture: a row is several visual lines, or this test is about nothing.
-    let total = *app.log_scroll.visual_start.last().expect("cache built");
+    let total = *app.log_scroll.visual_starts().last().expect("cache built");
     assert!(
         total > 2 * app.log_scroll.height as usize,
         "fixture: the log must overflow the viewport, got {total} lines"
@@ -507,7 +507,7 @@ fn log_full_width_nested_line_wraps_before_indentation_clip() {
         text.contains("yz"),
         "right edge must not lose characters: {text}"
     );
-    assert_eq!(app.log_scroll.visual_cache.len(), 2);
+    assert_eq!(app.log_scroll.visual_lines().len(), 2);
 }
 #[test]
 fn log_narrow_width_wraps_long_paragraph() {
@@ -515,10 +515,10 @@ fn log_narrow_width_wraps_long_paragraph() {
     app.add_system_message("word ".repeat(40));
 
     render_log_panel_text(&mut app, 100, 20);
-    let wide_lines = app.log_scroll.visual_cache.len();
+    let wide_lines = app.log_scroll.visual_lines().len();
 
     render_log_panel_text(&mut app, 28, 20);
-    let narrow_lines = app.log_scroll.visual_cache.len();
+    let narrow_lines = app.log_scroll.visual_lines().len();
 
     assert!(
         narrow_lines > wide_lines,
@@ -566,13 +566,13 @@ fn log_visual_cache_rebuilds_on_width_change() {
     app.add_system_message("wrap me ".repeat(30));
 
     render_log_panel_text(&mut app, 90, 16);
-    let wide_cache_len = app.log_scroll.visual_cache.len();
-    assert_eq!(app.log_scroll.visual_cache_width, 88); // area.width - 2 borders
+    let wide_cache_len = app.log_scroll.visual_lines().len();
+    assert_eq!(app.log_scroll.visual_cache_key().unwrap().width, 88); // area.width - 2 borders
 
     render_log_panel_text(&mut app, 34, 16);
-    assert_eq!(app.log_scroll.visual_cache_width, 32);
+    assert_eq!(app.log_scroll.visual_cache_key().unwrap().width, 32);
     assert!(
-        app.log_scroll.visual_cache.len() > wide_cache_len,
+        app.log_scroll.visual_lines().len() > wide_cache_len,
         "width shrink should rebuild wrap cache with more visual lines"
     );
 }
@@ -632,16 +632,20 @@ fn log_visual_cache_rebuilds_on_theme_change() {
     let mut app = make_app();
     app.add_system_message("theme cache probe".into());
     render_log_panel_text(&mut app, 80, 16);
-    let before = app.log_scroll.visual_cache_theme;
+    let before = app.log_scroll.visual_cache_key().unwrap().theme;
 
     app.toggle_theme();
     render_log_panel_text(&mut app, 80, 16);
 
     assert_ne!(
-        before, app.log_scroll.visual_cache_theme,
+        before,
+        app.log_scroll.visual_cache_key().unwrap().theme,
         "theme toggle should invalidate visual cache theme tag"
     );
-    assert_eq!(app.log_scroll.visual_cache_theme, app.theme.name);
+    assert_eq!(
+        app.log_scroll.visual_cache_key().unwrap().theme,
+        app.theme.name
+    );
 }
 
 #[test]
@@ -652,23 +656,19 @@ fn log_tool_card_renders_when_scrolled_into_placeholder_rows() {
     let block = app.tools().blocks.last().expect("tool block");
     let summary_logical = app
         .log_scroll
-        .phys_to_logical_cache
-        .get(block.phys_idx)
-        .and_then(|v| *v)
+        .logical_index_for_phys(block.phys_idx)
         .expect("summary row should map to logical index");
     let placeholder_phys = block.phys_idx + 1;
     let placeholder_logical = app
         .log_scroll
-        .phys_to_logical_cache
-        .get(placeholder_phys)
-        .and_then(|v| *v)
+        .logical_index_for_phys(placeholder_phys)
         .expect("placeholder row should map to logical index");
     assert!(
         placeholder_logical > summary_logical,
         "placeholder row should be below summary row"
     );
 
-    app.log_scroll.visual_top = app.log_scroll.visual_start_cache[placeholder_logical];
+    app.log_scroll.visual_top = app.log_scroll.visual_starts()[placeholder_logical];
     let mid = render_log_panel_text(&mut app, 100, 14);
     assert!(
         mid.contains("audit the repo"),
@@ -751,10 +751,6 @@ fn completed_command_renders_header_rows_only() {
     let block = app.tools().blocks.last().expect("tool block");
     assert_eq!(block.output.visual_rows(false), TOOL_HEADER_ROWS);
     assert!(block.output.layout.detail_collapsed);
-    let hint_cols = block
-        .output
-        .collapsed_action_cols(&app.msgs())
-        .expect("hint");
 
     let text = render_log_panel_text(&mut app, 100, 14);
     assert!(
@@ -795,20 +791,24 @@ fn completed_command_renders_header_rows_only() {
         .windows(needle_cells.len())
         .position(|w| w == needle_cells.as_slice())
         .expect("the hint is drawn");
+    let expected_x = content_x as usize + glyph_start;
+    let hit = app
+        .mouse
+        .open_action_at(expected_x as u16, meta_row)
+        .expect("the rendered open button must publish a hit");
+    let hit_rect = hit.rect;
+    assert_eq!(hit_rect.x as usize, expected_x);
+    assert_eq!(hit_rect.y, meta_row);
     assert_eq!(
-        glyph_start, hint_cols.start as usize,
-        "the hit range must start on the first glyph of {needle:?}"
-    );
-    assert_eq!(
-        hint_cols.end as usize,
-        glyph_start + unicode_width::UnicodeWidthStr::width(needle),
-        "the hit range must end on the last glyph of {needle:?}"
+        hit_rect.width as usize,
+        unicode_width::UnicodeWidthStr::width(needle),
+        "the hit range must cover exactly the button glyphs"
     );
 
     // The button patches its own `bg` onto the row, so pin the row's surface
     // over the columns it covers: no cell may keep another surface's colour.
     let surface_bg = app.theme.bg;
-    for x in content_x..hint_cols.end {
+    for x in hit_rect.x..hit_rect.right() {
         assert_eq!(
             buf[(x, meta_row)].bg,
             surface_bg,
@@ -924,8 +924,11 @@ fn log_scroll_from_code_card_to_plain_text_restores_theme_background() {
         .draw(|frame| render_log_panel(frame, frame.area(), &mut app))
         .expect("first code-card frame");
 
-    let plain_logical = app.log_scroll.phys_to_logical_cache[3].expect("plain row logical index");
-    app.log_scroll.visual_top = app.log_scroll.visual_start_cache[plain_logical];
+    let plain_logical = app
+        .log_scroll
+        .logical_index_for_phys(3)
+        .expect("plain row logical index");
+    app.log_scroll.visual_top = app.log_scroll.visual_starts()[plain_logical];
     terminal
         .draw(|frame| render_log_panel(frame, frame.area(), &mut app))
         .expect("second plain-text frame");
@@ -1010,7 +1013,7 @@ fn heading_rows_carry_no_highlight_band() {
 }
 
 #[test]
-fn subagent_cancel_button_rect_matches_the_drawn_glyphs() {
+fn subagent_cancel_hit_matches_the_drawn_glyphs() {
     let mut app = make_app();
     app.handle_agent_update(AgentUpdate::StepAdded(PlanStep::new(
         "audit the repo",
@@ -1047,9 +1050,11 @@ fn subagent_cancel_button_rect_matches_the_drawn_glyphs() {
     let buffer = terminal.backend().buffer();
     let (col, row) =
         buffer_cell_of(buffer, "[Cancel]").expect("the live card must draw a [Cancel] button");
-    let areas = &app.mouse.subagent_cancel_btn_areas;
+    let areas = app.mouse.cancel_buttons();
     assert_eq!(areas.len(), 1, "exactly one live subagent card");
-    let (child_id, rect) = &areas[0];
+    let button = &areas[0];
+    let child_id = &button.child_id;
+    let rect = &button.rect;
     assert_eq!(child_id, "child-123");
     assert_eq!(rect.y, row, "hit row must be the drawn row");
     assert_eq!(rect.x, col, "hit area must start at the drawn glyphs");
@@ -1118,10 +1123,10 @@ fn a_long_subagent_title_cannot_overwrite_the_cancel_button() {
     let buffer = terminal.backend().buffer();
     let (col, row) =
         buffer_cell_of(buffer, "[Cancel]").expect("a long title must not overwrite the button");
-    let areas = &app.mouse.subagent_cancel_btn_areas;
+    let areas = app.mouse.cancel_buttons();
     assert_eq!(areas.len(), 1);
     assert_eq!(
-        (areas[0].1.x, areas[0].1.y),
+        (areas[0].rect.x, areas[0].rect.y),
         (col, row),
         "the hit rect must still be the drawn glyphs"
     );
@@ -1455,7 +1460,7 @@ fn a_subagent_card_is_openable_in_every_shape_it_can_take() {
     fn open_targets(app: &mut App) -> Vec<OpenTarget> {
         let _ = render_log_panel_text(app, 100, 24);
         app.mouse
-            .open_actions
+            .open_actions()
             .iter()
             .map(|action| action.target.clone())
             .filter(|target| matches!(target, OpenTarget::Subagent { .. }))
@@ -1644,9 +1649,9 @@ fn a_live_subagent_cards_cancel_button_is_not_covered_by_the_open_hint() {
             let row_text = text.lines().nth(2).expect("the meta row").to_string();
             let cancel = app
                 .mouse
-                .subagent_cancel_btn_areas
+                .cancel_buttons()
                 .first()
-                .map(|(_, rect)| *rect)
+                .map(|button| button.rect)
                 .unwrap_or_else(|| panic!("width {width}: the live card draws [Cancel]"));
             // The drawn glyphs, one entry per screen column.
             let cells: Vec<char> = row_text.chars().collect();
@@ -1658,7 +1663,7 @@ fn a_live_subagent_cards_cancel_button_is_not_covered_by_the_open_hint() {
                 "the cancel rect must be the glyphs it claims to be, row: {row_text:?}"
             );
 
-            for action in &app.mouse.open_actions {
+            for action in app.mouse.open_actions() {
                 assert!(
                     !action.rect.intersects(cancel),
                     "width {width}, permission {permission:?}: {:?} covers [Cancel], row: {row_text:?}",
@@ -1739,7 +1744,7 @@ fn a_footer_visible_in_a_short_viewport_is_clickable() {
         // The drawn footer must have a rect, and that rect must be on it.
         let rect = app
             .mouse
-            .open_actions
+            .open_actions()
             .iter()
             .map(|action| action.rect)
             .find(|rect| rect.y == row)

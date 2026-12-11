@@ -236,13 +236,12 @@ pub fn render_log_panel_pure(
 
     let visual_scroll = ctx.log_scroll.visual_top;
     let visible_height = ctx.log_scroll.height as usize;
-    let total_logical =
-        ctx.log_scroll.visible_indices.len() + usize::from(!ctx.stream.buffer.is_empty());
-    let total_visual = *ctx.log_scroll.visual_start_cache.last().unwrap_or(&0);
+    let total_logical = ctx.log_scroll.visible_len() + usize::from(!ctx.stream.buffer.is_empty());
+    let total_visual = *ctx.log_scroll.visual_starts().last().unwrap_or(&0);
     let end_visual = (visual_scroll + visible_height).min(total_visual);
 
     // Reverse-map visual viewport bounds back to logical row range for cell building.
-    let vs_cache = &ctx.log_scroll.visual_start_cache;
+    let vs_cache = ctx.log_scroll.visual_starts();
     let logical_start = vs_cache
         .binary_search(&visual_scroll)
         .unwrap_or_else(|i| i.saturating_sub(1));
@@ -284,7 +283,7 @@ pub fn render_log_panel_pure(
             continue;
         }
 
-        let phys_idx = ctx.log_scroll.visible_indices.get(logical_i).copied();
+        let phys_idx = ctx.log_scroll.visible_index(logical_i);
 
         // A region headed by a **narration** row has no card to hang a control
         // on, and its head row is plain prose — so this is the one head that
@@ -301,12 +300,7 @@ pub fn render_log_panel_pure(
         });
         if narration_head
             && let Some(phys) = phys_idx
-            && let Some(region_id) = ctx.tools.expanded_region_head_at(
-                ctx.thinking,
-                ctx.commentary_runs,
-                |phys: usize| ctx.turn_boundary_rows.contains(&phys),
-                phys,
-            )
+            && let Some(region_id) = ctx.projection.expanded_region_head_at(phys)
         {
             // `cell_slice` owns the viewport arithmetic: the visual start is a
             // whole-log line, and this row's screen position is that line less
@@ -317,11 +311,11 @@ pub fn render_log_panel_pure(
                 let indent = phys_idx.map_or(0, |p| log_indent_at(ctx.log, p));
                 let x = area.x + crate::render::util::fold_glyph_x(indent);
                 open_actions.push(OpenAction::new(
-                    OpenTarget::activity_region(region_id.clone()),
+                    OpenTarget::activity_region(region_id),
                     Rect::new(x, area.y, crate::render::util::FOLD_GUTTER_COLS, 1),
                 ));
             }
-            narration_fold = Some(region_id);
+            narration_fold = Some(region_id.to_string());
         }
 
         // Compute the byte-range selection for this logical row, if any.
@@ -380,16 +374,13 @@ pub fn render_log_panel_pure(
         // Checked before the tool run because a region that starts with a
         // thinking card owns that row; a tool-only run never starts at a card.
         if let Some(phys) = phys_idx
-            && let Some(cell) = {
-                ctx.tools.region_fold_summary(
-                    ctx.thinking,
-                    ctx.commentary_runs,
-                    phys,
-                    |phys: usize| ctx.turn_boundary_rows.contains(&phys),
-                    ctx.theme,
-                    &ctx.messages,
-                )
-            }
+            && let Some(cell) = ctx.projection.folded_region_cell_at(
+                phys,
+                ctx.thinking,
+                ctx.tools,
+                ctx.theme,
+                &ctx.messages,
+            )
         {
             let identity = cell.identity().to_string();
             if let Some((cell_area, _skip)) = renderer.cell_slice(
@@ -411,12 +402,9 @@ pub fn render_log_panel_pure(
         // other rows are not in `visible_indices` at all, so they never reach
         // this loop.
         if let Some(phys) = phys_idx
-            && let Some(cell) = ctx.tools.fold_summary(
-                phys,
-                |run_phys| ctx.runs_covered_by_region.contains(&run_phys),
-                ctx.theme,
-                &ctx.messages,
-            )
+            && let Some(cell) =
+                ctx.projection
+                    .folded_run_cell_at(phys, ctx.tools, ctx.theme, &ctx.messages)
         {
             let identity = cell.identity().to_string();
             if let Some((cell_area, _skip)) = renderer.cell_slice(
@@ -464,13 +452,8 @@ pub fn render_log_panel_pure(
                 // region can only ever be opened. Asked here, where the cell is
                 // built, because only the log knows the region's extent.
                 let is_region_head = ctx
-                    .tools
-                    .expanded_region_head_at(
-                        ctx.thinking,
-                        ctx.commentary_runs,
-                        |phys: usize| ctx.turn_boundary_rows.contains(&phys),
-                        thinking_phys,
-                    )
+                    .projection
+                    .expanded_region_head_at(thinking_phys)
                     .is_some();
                 let cell = cell.map(|cell| cell.with_region_head(is_region_head));
                 if let Some(cell) = cell {
@@ -479,12 +462,8 @@ pub fn render_log_panel_pure(
                     // rows are not a click target, these glyphs are.
                     if let Some((cell_area, skip_lines)) =
                         renderer.cell_slice(vis_start, cell.height(inner.width) as usize, inner)
-                        && let Some(region_id) = ctx.tools.expanded_region_head_at(
-                            ctx.thinking,
-                            ctx.commentary_runs,
-                            |phys: usize| ctx.turn_boundary_rows.contains(&phys),
-                            thinking_phys,
-                        )
+                        && let Some(region_id) =
+                            ctx.projection.expanded_region_head_at(thinking_phys)
                         && let Some(rect) = cell.region_toggle_rect(cell_area, skip_lines)
                     {
                         open_actions.push(OpenAction::new(
@@ -534,19 +513,13 @@ pub fn render_log_panel_pure(
                     phys >= active.phys_idx
                         && phys <= active.phys_idx + active.output.message_placeholder_rows()
                 })
-                .map(|active| {
-                    (
-                        active.phys_idx,
-                        active.output.clone(),
-                        Some(active.started_at),
-                    )
-                })
+                .map(|active| (active.phys_idx, &active.output, Some(active.started_at)))
                 .or_else(|| {
                     ctx.tools.blocks.iter().find_map(|b| {
                         if phys >= b.phys_idx
                             && phys <= b.phys_idx + b.output.message_placeholder_rows()
                         {
-                            Some((b.phys_idx, b.output.clone(), None))
+                            Some((b.phys_idx, &b.output, None))
                         } else {
                             None
                         }
@@ -572,7 +545,7 @@ pub fn render_log_panel_pure(
                     .iter()
                     .find(|active| active.phys_idx == phys_idx)
                     .and_then(|active| active.subagent_child_id.clone());
-                let card_cell = ToolCell::from_output(
+                let card_cell = ToolCell::from_borrowed(
                     output,
                     started_at,
                     spinner,
@@ -589,49 +562,34 @@ pub fn render_log_panel_pure(
                 )
                 .with_subagent_cancel(cancel_child_id.is_some())
                 .with_run_expanded_head(
-                    ctx.tools.expanded_run_head_at(phys_idx).is_some()
-                        || ctx
-                            .tools
-                            .expanded_region_head_at(
-                                ctx.thinking,
-                                ctx.commentary_runs,
-                                |phys: usize| ctx.turn_boundary_rows.contains(&phys),
-                                phys_idx,
-                            )
-                            .is_some(),
+                    ctx.projection.expanded_run_head_at(phys_idx).is_some()
+                        || ctx.projection.expanded_region_head_at(phys_idx).is_some(),
                 );
                 if let Some((cell_area, skip_lines)) =
                     renderer.cell_slice(vis_start, card_cell.height(inner.width) as usize, inner)
                 {
-                    // An expanded run's fold control is the first member's
-                    // title row: that is the row the summary occupied while the
-                    // run was folded, so the same place on screen folds and
-                    // unfolds. Registered only when the title row is actually
-                    // drawn — a clipped head has no control to hit.
-                    // An expanded fold's control is its first member's title
-                    // row: that is where the summary sat, so the same place on
-                    // screen folds and unfolds. A mixed region wins when both
-                    // start here, matching `first_fold_in_view`.
-                    if let Some(region_id) = ctx.tools.expanded_region_head_at(
-                        ctx.thinking,
-                        ctx.commentary_runs,
-                        |phys: usize| ctx.turn_boundary_rows.contains(&phys),
-                        phys_idx,
-                    ) && let Some(rect) = card_cell.run_toggle_rect(cell_area, skip_lines)
+                    // Every clickable part of the card, measured off the slice
+                    // that is about to be painted. One pass, so the rects and
+                    // the glyphs cannot disagree.
+                    let hits = card_cell.hits(cell_area, skip_lines);
+                    // An expanded fold's control is its first member's title row:
+                    // that is where the summary sat, so the same place on screen
+                    // folds and unfolds. A mixed region wins when both start
+                    // here, matching `first_fold_in_view`.
+                    if let Some(region_id) = ctx.projection.expanded_region_head_at(phys_idx)
+                        && let Some(rect) = hits.run_toggle
                     {
                         open_actions.push(OpenAction::new(
                             OpenTarget::activity_region(region_id),
                             rect,
                         ));
-                    } else if let Some(run_id) = ctx.tools.expanded_run_head_at(phys_idx)
-                        && let Some(rect) = card_cell.run_toggle_rect(cell_area, skip_lines)
+                    } else if let Some(run_id) = ctx.projection.expanded_run_head_at(phys_idx)
+                        && let Some(rect) = hits.run_toggle
                     {
                         open_actions.push(OpenAction::new(OpenTarget::tool_run(run_id), rect));
                     }
                     if let Some(tool_id) = tool_id_for_phys(ctx, phys_idx) {
-                        if let Some(tool_rect) =
-                            card_cell.collapsed_open_button_rect(cell_area, skip_lines)
-                        {
+                        if let Some(tool_rect) = hits.collapsed_open {
                             // A collapsed subagent card has no footer of its
                             // own, so this meta-row `[Open]` is the only thing
                             // a reader can click. It has to open the transcript,
@@ -645,9 +603,7 @@ pub fn render_log_panel_pure(
                             };
                             open_actions.push(OpenAction::new(target, tool_rect));
                         }
-                        if let Some(rect) =
-                            card_cell.subagent_open_button_rect(cell_area, skip_lines)
-                        {
+                        if let Some(rect) = hits.subagent_open {
                             open_actions.push(OpenAction::new(OpenTarget::subagent(tool_id), rect));
                         }
                     }
@@ -655,8 +611,7 @@ pub fn render_log_panel_pure(
                     // has to be measured off the same clipped slice that will
                     // be painted — the host no longer overlays it afterwards.
                     if let Some(child_id) = &cancel_child_id
-                        && let Some(rect) =
-                            card_cell.subagent_cancel_button_rect(cell_area, skip_lines)
+                        && let Some(rect) = hits.cancel
                     {
                         cancel_buttons.push(SubagentCancelButton {
                             child_id: child_id.clone(),
@@ -715,7 +670,7 @@ pub fn render_log_panel_pure(
 
         // Normal row: build TextCell
         let cached_lines: Vec<Line<'static>> =
-            ctx.log_scroll.visual_cache[cache_start..cache_end].to_vec();
+            ctx.log_scroll.visual_lines()[cache_start..cache_end].to_vec();
         let raw_text = phys_idx
             .map(|p| ctx.log.items[p].raw.clone())
             .unwrap_or_default();
@@ -874,15 +829,10 @@ fn render_loading_spinner(
 ) {
     let Some(idx) = ctx.loading_idx else { return };
     // Find logical row for this physical index
-    let Some(logical_row) = ctx
-        .log_scroll
-        .phys_to_logical_cache
-        .get(idx)
-        .and_then(|&v| v)
-    else {
+    let Some(logical_row) = ctx.log_scroll.logical_index_for_phys(idx) else {
         return;
     };
-    let vs_cache = &ctx.log_scroll.visual_start_cache;
+    let vs_cache = ctx.log_scroll.visual_starts();
     if logical_row >= vs_cache.len().saturating_sub(1) {
         return;
     }

@@ -2,9 +2,7 @@
 
 pub mod acp_bridge;
 #[cfg(feature = "acp-host")]
-pub mod acp_host;
-#[cfg(feature = "acp-host")]
-pub mod acp_inprocess;
+pub mod acp_client;
 mod command_router;
 mod commands;
 mod config;
@@ -14,11 +12,15 @@ mod error;
 pub mod gates;
 mod intent;
 mod project;
+mod reader;
 mod runtime;
 mod session;
 mod session_lock;
+mod session_machine;
+mod session_residence;
 mod snapshot;
 mod state;
+mod text;
 pub mod trajectory;
 pub mod transcript;
 
@@ -35,11 +37,12 @@ pub use config::{
     Appearance, DesktopConfig, DesktopTheme, HostLaunchOptions, InitialSession, PermissionModeView,
     ReducedMotion, app_support_dir, micro_compact_flag,
 };
-pub use controller::{DesktopController, DesktopEvents, help_reader, tact_ui_binary_path};
+pub use controller::{DesktopController, DesktopEvents, tact_ui_binary_path};
 pub use effect::{DesktopEffect, DesktopEvent};
 pub use error::{DesktopClosed, DesktopShutdownError, DesktopStartError, FailureKind, FailureView};
 pub use intent::{DesktopIntent, GateResponse, ReaderRef, ReaderRequest, SettingValue, Submission};
 pub use project::{ProjectId, ProjectRecord, ProjectRegistry};
+pub use reader::help_reader;
 pub use session::{SessionCatalog, SessionSummaryView};
 pub use session_lock::{exit_listener_install_count, install_exit_listener};
 pub use snapshot::{
@@ -48,7 +51,7 @@ pub use snapshot::{
     RuntimeView, SectionMask, SessionId, SessionListState, SessionPhase, SessionView, SettingsView,
     StateCommit,
 };
-pub use state::DesktopState;
+pub use state::{DesktopState, SessionUiState};
 /// The thought control's tiers for `model`, read from the installed config.
 ///
 /// Re-exported here so the GPUI shell does not take a dependency on `tact`
@@ -64,9 +67,9 @@ pub use tact_catalog::{CatalogLocale, CommandCatalog, CommandId, LocalizedText};
 pub use tact_host::{DEFAULT_THINKING_BUDGETS, ThoughtKind, ThoughtTiers};
 pub use tact_protocol::{
     BackgroundTaskStatusSnapshot, GoalCriterionStatusSnapshot, GoalPhaseSnapshot,
-    GoalStatusSnapshot, HookItemSnapshot, HookSnapshot, McpServerStatusSnapshot,
-    SubagentStatusSnapshot, SurfaceSnapshot, TRY_AGAIN_PROMPT, TaskStatusSnapshot,
-    UiRequestPurpose,
+    GoalStatusSnapshot, HookItemSnapshot, HookSnapshot, McpPromptSnapshot, McpServerSnapshot,
+    McpServerStatusSnapshot, SubagentStatusSnapshot, SurfaceSnapshot, TRY_AGAIN_PROMPT,
+    TaskStatusSnapshot, UiRequestPurpose,
 };
 pub use trajectory::{
     TrajectoryKind, TrajectoryLane, TrajectoryRecord, TrajectoryRecordId, TrajectorySpan,

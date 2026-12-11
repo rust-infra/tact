@@ -12,7 +12,7 @@ use tact_protocol::{AgentUpdate, StepResult, StepStatus, ToolPresentationInfo};
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::test_harness::{make_app, render_app_text};
-use crate::widgets::state::InputMode as TuiInputMode;
+use crate::widgets::state::{InputMode as TuiInputMode, MainSurface};
 
 fn queued(tool_id: &str, name: &str, args: &str) -> AgentUpdate {
     AgentUpdate::StepQueued {
@@ -96,11 +96,11 @@ fn app_with_a_run() -> crate::widgets::state::App {
 fn the_slash_command_opens_the_page_and_takes_the_keyboard() {
     let mut app = make_app();
     app.begin_trajectory_turn("go");
-    assert!(!app.show_trajectory);
+    assert!(!app.on_trajectory_page());
 
     app.open_trajectory_page();
 
-    assert!(app.show_trajectory, "the page is up");
+    assert!(app.on_trajectory_page(), "the page is up");
     assert_eq!(
         app.input_mode,
         TuiInputMode::Normal,
@@ -111,16 +111,17 @@ fn the_slash_command_opens_the_page_and_takes_the_keyboard() {
 #[test]
 fn opening_one_page_closes_the_others() {
     let mut app = make_app();
-    app.show_help = true;
-    app.show_history = true;
-    app.show_subagent_view = true;
+    // A single value cannot hold two surfaces: this is the bug the old four
+    // booleans allowed (and one opener actually left set).
+    app.set_main_surface(MainSurface::Help);
+    assert!(app.on_help());
 
     app.open_trajectory_page();
 
-    assert!(app.show_trajectory);
-    assert!(!app.show_help, "two pages cannot both claim the main area");
-    assert!(!app.show_history);
-    assert!(!app.show_subagent_view);
+    assert!(app.on_trajectory_page());
+    assert!(!app.on_help(), "two pages cannot both claim the main area");
+    assert!(!app.on_history());
+    assert!(!app.on_subagent_view());
 }
 
 #[test]
@@ -135,7 +136,7 @@ fn closing_returns_insert_mode_and_clears_the_hit_area() {
 
     app.close_trajectory_page();
 
-    assert!(!app.show_trajectory);
+    assert!(!app.on_trajectory_page());
     assert_eq!(
         app.input_mode,
         TuiInputMode::Insert,
@@ -257,7 +258,7 @@ fn escape_closes_the_page_when_there_is_no_filter() {
 
     press(&mut app, crossterm::event::KeyCode::Esc);
 
-    assert!(!app.show_trajectory, "esc is the way back");
+    assert!(!app.on_trajectory_page(), "esc is the way back");
 }
 
 #[test]
@@ -267,7 +268,7 @@ fn q_closes_the_page() {
 
     press(&mut app, crossterm::event::KeyCode::Char('q'));
 
-    assert!(!app.show_trajectory);
+    assert!(!app.on_trajectory_page());
 }
 
 #[test]
@@ -305,11 +306,11 @@ fn escape_clears_the_filter_before_leaving_the_page() {
 
     press(&mut app, crossterm::event::KeyCode::Esc);
 
-    assert!(app.show_trajectory, "the page stays up");
+    assert!(app.on_trajectory_page(), "the page stays up");
     assert!(app.trajectory_page.filter.is_empty(), "the filter cleared");
 
     press(&mut app, crossterm::event::KeyCode::Esc);
-    assert!(!app.show_trajectory, "a second esc leaves");
+    assert!(!app.on_trajectory_page(), "a second esc leaves");
 }
 
 #[test]
@@ -411,17 +412,17 @@ fn a_closed_page_does_not_steal_keys_from_the_log() {
 }
 
 #[test]
-fn every_page_flag_resolves_to_exactly_one_surface() {
+fn only_the_selected_surface_paints_the_main_area() {
     let mut app = make_app();
     app.open_trajectory_page();
     let text = render_app_text(&mut app, 80, 24);
     assert!(text.contains("Trajectory"), "trajectory wins:\n{text}");
 
-    app.show_help = true;
+    app.set_main_surface(MainSurface::Help);
     let text = render_app_text(&mut app, 80, 24);
     assert!(
         !text.contains("Trajectory"),
-        "help resolves before the trajectory branch, so only one paints:\n{text}"
+        "switching surfaces replaces the page, so only one paints:\n{text}"
     );
 }
 
@@ -640,7 +641,10 @@ fn the_wheel_over_the_page_never_scrolls_the_log() {
         app.log_scroll.visual_top, before,
         "the log underneath must not move (it had {scrolled} rows above it)"
     );
-    assert!(app.show_trajectory, "the wheel does not close the page");
+    assert!(
+        app.on_trajectory_page(),
+        "the wheel does not close the page"
+    );
 }
 
 /// The page outranks a stale Log rect.

@@ -1,6 +1,12 @@
 #![allow(clippy::result_large_err)]
 
 use super::*;
+use crate::compact::approx_text_tokens;
+use crate::runtime::compaction_adapter::{
+    COMPACT_SUMMARY_INSTRUCTIONS, compact_effort_reserve_tokens, compact_summary_effort,
+    compact_summary_envelope_ceiling, compact_summary_server_default_effort,
+    effort_after_provider_fold, next_compaction_reserve,
+};
 
 #[tokio::test]
 async fn command_compaction_uses_kernel_owned_replacement_and_events() {
@@ -20,10 +26,10 @@ async fn command_compaction_uses_kernel_owned_replacement_and_events() {
         AgentSystemPrompt::Static("test".into()),
     )
     .with_ui_channel(tx);
-    agent.runtime.context = vec![
+    agent.replace_context_for_test(vec![
         Message::new_text(Role::User, "task"),
         Message::new_text(Role::Assistant, "result"),
-    ];
+    ]);
 
     agent
         .compact_history_with_trigger(CompactTrigger::Command, None)
@@ -38,12 +44,11 @@ async fn command_compaction_uses_kernel_owned_replacement_and_events() {
     assert!(agent.runtime.session_start_hooks_pending);
     assert!(
         agent
-            .runtime
-            .context
+            .context()
             .iter()
             .any(|message| message.kind == MessageKind::Summary),
         "{:?}",
-        agent.runtime.context
+        agent.context()
     );
     let mut updates = Vec::new();
     while let Ok(update) = rx.try_recv() {
@@ -378,7 +383,7 @@ fn a_filling_window_steers_the_prompt_at_subagents() {
     let mut full = chat_completions_test_agent("advisory_full");
     full.system_prompt = AgentSystemPrompt::Dynamic;
     full.agent_settings.model_context_window = 200_000;
-    full.runtime.last_token_total = 130_000;
+    full.runtime.state.last_token_total = Some(130_000);
     let prompt = full.build_system_prompt().unwrap();
     assert!(prompt.contains("spawn_subagent"), "{prompt}");
     assert!(prompt.contains("60% full"), "{prompt}");
@@ -400,11 +405,14 @@ fn a_full_window_stays_quiet_when_subagents_are_not_offered() {
     let mut agent = chat_completions_test_agent("advisory_no_subagent");
     agent.system_prompt = AgentSystemPrompt::Dynamic;
     agent.agent_settings.model_context_window = 200_000;
-    agent.runtime.last_token_total = 130_000;
+    agent.runtime.state.last_token_total = Some(130_000);
     // The premise of the test: a full window would otherwise trigger.
     assert!(crate::compact::context_pressure_advisory(130_000, 200_000));
     assert!(
-        agent.has_tool("spawn_subagent"),
+        agent
+            .all_tool_specs()
+            .iter()
+            .any(|s| s.name == "spawn_subagent"),
         "fixture must start with it"
     );
 
@@ -413,7 +421,12 @@ fn a_full_window_stays_quiet_when_subagents_are_not_offered() {
     agent
         .cached_tool_specs
         .retain(|spec| spec.name != "spawn_subagent");
-    assert!(!agent.has_tool("spawn_subagent"));
+    assert!(
+        !agent
+            .all_tool_specs()
+            .iter()
+            .any(|s| s.name == "spawn_subagent")
+    );
 
     let prompt = agent.build_system_prompt().unwrap();
     assert!(!prompt.contains("spawn_subagent"), "{prompt}");
@@ -468,14 +481,8 @@ async fn responses_compact_history_dispatches_to_native_endpoint() {
     let mut agent = responses_test_agent("responses_compact_native", &server.uri());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     agent = agent.with_ui_channel(tx);
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::Assistant, "second turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::Assistant, "second turn"));
 
     agent
         .compact_history(None)
@@ -488,8 +495,7 @@ async fn responses_compact_history_dispatches_to_native_endpoint() {
 
     // The runtime provider state carries the fixture compaction id and the
     // replacement baseline.
-    let Some(ProviderConversationState::OpenAiResponses(state)) = &agent.runtime.provider_state
-    else {
+    let Some(ProviderConversationState::OpenAiResponses(state)) = agent.provider_state() else {
         panic!("runtime provider state must be set after native compaction");
     };
     assert_eq!(state.compaction_id.as_deref(), Some("cmp_sanitized_01"));
@@ -537,7 +543,7 @@ async fn responses_compact_history_dispatches_to_native_endpoint() {
         "encrypted compaction content must never surface in Info updates, got: {updates:?}"
     );
     assert_eq!(
-        agent.runtime.context.len(),
+        agent.transcript().len(),
         2,
         "native compaction keeps the logical context unchanged"
     );
@@ -638,14 +644,8 @@ async fn deepseek_responses_compact_falls_back_to_local_summary() {
 
     let mut agent = responses_test_agent("deepseek_responses_local_compact", &server.uri())
         .with_provider_kind(tact_llm::ProviderKind::DeepSeek);
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::Assistant, "second turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::Assistant, "second turn"));
 
     agent
         .compact_history(None)
@@ -657,10 +657,10 @@ async fn deepseek_responses_compact_falls_back_to_local_summary() {
     // The old Responses baseline covers the pre-compact history and must
     // not survive the rebuild.
     assert!(
-        agent.runtime.provider_state.is_none(),
+        agent.provider_state().is_none(),
         "stale Responses baseline must be cleared after local compaction"
     );
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("compaction summary text"),
         "rebuilt context must contain the summary, got: {context_text}"
@@ -698,14 +698,8 @@ async fn local_compact_continues_truncated_summary() {
         AgentSystemPrompt::Static("You are a test agent.".to_string()),
     )
     .with_ui_channel(tx);
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::Assistant, "second turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::Assistant, "second turn"));
 
     agent
         .compact_history(None)
@@ -715,7 +709,7 @@ async fn local_compact_continues_truncated_summary() {
     // Both the truncated part and the continuation end up in the rebuilt
     // context (the continuation request carries the partial assistant
     // message, so both blocks are merged into the final summary).
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("summary part one"),
         "truncated summary part missing: {context_text}"
@@ -770,17 +764,14 @@ async fn local_compact_continues_through_multiple_truncations() {
             .unwrap(),
         AgentSystemPrompt::Static("You are a test agent.".to_string()),
     );
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
 
     agent
         .compact_history(None)
         .await
         .expect("compact must survive repeated truncations");
 
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("part one") && context_text.contains("part two"),
         "all truncated parts must be retained: {context_text}"
@@ -838,17 +829,14 @@ async fn local_compact_accepts_partial_summary_when_continuations_exhausted() {
             .unwrap(),
         AgentSystemPrompt::Static("You are a test agent.".to_string()),
     );
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
 
     agent
         .compact_history(None)
         .await
         .expect("exhausted continuations must not fail compaction");
 
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("partial one") && context_text.contains("partial two"),
         "partial summary must still be used: {context_text}"
@@ -1032,14 +1020,8 @@ async fn local_compact_inherits_session_effort() {
     agent.agent_settings.reasoning_effort = Some(tact_llm::OpenAiReasoningEffort::High);
     agent.agent_settings.thinking_budget = 4096;
     agent.agent_settings.model_context_window = 128_000;
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::Assistant, "second turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::Assistant, "second turn"));
 
     agent
         .compact_history(None)
@@ -1067,7 +1049,7 @@ async fn local_compact_inherits_session_effort() {
         "compact summary must not forward a Claude-style thinking budget"
     );
 
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("reasoning-aware summary"),
         "rebuilt context must contain the summary: {context_text}"
@@ -1149,10 +1131,7 @@ async fn local_compact_envelope_is_at_least_the_configured_output_budget() {
     // 10,000, which a reasoning-inside-`max_tokens` provider can spend
     // entirely on thinking. The configured output budget floors it.
     agent.agent_settings.max_tokens = 65_536;
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
 
     agent
         .compact_history(None)
@@ -1196,10 +1175,7 @@ async fn local_compact_folds_deepseek_effort_for_the_reserve() {
     agent.agent_settings.reasoning_effort = Some(tact_llm::OpenAiReasoningEffort::Medium);
     agent.agent_settings.model_context_window = 128_000;
     agent.agent_settings.max_tokens = 10_000;
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
 
     agent
         .compact_history(None)
@@ -1260,14 +1236,8 @@ async fn local_compact_keeps_server_default_reasoning_reserve() {
     agent.agent_settings.reasoning_effort = None;
     agent.agent_settings.model_context_window = 128_000;
     agent.agent_settings.max_tokens = 10_000;
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::Assistant, "second turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::Assistant, "second turn"));
 
     agent
         .compact_history(None)
@@ -1288,7 +1258,7 @@ async fn local_compact_keeps_server_default_reasoning_reserve() {
     assert_eq!(request.reasoning_effort, None);
     assert!(request.thinking.is_none());
 
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("deepseek summary"),
         "rebuilt context must contain the summary: {context_text}"
@@ -1331,14 +1301,8 @@ async fn local_compact_omits_thinking_for_anthropic() {
     agent.agent_settings.reasoning_effort = None;
     agent.agent_settings.thinking_budget = 8_000;
     agent.agent_settings.model_context_window = 128_000;
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::Assistant, "second turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::Assistant, "second turn"));
 
     agent
         .compact_history(None)
@@ -1364,7 +1328,7 @@ async fn local_compact_omits_thinking_for_anthropic() {
         "Anthropic must not receive a reasoning effort"
     );
 
-    let context_text = serde_json::to_string(&agent.runtime.context).unwrap_or_default();
+    let context_text = serde_json::to_string(&agent.context()).unwrap_or_default();
     assert!(
         context_text.contains("plain summary"),
         "rebuilt context must contain the summary: {context_text}"
@@ -1397,10 +1361,7 @@ async fn local_compact_bails_when_window_too_small_for_summary_prompt() {
     // must bail instead of silently over-reserving the window. (No
     // thinking budget is involved anymore — the compact call never thinks.)
     agent.agent_settings.model_context_window = 100;
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "first turn"));
+    agent.push_context_for_test(Message::new_text(Role::User, "first turn"));
 
     let err = agent
         .compact_history(None)
@@ -1501,8 +1462,9 @@ async fn responses_compact_surfaces_usage_persistence_failure() {
     agent = agent
         .with_ui_channel(tx)
         .with_session("session-1".to_string(), store);
-    agent.runtime.context = old_messages.clone();
-    agent.runtime.provider_state = Some(old_state.clone());
+    agent.replace_context_for_test(old_messages.clone());
+    let committed_before = agent.transcript().to_vec();
+    agent.set_provider_state_for_test(Some(old_state.clone()));
 
     let error = agent
         .compact_history(None)
@@ -1516,19 +1478,18 @@ async fn responses_compact_surfaces_usage_persistence_failure() {
     // Atomic correctness: usage persistence precedes the commit, so a
     // usage failure must leave the old runtime state fully intact.
     assert_eq!(
-        agent.runtime.provider_state.as_ref(),
+        agent.provider_state().as_ref(),
         Some(&old_state),
         "runtime provider state must remain the old committed state"
     );
     assert_eq!(
-        serde_json::to_value(&agent.runtime.context).unwrap(),
-        serde_json::to_value(&old_messages).unwrap(),
+        agent.transcript(),
+        committed_before.as_slice(),
         "runtime context must remain the old committed context"
     );
     assert_eq!(
         agent
-            .runtime
-            .stats
+            .stats()
             .read()
             .expect("session stats lock poisoned")
             .compactions,
@@ -1614,10 +1575,7 @@ async fn responses_compact_history_rejects_malformed_compact_resource() {
         .await;
 
     let mut agent = responses_test_agent("responses_compact_malformed", &server.uri());
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "hello"));
+    agent.push_context_for_test(Message::new_text(Role::User, "hello"));
 
     let error = agent
         .compact_history(None)
@@ -1628,7 +1586,7 @@ async fn responses_compact_history_rejects_malformed_compact_resource() {
         "error should describe the malformed resource, got: {error}"
     );
     assert!(
-        agent.runtime.provider_state.is_none(),
+        agent.provider_state().is_none(),
         "failed native compaction must leave the old committed state intact"
     );
     server.verify().await;
@@ -1661,22 +1619,28 @@ fn responses_auto_compact_requires_reported_usage() {
     };
     let agent = responses_test_agent("responses_auto_compact", "https://api.openai.com/v1")
         .with_agent_settings(defaults);
-    assert!(!agent.auto_compact_due(0), "no usage yet → no auto compact");
+    assert!(
+        !auto_compact_due(&agent, 0),
+        "no usage yet → no auto compact"
+    );
 
     let mut agent = agent;
     // projected = usage + incoming + max_tokens; threshold = 400_000.
-    agent.runtime.last_token_total = 390_000;
+    agent.runtime.state.last_token_total = Some(390_000);
     assert!(
-        !agent.auto_compact_due(0),
+        !auto_compact_due(&agent, 0),
         "usage + max_tokens below threshold must not compact"
     );
-    agent.runtime.last_token_total = 395_000;
+    agent.runtime.state.last_token_total = Some(395_000);
     assert!(
-        agent.auto_compact_due(10_000),
+        auto_compact_due(&agent, 10_000),
         "usage + incoming turn crossing the threshold must compact"
     );
-    agent.runtime.last_token_total = 400_000;
-    assert!(agent.auto_compact_due(0), "usage at threshold must compact");
+    agent.runtime.state.last_token_total = Some(400_000);
+    assert!(
+        auto_compact_due(&agent, 0),
+        "usage at threshold must compact"
+    );
 }
 
 #[test]
@@ -1706,11 +1670,8 @@ fn non_responses_auto_compact_keeps_context_estimate_trigger() {
     // Threshold = 80% of 1000 = 800 tokens; a ~4000-char message
     // estimates above that, so the estimate branch fires even with no
     // provider usage reported.
-    agent
-        .runtime
-        .context
-        .push(Message::new_text(Role::User, "x".repeat(4_000)));
-    assert!(agent.auto_compact_due(0));
-    agent.runtime.context.clear();
-    assert!(!agent.auto_compact_due(0));
+    agent.push_context_for_test(Message::new_text(Role::User, "x".repeat(4_000)));
+    assert!(auto_compact_due(&agent, 0));
+    agent.replace_context_for_test(Vec::new());
+    assert!(!auto_compact_due(&agent, 0));
 }

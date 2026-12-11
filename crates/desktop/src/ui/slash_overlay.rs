@@ -58,12 +58,6 @@ pub fn children(path: &[String]) -> Vec<&'static CommandDescriptor> {
     catalog.children(&descriptor.id).collect()
 }
 
-pub fn execute_id(path: &[String]) -> Option<CommandId> {
-    tact_catalog::builtins()
-        .resolve_path(&path.iter().map(String::as_str).collect::<Vec<_>>())
-        .map(|descriptor| descriptor.id.clone())
-}
-
 /// Return the catalog children that match the path fragment at the caret.
 pub fn command_candidates(
     text: &str,

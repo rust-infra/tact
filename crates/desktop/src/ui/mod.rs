@@ -1,15 +1,18 @@
-#![allow(dead_code)]
-
 //! Desktop shell surfaces.
 //!
 //! Rendering stays in `root`; these modules own the small, testable decisions
 //! that must stay consistent across the shell: layout, transcript identity,
-//! focus restoration, and command-surface metadata.
+//! focus restoration, extension search, and command-surface metadata.
 //!
-//! `readers`, `subagent_model`, `system_prompt`, and `title_bar` are currently
-//! unreferenced by the shell. They hold real decisions and tests rather than
-//! re-export shims, so they are kept intentionally: the next reader or title-bar
-//! change should adopt them instead of inlining a fourth copy.
+//! `#![allow(dead_code)]` is scoped to this module on purpose: several of these
+//! decisions are unit-tested here but not yet wired into `root`, and a warning
+//! per function would drown the ones that matter. The modules that *were* pure
+//! drift — `readers`, `subagent_model`, `system_prompt`, `title_bar`, plus a
+//! second 11-variant `OverlayKind` — were deleted rather than kept: their
+//! logic had already diverged from the shell's (the live `Overlay` enum lives in
+//! `root.rs`), and a fake `include_str!("../root.rs")` test was the only thing
+//! holding them.
+#![allow(dead_code)]
 
 pub mod ansi;
 pub mod background;
@@ -27,13 +30,11 @@ pub mod inspector;
 pub mod layout;
 pub mod leaf;
 pub mod mermaid;
-pub mod overlays;
 pub mod plan_card;
 pub mod process;
 pub mod prompt_bar;
 pub mod question_flow;
 pub mod reader_components;
-pub mod readers;
 pub mod row_scroll;
 pub mod selection_actions;
 pub mod session_manager;
@@ -44,13 +45,12 @@ pub mod sidebar_nav;
 pub mod slash_overlay;
 pub mod status;
 pub mod sticky;
-pub mod subagent_model;
 pub mod surface;
-pub mod system_prompt;
 pub mod task_dag;
-pub mod title_bar;
 pub mod trajectory;
+pub(crate) mod trajectory_pane;
 pub mod transcript;
+pub mod transcript_cache;
 pub mod transcript_components;
 pub mod transcript_row;
 pub mod web_search;

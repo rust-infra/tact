@@ -3,12 +3,6 @@ use super::*;
 fn assert_kernel_prompt_matches_legacy(agent: &mut Agent) -> String {
     let legacy = agent.build_system_prompt().unwrap();
     let assembler = agent.kernel_prompt_assembler();
-    let transcript = agent
-        .runtime
-        .context
-        .iter()
-        .map(tact_llm::neutral::agent_message)
-        .collect::<Vec<_>>();
     let capabilities = tact_agent_api::ModelCapabilities {
         model: agent.agent_settings.model.clone(),
         context_window: (agent.model_context_window() != 0).then_some(agent.model_context_window()),
@@ -19,11 +13,11 @@ fn assert_kernel_prompt_matches_legacy(agent: &mut Agent) -> String {
     let session = tact_agent_api::SessionRef::new("prompt-parity");
     let state = tact_agent_api::ContextView {
         session: &session,
-        transcript: &transcript,
+        transcript: agent.transcript(),
         cursor: None,
         total_turns: 0,
         max_total_turns: None,
-        last_token_total: Some(agent.runtime.last_token_total),
+        last_token_total: agent.runtime.state.last_token_total,
         pending_inputs: &[],
         capabilities: &capabilities,
         remaining_turns: None,
@@ -39,7 +33,7 @@ fn kernel_prompt_assembler_matches_legacy_chat_completions_prompt() {
     let mut agent = chat_completions_test_agent("kernel_prompt_chat_parity");
     agent.system_prompt = AgentSystemPrompt::Dynamic;
     agent.agent_settings.model_context_window = 200_000;
-    agent.runtime.last_token_total = 130_000;
+    agent.runtime.state.last_token_total = Some(130_000);
 
     let prompt = assert_kernel_prompt_matches_legacy(&mut agent);
     assert!(prompt.contains("spawn_subagent"), "{prompt}");

@@ -1,6 +1,118 @@
 use ratatui::layout::Rect;
 
 use crate::state::StickyTab;
+use crate::state::chrome_hits::ChromeHits;
+
+/// A clickable target inside the shared log.
+///
+/// The log prepare phase publishes one range per target; the pointer path
+/// dispatches on this value instead of scanning each card collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogTarget {
+    Thinking {
+        block_id: String,
+        phys_idx: usize,
+    },
+    Tool {
+        index: usize,
+        phys_idx: usize,
+        logical_start: usize,
+    },
+    Code {
+        index: usize,
+        block_id: String,
+    },
+    Mermaid {
+        index: usize,
+        block_id: String,
+    },
+}
+
+/// Logical-row ranges for every clickable log card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogHitMap {
+    ranges: Vec<(std::ops::Range<usize>, LogTarget)>,
+}
+
+impl LogHitMap {
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+    }
+
+    pub fn push(&mut self, range: std::ops::Range<usize>, target: LogTarget) {
+        if range.start < range.end {
+            self.ranges.push((range, target));
+        }
+    }
+
+    /// First target whose range contains `line`.
+    ///
+    /// Insertion order is the hit order: a thinking card owns its rows before a
+    /// tool card, then a code card, then a Mermaid block.
+    pub fn lookup(&self, line: usize) -> Option<&LogTarget> {
+        self.ranges
+            .iter()
+            .find(|(range, _)| range.contains(&line))
+            .map(|(_, target)| target)
+    }
+}
+
+/// One frame's log-card targets: logical-row ranges plus screen-space controls.
+///
+/// The renderer replaces this as a unit each frame, so clicks cannot combine a
+/// fresh row map with stale open/cancel rectangles from an older layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameHitRegistry {
+    rows: LogHitMap,
+    open_actions: Vec<crate::render::log::OpenAction>,
+    cancel_buttons: Vec<crate::render::log::SubagentCancelButton>,
+}
+
+impl FrameHitRegistry {
+    pub fn replace_frame(
+        &mut self,
+        rows: LogHitMap,
+        open_actions: Vec<crate::render::log::OpenAction>,
+        cancel_buttons: Vec<crate::render::log::SubagentCancelButton>,
+    ) {
+        *self = Self {
+            rows,
+            open_actions,
+            cancel_buttons,
+        };
+    }
+
+    pub fn row_target(&self, logical_row: usize) -> Option<&LogTarget> {
+        self.rows.lookup(logical_row)
+    }
+
+    pub fn open_actions(&self) -> &[crate::render::log::OpenAction] {
+        &self.open_actions
+    }
+
+    pub fn cancel_buttons(&self) -> &[crate::render::log::SubagentCancelButton] {
+        &self.cancel_buttons
+    }
+
+    pub fn open_action_at(&self, column: u16, row: u16) -> Option<&crate::render::log::OpenAction> {
+        self.open_actions
+            .iter()
+            .find(|action| action.hit_test(column, row))
+    }
+
+    pub fn cancel_button_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<&crate::render::log::SubagentCancelButton> {
+        self.cancel_buttons.iter().find(|button| {
+            column >= button.rect.x
+                && column < button.rect.x.saturating_add(button.rect.width)
+                && row >= button.rect.y
+                && row < button.rect.y.saturating_add(button.rect.height)
+        })
+    }
+}
 
 /// Source byte range represented by one popup screen cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,43 +395,27 @@ pub struct MouseState {
     /// shared host strip is visible. Drives which body renders when expanded
     /// and which panel's `scroll` the wheel / jk keys move.
     pub active_sticky_tab: StickyTab,
-    /// Hit rectangles for each visible sticky tab label, refreshed every
-    /// frame by the host renderer (mirrors `subagent_cancel_btn_areas`).
-    pub sticky_tab_areas: Vec<(StickyTab, Rect)>,
+    /// Every chrome control's rect for the current frame (voice button, pending
+    /// `[Cancel]`, the Log's back-to-bottom pill, sticky tabs, and the subagent
+    /// view's breadcrumb / pill / block toggles).
+    ///
+    /// One table instead of four fields in three structs: each control's
+    /// "who clears me" answer is a method on [`ChromeHits`], not a rule
+    /// remembered at every renderer.
+    pub chrome: ChromeHits,
     pub log_selection: Option<LogSelection>,
     /// Selection inside a virtual card whose visible text is not backed by
     /// one physical log row (thinking/tool/Markdown render cells).
     pub card_selection: Option<CardSelection>,
     pub dragging_log: bool,
-    /// Cancel buttons for live async-subagent tool cards: `(child_id, rect)`.
-    /// Refreshed every frame by the log renderer; a click sends
-    /// `UserCommand::CancelSubagent { child_id }`.
-    pub subagent_cancel_btn_areas: Vec<(String, Rect)>,
-    /// Rendered `[Open]` actions for Thinking, subagent and collapsed tools.
-    pub open_actions: Vec<crate::render::log::OpenAction>,
+    /// One atomically replaced registry for the current log frame.
+    frame_hits: FrameHitRegistry,
     /// Selectable body area inside the active text popup border.
     ///
     /// Deliberately *not* a [`SurfaceId`]: thinking / diff / subagent share one
     /// text-selection surface because only one of them is ever open, so a
     /// single slot is the honest shape.
     pub popup_text_body_area: Rect,
-    /// The subagent view's breadcrumb row, which is its back affordance.
-    ///
-    /// A separate rect from the view's whole [`SurfaceId::SubagentPopup`] area
-    /// because the body below it means something else (a drag selects text):
-    /// only this row returns to the log. Refreshed by the view renderer while
-    /// the view is drawn, cleared when it closes — a zero-size rect hits
-    /// nothing.
-    pub subagent_back_area: Rect,
-    /// Hit area of the subagent view's back-to-bottom pill, refreshed each
-    /// frame and cleared on close. Empty while the view follows its tail.
-    pub subagent_scroll_back_area: Rect,
-    /// The subagent view's block-toggle rows: `(child step id, screen rect)`.
-    ///
-    /// One per tool block whose output is capped (`⋯ N more lines`) or raised
-    /// (`▴ collapse`). A click on one expands *that* block; the rects are
-    /// refreshed by the view renderer and cleared when the view closes.
-    pub subagent_block_toggles: Vec<(String, Rect)>,
     /// Hit maps for rows currently visible in the active text popup body.
     pub popup_text_hit_rows: Vec<PopupHitRow>,
     /// Source grapheme where the active text-popup drag began.
@@ -372,15 +468,38 @@ impl MouseState {
         self.areas[id as usize] = Rect::default();
     }
 
-    pub fn replace_open_actions(&mut self, actions: Vec<crate::render::log::OpenAction>) {
-        self.open_actions = actions;
+    pub fn replace_log_frame_hits(
+        &mut self,
+        rows: LogHitMap,
+        open_actions: Vec<crate::render::log::OpenAction>,
+        cancel_buttons: Vec<crate::render::log::SubagentCancelButton>,
+    ) {
+        self.frame_hits
+            .replace_frame(rows, open_actions, cancel_buttons);
     }
 
-    /// Rectangles use half-open bounds, matching ratatui's layout convention.
+    pub fn row_target_at(&self, logical_row: usize) -> Option<&LogTarget> {
+        self.frame_hits.row_target(logical_row)
+    }
+
+    pub fn open_actions(&self) -> &[crate::render::log::OpenAction] {
+        self.frame_hits.open_actions()
+    }
+
+    pub fn cancel_buttons(&self) -> &[crate::render::log::SubagentCancelButton] {
+        self.frame_hits.cancel_buttons()
+    }
+
+    pub fn cancel_button_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<&crate::render::log::SubagentCancelButton> {
+        self.frame_hits.cancel_button_at(column, row)
+    }
+
     pub fn open_action_at(&self, column: u16, row: u16) -> Option<&crate::render::log::OpenAction> {
-        self.open_actions
-            .iter()
-            .find(|action| action.hit_test(column, row))
+        self.frame_hits.open_action_at(column, row)
     }
 
     ///
@@ -445,10 +564,14 @@ mod tests {
     #[test]
     fn open_action_at_returns_only_matching_action() {
         let mut mouse = MouseState::new();
-        mouse.replace_open_actions(vec![crate::render::log::OpenAction::new(
-            crate::render::log::OpenTarget::tool("tool-1"),
-            Rect::new(4, 3, 3, 2),
-        )]);
+        mouse.replace_log_frame_hits(
+            LogHitMap::default(),
+            vec![crate::render::log::OpenAction::new(
+                crate::render::log::OpenTarget::tool("tool-1"),
+                Rect::new(4, 3, 3, 2),
+            )],
+            Vec::new(),
+        );
         assert!(mouse.open_action_at(4, 3).is_some());
         assert!(mouse.open_action_at(6, 4).is_some());
         assert!(mouse.open_action_at(7, 4).is_none());

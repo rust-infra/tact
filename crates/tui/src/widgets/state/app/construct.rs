@@ -19,11 +19,6 @@ use crate::{
         VoiceState,
     },
 };
-use agent_tui_kit::components::{
-    BackgroundPanelComponent, ComponentRegistry, GoalPanelComponent, PlanComponent,
-    StatusBarComponent, StreamComponent, SubagentPanelComponent, TaskPanelComponent,
-    ThinkingComponent, ToolComponent,
-};
 use agent_tui_kit::i18n::Messages;
 
 impl App {
@@ -69,26 +64,15 @@ impl App {
         let theme_name = crate::theme_detection::resolve_theme(&theme);
         let theme = Theme::from(theme_name);
         let language = Language::English;
-        // Component registry (whole-App switch): components own their state;
-        // the shell reads it via the typed accessors and routes updates
-        // through `dispatch_components`.
-        let mut registry = ComponentRegistry::new();
-        registry.push(PlanComponent::new());
-        registry.push(ThinkingComponent::new(Messages::by_language(language)));
-        registry.push(StreamComponent::new(Messages::by_language(language)));
-        registry.push(ToolComponent::new(Messages::by_language(language)));
-        registry.push(StatusBarComponent::new(git_branch));
-        registry.push(GoalPanelComponent::new());
-        registry.push(TaskPanelComponent::new());
-        registry.push(SubagentPanelComponent::new());
-        registry.push(BackgroundPanelComponent::new());
+        // The one typed session log: every agent update writes here, and card
+        // rows are allocated by it (see `state::TuiSessionLog`).
+        let session =
+            agent_tui_kit::state::TuiSessionLog::new(Messages::by_language(language), git_branch);
         Self {
             input: String::new(),
             input_cursor: 0,
             input_scroll: 0,
             pending_messages: Vec::new(),
-            pending_cancel_btn_area: ratatui::layout::Rect::default(),
-            scroll_back_area: ratatui::layout::Rect::default(),
             cmd_line: String::new(),
             model_context_window: Some(200_000),
             log: LogCoordinator::default(),
@@ -101,10 +85,8 @@ impl App {
             task_history: Vec::new(),
             theme,
             log_scroll: LogScroll::new(),
-            show_history: false,
-            show_help: false,
-            show_subagent_view: false,
-            show_trajectory: false,
+            surface: crate::widgets::state::app::surface::MainSurface::Log,
+            overlay_owner: None,
             trajectory: agent_tui_kit::state::trajectory::TrajectoryLog::new(),
             trajectory_page: agent_tui_kit::render::trajectory::TrajectoryPageState::new(),
             focused_panel: FocusedPanel::Log,
@@ -134,7 +116,7 @@ impl App {
             pending_ui: None,
             file_picker: FilePicker::new(),
             slash_command: SlashCommandState::default(),
-            registry,
+            session,
             code_blocks: Vec::new(),
             next_code_block_id: 0,
             code_popup: None,

@@ -185,7 +185,7 @@ mod tests {
 
         handle_palette_mode(&mut app, key(KeyCode::Enter));
 
-        assert!(app.show_help, "Enter should execute help command");
+        assert!(app.on_help(), "Enter should execute help command");
         assert!(matches!(app.input_mode, InputMode::Normal));
         assert!(app.cmd_line.is_empty());
     }
@@ -201,7 +201,7 @@ mod tests {
 
         assert!(matches!(app.input_mode, InputMode::Normal));
         assert!(app.cmd_line.is_empty());
-        assert!(!app.show_help);
+        assert!(!app.on_help());
         assert!(!app.should_quit);
     }
 
@@ -249,7 +249,7 @@ mod tests {
 
         handle_palette_mode(&mut app, key(KeyCode::Enter));
 
-        assert!(app.show_help, "builtin help should execute");
+        assert!(app.on_help(), "builtin help should execute");
         assert!(matches!(app.input_mode, InputMode::Normal));
         assert_ne!(app.input, "/help ");
     }

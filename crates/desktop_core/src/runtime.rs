@@ -125,7 +125,8 @@ impl HostFactory for RealHostFactory {
             #[cfg(feature = "acp-host")]
             Backend::AcpSubprocess => {
                 return Ok(Box::new(
-                    crate::acp_host::AcpHost::start(
+                    crate::acp_client::AcpClientHost::start(
+                        crate::acp_client::AcpTransport::Subprocess,
                         &self.config,
                         project,
                         initial,
@@ -137,7 +138,8 @@ impl HostFactory for RealHostFactory {
             #[cfg(feature = "acp-host")]
             Backend::AcpInProcess => {
                 return Ok(Box::new(
-                    crate::acp_inprocess::InProcessAcpHost::start(
+                    crate::acp_client::AcpClientHost::start(
+                        crate::acp_client::AcpTransport::InProcess,
                         &self.config,
                         project,
                         initial,

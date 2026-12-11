@@ -319,9 +319,20 @@ fn is_real_user_message(message: &Message) -> bool {
                 && !is_hook_context_text(content)
                 && !is_goal_context_text(content)
         }
-        MessageContent::Blocks { content } => content
-            .iter()
-            .any(|block| !matches!(block, ContentBlock::ToolResult { .. })),
+        MessageContent::Blocks { content } => {
+            let has_non_tool_result = content
+                .iter()
+                .any(|block| !matches!(block, ContentBlock::ToolResult { .. }));
+            if !has_non_tool_result {
+                return false;
+            }
+            if let [ContentBlock::Text { text }] = content.as_slice() {
+                return !is_summary_message(text)
+                    && !is_hook_context_text(text)
+                    && !is_goal_context_text(text);
+            }
+            true
+        }
     }
 }
 

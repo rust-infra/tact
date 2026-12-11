@@ -17,7 +17,7 @@ use tact_agent_api::{
     ModelStream, PreparationDecision, PreparedRequest, ReplaceReceipt, RequestPlan,
     ResolvedToolCall, ResourceAccess, RunInput, RunStop, SessionRef, StopReason, StoreError,
     ToolCall, ToolDescriptor, ToolError, ToolExecutionContext, ToolExecutionResult, ToolGate,
-    ToolGateContext, ToolGateError, ToolPort, ToolResolver, ToolSnapshot, ToolSpec,
+    ToolGateContext, ToolGateError, ToolPolicy, ToolPort, ToolResolver, ToolSnapshot, ToolSpec,
     TranscriptSnapshot, TranscriptStore,
 };
 
@@ -638,6 +638,7 @@ impl ToolDefinition {
             descriptor: ToolDescriptor {
                 name: name.into(),
                 description: format!("{name} tool"),
+                policy: ToolPolicy::generic(name),
                 metadata: serde_json::Value::Null,
             },
             access,

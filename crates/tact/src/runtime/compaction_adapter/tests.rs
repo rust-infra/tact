@@ -157,8 +157,10 @@ fn compactor(
         Vec::new(),
         ProviderKind::OpenAi,
         native,
-        false,
-        SessionStartSource::Startup,
+        Arc::new(SessionStartState::new(
+            false,
+            crate::hook::SessionStartSource::Startup,
+        )),
         CompactState::default(),
         hooks,
     )
@@ -224,7 +226,7 @@ async fn replacement_commits_and_posts_only_after_kernel_acknowledgement() {
     // `/compact`'s read-out; both come from the same local summarization.
     assert_eq!(summary.as_deref(), Some("summary"));
     assert!(!compactor.compact_state().has_compacted);
-    assert!(!compactor.session_start_pending());
+    assert!(!compactor.session_start.is_pending());
     assert_eq!(posts.load(Ordering::Acquire), 0);
 
     compactor.commit_pending(&state, &request).await.unwrap();
@@ -233,10 +235,10 @@ async fn replacement_commits_and_posts_only_after_kernel_acknowledgement() {
         compactor.compact_state().last_summary.as_deref(),
         Some("summary")
     );
-    assert!(compactor.session_start_pending());
+    assert!(compactor.session_start.is_pending());
     assert_eq!(
-        compactor.session_start_source(),
-        SessionStartSource::Compact
+        compactor.session_start.source(),
+        crate::hook::SessionStartSource::Compact
     );
     assert_eq!(posts.load(Ordering::Acquire), 1);
 
@@ -297,7 +299,7 @@ async fn every_full_compaction_kind_reaches_precompact_with_its_trigger() {
         ]
     );
     assert!(!compactor.compact_state().has_compacted);
-    assert!(!compactor.session_start_pending());
+    assert!(!compactor.session_start.is_pending());
 }
 
 #[tokio::test]
@@ -412,7 +414,7 @@ async fn failed_compaction_does_not_stage_a_commit_or_post_hook() {
     assert!(error.to_string().contains("summary failed"));
     compactor.commit_pending(&state, &request).await.unwrap();
     assert!(!compactor.compact_state().has_compacted);
-    assert!(!compactor.session_start_pending());
+    assert!(!compactor.session_start.is_pending());
     assert_eq!(posts.load(Ordering::Acquire), 0);
 }
 
@@ -494,7 +496,7 @@ async fn micro_replacement_keeps_recent_results_without_full_post_state() {
 
     compactor.commit_pending(&state, &request).await.unwrap();
     assert!(!compactor.compact_state().has_compacted);
-    assert!(!compactor.session_start_pending());
+    assert!(!compactor.session_start.is_pending());
     assert_eq!(posts.load(Ordering::Acquire), 0);
 }
 

@@ -97,13 +97,13 @@ fn prompt_needs_pinning(app: &App, reserve: u16, area: Rect) -> bool {
     // still visible, the header would repeat a row the reader can already see.
     let Some(logical) = app
         .log_scroll
-        .visible_indices
+        .visible_indices()
         .iter()
         .position(|&p| p == phys)
     else {
         return true;
     };
-    let Some(&visual_start) = app.log_scroll.visual_start.get(logical) else {
+    let Some(visual_start) = app.log_scroll.visual_start_at(logical) else {
         return false;
     };
     visual_start < app.log_viewport_top()
@@ -142,15 +142,9 @@ pub(crate) fn render_log_panel_with_borders(
 ) {
     let messages = app.msgs();
     // Field-level disjoint borrows: `app.stream()` (a whole-`App` method)
-    // cannot coexist with `&mut app.log_scroll`; read the component state
-    // directly off the registry field.
-    let stream_buffer = app
-        .registry
-        .get::<agent_tui_kit::components::StreamComponent>()
-        .expect("stream component registered")
-        .state()
-        .buffer
-        .as_str();
+    // cannot coexist with `&mut app.log_scroll`, so read the parse state
+    // straight off the session field.
+    let stream_buffer = app.session.stream().buffer.as_str();
     // While a task is in flight the kit draws the live stats line on the Log's
     // last content row; the viewport gives that row up so no log line hides
     // behind it. Read straight off the field — `render_ctx()` would borrow the
@@ -168,49 +162,12 @@ pub(crate) fn render_log_panel_with_borders(
     } else {
         PinnedRow::None
     };
-    // Fold decisions are copied out before `log_scroll` is borrowed mutably:
-    // the two live in different fields of `App`, and the renderer cannot read
-    // one while holding a `&mut` to the other.
-    // The commentary runs are computed from the log rather than read off
-    // `log_scroll`: the cache is (re)built later in `prepare_log_frame`, so on
-    // the frame a message first gets labelled it would still be empty.
-    let commentary = app.commentary_runs();
-    let fold = crate::render::fold::FoldLayout::capture(
-        &app.tools().state().blocks,
-        app.thinking().state(),
-        app.tools().state(),
-        &commentary,
-        |phys| app.log_scroll.turn_boundary_rows.contains(&phys),
-    );
-    // Owned copies, taken before `log_scroll` is borrowed mutably: the
-    // commentary-run builder needs the card-occupied rows, which live on the
-    // tools and thinking components.
-    //
-    // One derivation for both consumers. The pairs feed the renderer (which
-    // rows a card paints); the set feeds the narration scan (a card's blank
-    // rows are not narration). Two copies of this scan existed and drifted,
-    // which let a narration run swallow a card's rows.
-    let tool_rows = app.tool_row_spans();
-    let card_rows = app.thinking_row_spans();
-
-    // Tool runs a mixed region already stands for, so their own summaries are
-    // not drawn on top of it.
-    let covered_runs: std::collections::BTreeSet<usize> = {
-        let regions = app
-            .tools()
-            .activity_regions(app.thinking().state(), &commentary, |phys| {
-                app.log_scroll.turn_boundary_rows.contains(&phys)
-            });
-        let runs = agent_tui_kit::state::tool_group::runs(&app.tools().state().blocks);
-        regions
-            .iter()
-            .filter(|region| region.folds_here())
-            .flat_map(|region| {
-                runs.iter()
-                    .filter_map(|run| region.contains(run.phys_idx).then_some(run.phys_idx))
-            })
-            .collect()
-    };
+    // Fold decisions are captured in one pass: turn boundaries, card spans,
+    // narration runs, then the fold table. They used to be computed in two
+    // different frames (`FoldLayout::capture` read the set that
+    // `prepare_log_frame` only then rebuilt), which let a turn that had just
+    // ended fold as if it were still open.
+    let projection = app.log_projection();
     prepare_log_frame(
         &mut app.log_scroll,
         &app.log,
@@ -222,25 +179,16 @@ pub(crate) fn render_log_panel_with_borders(
         borders,
         reserve,
         pinned,
-        &fold,
-        app.fold_commentary,
-        &tool_rows,
-        &card_rows,
-        &covered_runs,
+        &projection,
     );
-    let ctx = app.render_ctx();
-    let output = render_log_panel_pure(frame, area, &ctx, borders);
-    // Route mouse clicks on live async-subagent cancel buttons: store the
-    // button rects on mouse state (overwritten every frame; cleared when the
-    // card finishes).
-    app.mouse.subagent_cancel_btn_areas.clear();
-    app.mouse.subagent_cancel_btn_areas.extend(
-        output
-            .cancel_buttons
-            .into_iter()
-            .map(|btn| (btn.child_id, btn.rect)),
-    );
-    app.mouse.replace_open_actions(output.open_actions);
+    app.log_scroll.set_projection(projection);
+    let row_hits = app.build_log_hit_map();
+    let output = {
+        let ctx = app.render_ctx();
+        render_log_panel_pure(frame, area, &ctx, borders)
+    };
+    app.mouse
+        .replace_log_frame_hits(row_hits, output.open_actions, output.cancel_buttons);
     if pinned == PinnedRow::Prompt {
         draw_pinned_prompt(frame, area, app);
     }
@@ -319,11 +267,7 @@ fn prepare_log_frame(
     borders: Borders,
     reserve: u16,
     pinned: PinnedRow,
-    fold: &crate::render::fold::FoldLayout,
-    fold_commentary: bool,
-    tool_rows: &[(usize, usize)],
-    card_rows: &[(usize, usize)],
-    covered_runs: &std::collections::BTreeSet<usize>,
+    projection: &agent_tui_kit::render::projection::LogProjection,
 ) {
     let top = u16::from(borders.contains(Borders::TOP));
     let bottom = u16::from(borders.contains(Borders::BOTTOM));
@@ -367,59 +311,14 @@ fn prepare_log_frame(
     // width at build time so they never need post-hoc char wrapping.
     log_scroll.width = wrap_width as u16;
 
-    // `visible_indices_ver` is the **dirty marker**. It stores the previous `log_items.len()`; a change invalidates the cache:
-    let indices_stale = log_scroll.visible_indices_ver != log.items.len()
-        || log_scroll.visible_indices_fold_rev != fold.rev;
-    if indices_stale {
-        // The fold rules ask this once per row per frame; scanning `raw` for the
-        // turn separator each time would cost more than the rebuild.
-        // Cached for `RenderCtx`: the pure renderer asks once per row per frame,
-        // and the builder needs the card-owned rows that this pass already has.
-        log_scroll.commentary_runs = if !fold_commentary {
-            Vec::new()
-        } else {
-            let mut owned = std::collections::BTreeSet::new();
-            for &(phys, rows) in tool_rows.iter().chain(card_rows.iter()) {
-                owned.extend(phys..phys + rows);
-            }
-            agent_tui_kit::state::activity_region::commentary_runs(&log.items, |phys| {
-                owned.contains(&phys)
-            })
-        };
-        log_scroll.runs_covered_by_region = covered_runs.clone();
-        log_scroll.turn_boundary_rows = (0..log.items.len())
-            .filter(|&phys| {
-                let item = &log.items[phys];
-                super::cells::separator::is_task_end_separator(&item.raw)
-                    || (item.raw.is_empty() && item.kind.is_user())
-            })
-            .collect();
-        log_scroll.visible_indices.clear();
-        log_scroll.phys_to_logical_cache.clear();
-        log_scroll
-            .phys_to_logical_cache
-            .resize(log.items.len(), None);
-        let mut total_logical = 0;
-        // 遍历所有消息，将可见的物理索引添加到 visible_indices 中，并更新缓存
-        for phys in 0..log.items.len() {
-            // A folded run is one logical row: its first physical row carries
-            // the summary and the members after it are not rows at all. They
-            // are left out of the mapping rather than given zero height, since
-            // a row that wraps to nothing would put two entries at the same
-            // visual start and make the row under the viewport ambiguous.
-            if fold.hides(phys) {
-                continue;
-            }
-            log_scroll.visible_indices.push(phys);
-            log_scroll.phys_to_logical_cache[phys] = Some(total_logical);
-            total_logical += 1;
-        }
-        // update visible_indices_ver to mark cache valid
-        log_scroll.visible_indices_ver = log.items.len();
-        log_scroll.visible_indices_fold_rev = fold.rev;
-    }
-    // total_logical: 可见的逻辑行数量
-    let mut total_logical = log_scroll.visible_indices.len();
+    let generation = agent_tui_kit::state::LogGeneration {
+        items: log.items.len(),
+        fold_rev: projection.rev,
+    };
+    // Rebuild the logical→physical index and reverse map as one operation so
+    // their generation keys can never drift apart.
+    log_scroll.rebuild_visible_indices(generation, log.items.len(), |phys| projection.hides(phys));
+    let mut total_logical = log_scroll.visible_len();
     // Stream buffer occupies the last logical row while tokens are arriving.
     if !stream_buffer.is_empty() {
         total_logical += 1;
@@ -441,15 +340,16 @@ fn prepare_log_frame(
     // ```
     //
     // Rebuild when message count, panel width, or theme changes.
-    let cache_valid = log_scroll.visual_cache_ver == log.items.len()
-        && log_scroll.visual_cache_width == wrap_width as u16
-        && log_scroll.visual_cache_theme == theme.name
-        && log_scroll.visual_cache_fold_rev == fold.rev;
+    let cache_key = agent_tui_kit::state::VisualCacheKey {
+        generation,
+        width: wrap_width as u16,
+        theme: theme.name,
+    };
+    let cache_valid = log_scroll.visual_cache_matches(cache_key);
 
     if !cache_valid {
-        log_scroll.visual_cache.clear();
-        log_scroll.visual_start_cache.clear();
-        log_scroll.visual_start_cache.push(0);
+        let mut visual_cache = Vec::new();
+        let mut visual_start_cache = vec![0];
 
         // Build once for the whole rebuild — not once per line.
         let skill_names = super::slash_style::skill_name_set(skills_data);
@@ -461,23 +361,19 @@ fn prepare_log_frame(
             // height comes from the cached MarkdownCell (parsed once per
             // width), and the rows are blank placeholders so the prefix-sum
             // cache stays consistent (same pattern as tool placeholder rows).
-            if let Some(&phys_idx) = log_scroll.visible_indices.get(logical_i)
+            if let Some(phys_idx) = log_scroll.visible_index(logical_i)
                 && let Some(cell) = log
                     .items
                     .get(phys_idx)
                     .and_then(|item| item.markdown_cell.as_ref())
             {
                 let rows = cell.height(wrap_width as u16) as usize;
-                log_scroll
-                    .visual_cache
-                    .extend(std::iter::repeat_n(Line::default(), rows));
-                log_scroll
-                    .visual_start_cache
-                    .push(log_scroll.visual_cache.len());
+                visual_cache.extend(std::iter::repeat_n(Line::default(), rows));
+                visual_start_cache.push(visual_cache.len());
                 continue;
             }
 
-            let line = if let Some(&phys_idx) = log_scroll.visible_indices.get(logical_i) {
+            let line = if let Some(phys_idx) = log_scroll.visible_index(logical_i) {
                 let item = &log.items[phys_idx];
                 if super::cells::separator::is_task_end_separator(&item.raw)
                     || item.line.spans.is_empty()
@@ -499,7 +395,7 @@ fn prepare_log_frame(
                 // final flushed rows so completing a reply does not recolor it.
                 Line::from(Span::styled(stream_buffer, theme.fg))
             };
-            let wrapped = if let Some(&phys_idx) = log_scroll.visible_indices.get(logical_i) {
+            let wrapped = if let Some(phys_idx) = log_scroll.visible_index(logical_i) {
                 if super::cells::separator::is_task_end_separator(&log.items[phys_idx].raw) {
                     vec![Line::default()]
                 } else {
@@ -557,27 +453,20 @@ fn prepare_log_frame(
             // placeholder rows. Reserve its height here so the prefix sum
             // matches what will be drawn.
             let wrapped_rows = wrapped.len();
-            if let Some(&phys_idx) = log_scroll.visible_indices.get(logical_i)
-                && let Some(rows) = fold.folded_rows_at(phys_idx)
+            if let Some(phys_idx) = log_scroll.visible_index(logical_i)
+                && let Some(rows) = projection.folded_rows_at(phys_idx)
             {
                 // A folded fold — a tool run or a mixed activity region — is one
                 // logical row whose summary cell paints over it. Reserving its
                 // height here keeps the prefix sum matching what will be drawn.
-                log_scroll
-                    .visual_cache
-                    .extend(std::iter::repeat_n(Line::default(), rows));
+                visual_cache.extend(std::iter::repeat_n(Line::default(), rows));
             } else {
                 let _ = wrapped_rows;
-                log_scroll.visual_cache.extend(wrapped);
+                visual_cache.extend(wrapped);
             }
-            log_scroll
-                .visual_start_cache
-                .push(log_scroll.visual_cache.len());
+            visual_start_cache.push(visual_cache.len());
         }
-        log_scroll.visual_cache_width = wrap_width as u16;
-        log_scroll.visual_cache_ver = log.items.len();
-        log_scroll.visual_cache_theme = theme.name;
-        log_scroll.visual_cache_fold_rev = fold.rev;
+        log_scroll.set_visual_layout(cache_key, visual_cache, visual_start_cache);
     }
 
     // Phase 2: map logical scroll offset to a visual viewport.
@@ -590,7 +479,7 @@ fn prepare_log_frame(
     //  visual_scroll = visual_start_cache[15] = 180
     //  end_visual    = visual_scroll + visible_height = 200
     // ```
-    let total_visual = *log_scroll.visual_start_cache.last().unwrap_or(&0);
+    let total_visual = *log_scroll.visual_starts().last().unwrap_or(&0);
     let max_visual_scroll = total_visual.saturating_sub(visible_height);
     // The visual position is authoritative: clamp the bottom sentinel
     // (`usize::MAX`) and out-of-range values to the true visual bottom.
@@ -600,7 +489,7 @@ fn prepare_log_frame(
         log_scroll.visual_top.min(max_visual_scroll)
     };
     log_scroll.visual_top = visual_scroll;
-    let vs_cache = &log_scroll.visual_start_cache;
+    let vs_cache = log_scroll.visual_starts();
     // Derive the logical offset mirror (row containing the viewport top) for
     // read-only consumers such as mouse hit-testing and the code-card popup.
     let logical_scroll = vs_cache
@@ -608,7 +497,4 @@ fn prepare_log_frame(
         .saturating_sub(1)
         .min(total_logical.saturating_sub(1));
     log_scroll.offset = logical_scroll.min(u16::MAX as usize) as u16;
-
-    // Persist prefix-sum cache for mouse hit-testing and scroll handlers outside render.
-    log_scroll.visual_start = log_scroll.visual_start_cache.clone();
 }

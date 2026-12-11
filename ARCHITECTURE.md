@@ -21,7 +21,7 @@ This project is a Cargo Workspace containing the following crates:
 | `crates/tact`                 | `tact`                 | `2.0.9` (workspace) | Product composition root and compatibility facade: tool router, MCP client, hooks, permissions, prompt/compaction policy, persistence adapters, and kernel wiring.                                                                                      |
 | `crates/tact_host`            | `tact_host`            | `2.0.9` (workspace) | UI-independent host services: session bootstrap/locking, command loop, Goal runner, account polling, permission mapping, and input normalization.                                                                                                       |
 | `crates/catalog`              | `tact_catalog`         | `2.0.9` (workspace) | Frontend-neutral slash/CLI/setting command catalog, localization, canonical action IDs, and fuzzy matching shared by the TUI and desktop.                                                                                                               |
-| `crates/desktop_core`         | `tact_desktop_core`    | `2.0.9` (workspace) | GPUI-free desktop controller, transcript reducer, typed snapshots, project/session catalog, desktop settings, and host-session orchestration. Also holds the ACP bridge (`acp_bridge`: `session/update` → `AgentUpdate`) and the optional ACP-backed host (`acp_host`, feature `acp-host`). |
+| `crates/desktop_core`         | `tact_desktop_core`    | `2.0.9` (workspace) | GPUI-free desktop controller, transcript reducer, typed snapshots, project/session catalog, desktop settings, and host-session orchestration. Also holds the ACP bridge (`acp_bridge`: `session/update` → `AgentUpdate`) and the optional ACP-backed host (`acp_client`, feature `acp-host`), whose subprocess and in-process backends share one transport-parameterized implementation. |
 | `crates/desktop`              | `tact-desktop`         | `2.0.9` (workspace) | Native GPUI desktop shell for macOS, Windows, and Linux. Thin UI over `tact_desktop_core` and `tact_catalog`, with Tact-owned gpui-component surfaces.                                                                                                  |
 | `crates/tact-ui`              | `tact-ui`              | `2.0.9` (workspace) | TUI adapter and CLI: terminal rendering/input plus headless CLI, consuming `tact_host` for shared orchestration.                                                                                                                                        |
 | `crates/tact-acp`             | `tact-acp`             | `2.0.9` (workspace) | ACP v2 stdio frontend: one `HostSession` per ACP session, streaming Transcript/tool updates and forwarding permission requests. Used by T3 Code's `Local command` provider.                                                                             |
@@ -112,8 +112,8 @@ has three implementations, chosen at runtime by `TACT_DESKTOP_ACP`:
 | Value | Backend | Needs `tact-acp` binary |
 |---|---|---|
 | unset / `0` | In-process `HostSession` (default) | no |
-| `1` | ACP agent on a loopback `Channel` (`acp_inprocess`) | no |
-| `subprocess` | ACP agent in a child process (`acp_host`) | yes |
+| `1` | ACP agent on a loopback `Channel` (`acp_client`, `AcpTransport::InProcess`) | no |
+| `subprocess` | ACP agent in a child process (`acp_client`, `AcpTransport::Subprocess`) | yes |
 
 ACP does not require a subprocess: `agent-client-protocol`'s `Channel` is a
 transport like `Stdio`, and `tact_acp::serve` takes any `ConnectTo` transport.
@@ -121,6 +121,13 @@ The loopback backend therefore runs the identical agent in this process, which
 removes the packaging requirement and keeps crash exposure the same as the
 default backend. The subprocess backend is the only one that buys isolation,
 and the only one that can drive a non-Tact agent.
+
+Both ACP backends live in one module (`acp_client.rs`). They were two files
+that duplicated the transport setup, the update bridge and the pending-request
+bookkeeping — including a request-id allocator that could hand out the same id
+twice. `AcpTransport` names the one difference (where the ACP peer runs), and
+`PendingGateRegistry` is now the single monotonic source of request ids, with
+an answered permission/elicitation dropped when it is taken.
 
 The ACP path exists for compatibility, not for features: an agent crash cannot
 take the window with it, and the same code drives any ACP agent rather than
@@ -227,7 +234,11 @@ flowchart TB
     end
 
     subgraph host["tact_host — frontend-neutral orchestration"]
-        DRV["driver.rs<br/>command routing + TaskComplete"]
+        DRV["driver.rs<br/>event loop + CommandScheduler"]
+        TURN["turn_runner.rs<br/>run_user_turn (shared with headless)"]
+        GOAL["goal_coordinator.rs<br/>snapshots, reconcile, request_goal_stop"]
+        DRV --> TURN
+        DRV --> GOAL
     end
 
     subgraph kernel_contracts["tact_agent_api — neutral contracts"]
@@ -715,8 +726,195 @@ block-beta
     style select fill:#1e1e28,color:#eceff4
     style diff fill:#1e1e28,color:#eceff4
     style code fill:#1e1e28,color:#eceff4
-    style thinking fill:#1e1e28,color:#eceff4
 ```
+
+The TUI stores one `MainSurface` for the main-area owner and one
+`OverlayPopup` for the popup route (`widgets/state/app/surface.rs`). Opening a
+main surface performs keyboard/focus cleanup; opening an overlay clears
+inactive payloads and stale pointer geometry. Overlay identity is deliberately
+separate from payload storage: thinking/tool state keeps the payload beside the
+renderer that owns it, while the route enum alone chooses close, scroll, copy,
+and outside-click behavior. A scroll during the short owner-without-payload
+transition is a no-op rather than a panic.
+
+`agent_tui_kit::state::LogScroll` owns the log's derived caches. `LogGeneration`
+keys logical/reverse indexes and `VisualCacheKey` adds width and theme for the
+wrapped-line cache. The frame captures one `LogProjection` for card spans, turn
+boundaries and folds; the host and renderer share it. A `FrameHitRegistry`
+replaces the logical-row map and screen-space log actions together after frame
+preparation, keeping drawing and pointer dispatch on the same geometry.
+
+Chrome controls that are smaller than a surface live in `MouseState::chrome`
+(`agent_tui_kit::state::ChromeHits`): the voice button, the pending `[Cancel]`,
+the log's back-to-bottom pill, sticky tabs, and the subagent view's breadcrumb,
+pill and block toggles. The table owns both the rectangles and the lifetime:
+`clear_log` / `clear_subagent` retire the controls whose surface stopped drawing,
+and the handler resolves a point through the table instead of testing each rect.
+Lifetime matters as much as geometry — a page that replaces the Log never runs
+the Log's renderer, so without the explicit clear its pill stayed clickable
+underneath. See [`docs/tui_rendering.md`](./docs/tui_rendering.md) for the frame
+pipeline.
+
+## Desktop Session residence
+
+A Session keeps running when another one takes the window, so its Host, queued
+prompts, and undrained events have to survive a switch. Those pieces used to be
+five fields on `DesktopActor`, and draining a parked Session moved each one
+through the visible fields and back. `crates/desktop_core/src/session_residence.rs`
+makes the pairing explicit:
+
+| Type | Owns |
+|---|---|
+| `LiveSession` | the `HostBackend`, the pending `HostEvent`, the channel-closed flag, the prompt queue, the restore failure |
+| `SessionUiState` | the desktop snapshot sections that belong to one Session |
+| `ResidentSession` | both halves, so a switch moves one value |
+| `SessionResidence` | the parked residents |
+| `ClosingHosts` | the detached close tasks, grouped by project |
+| `HostPool` | the warm pool, the detached closes, and the window's parked-drain flag |
+
+`DesktopState` stores its active Session projection in the same
+`SessionUiState` value that `ResidentSession` parks. The state type keeps
+field-style access for existing callers, but `take_session_ui` /
+`put_session_ui` now move that one value instead of rebuilding it from 13
+flat fields. `ResidentSession::take` / `install` are the transfer seam, and
+`drain_parked_events` exchanges residents rather than playing field-by-field
+musical chairs.
+
+`HostPool` is the only place that moves a resident between the window and the
+pool. `leave` decides park-versus-close, `adopt` bumps the epoch, installs the
+resident, selects the Session and normalizes a finished phase, `evict_idle`
+closes the oldest idle Host beyond the cap, and `close_all` / `close_project`
+wait for both the parked residents and the matching detached closes.
+`DesktopActor` keeps the visible `LiveSession` it drives and delegates the
+rest. The parked-drain flag lives with the pool too, so the "the window's
+fields currently hold a parked resident" invariant cannot be read from a
+separate field.
+
+`ParkedSession::is_idle` is the eviction rule. A queued prompt, pending gate,
+undrained event, live `RunPhase`, or transitional `SessionPhase` keeps the Host
+warm; a Host that never reached `Ready` is closed instead of parked, because it
+is still inside `bootstrap_session` and could not become usable anyway.
+
+Reader payloads are projections, not actor state. `crates/desktop_core/src/reader.rs`
+builds every `ReaderRequest` (`reader_request`) and the whole-transcript
+markdown (`transcript_markdown`) from a `&DesktopState`; `help_reader` stays
+public because the off-screen harness renders it without an actor. The actor
+methods delegate, so the row/surface lookup, status wording, and empty-state
+copy can be tested with a seeded state instead of a running host.
+
+---
+
+## Desktop Trajectory surface
+
+`crates/desktop/src/ui/trajectory_pane.rs` owns the Trajectory projection cache,
+query/selection state, ledger rows, overview plot, detail pane, summary and
+stats presentation. `DesktopRoot` keeps GPUI entity wiring (search input,
+scroller, track geometry), transcript/session composition, and intent callbacks.
+This seam moves the page's rendering and state decisions together without
+making the pure surface depend on session orchestration; the other desktop
+surfaces remain progressively extracted from the root.
+
+## Desktop surface extraction
+
+Desktop surfaces are extracted the same way: a module owns the decisions a
+surface makes and the styling that serves them; `DesktopRoot` keeps the entities
+it alone owns (child views, input handles) and the intents they emit. Extracted
+so far: `ui::trajectory_pane`, `ui::trajectory`, `ui::command_center`,
+`ui::extensions`, and the row caches behind the transcript in
+`ui::transcript_cache`.
+
+`ui::transcript_cache` keeps what a row entity needs to outlive a frame: the
+row views, assistant selection surfaces, dirty rows, expanded thinking cards,
+and the recent-Session order. The shell still creates GPUI entities because
+that needs `Context<DesktopRoot>`, but it no longer decides *which* cached
+entity survives: `touch_session` evicts the oldest Session's rows, selections,
+and thinking state as one unit, `retain_live_rows` drops rows that left the
+transcript, and `mark_dirty` / `clear_dirty` bound an update to one frame. The
+module is pure data plus those invariants, so the Session-switch cache tests no
+longer need a whole shell render to prove a row was reused or evicted.
+
+`ui::command_center` is the shape new extractions follow. The dialog used to be
+one 218-line `match` arm in `root.rs` that interleaved three conditional
+decisions (compact viewport, caption copy, key hints) with GPUI styling. The
+module now exposes `is_compact`, `caption`, `hints`, `width`, `summary` and a
+`CommandCenterScene` for `render`; each of the first five is a pure function
+that a test pins without a rendering context. The root arm resolves the scene
+and paints it, so a change to the copy or the breakpoint has exactly one home.
+
+`ui::extensions` owns the search behavior shared by the Extensions popover,
+Skills suggestion list, and manager table. It ranks MCP servers, prompts,
+skills, plugins, marketplaces, and hooks through one fuzzy-search rule, then
+projects manager rows with their stable action ids and localized status cells.
+`DesktopRoot` supplies GPUI rendering and binds the action id back to an
+intent; it no longer reimplements filtering and ranking for each list.
+
+The same rule retires duplicates rather than just moving them: `root.rs` used to
+carry its own "how long ago" formatter for the session manager's timestamp
+column while the rail used `ui::session_rail::relative_time`, and the two
+disagreed on the newest bucket. Both now call the one formatter, and a test
+asserts the root does not grow a second copy.
+
+`ui::session_rail` also owns the count's wording (`message_count_label`). The
+rail writes it inside the detail sentence; the manager keeps it in a fixed 56px
+column so the numbers line up. That difference in *room* is a parameter
+(`MessageCountForm::Sentence` vs `::Column`), not a second string: the two
+surfaces previously disagreed on the unit itself (`messages` vs `msgs`).
+
+The rail's list build is the deepest extraction so far: `session_rail::sections`
+takes a `RailLists` view (sessions, projects, active id, collapsed set, language)
+and returns the `Vec<SidebarSection>`. It was a 195-line method on `DesktopRoot`,
+so the only way to check "a pinned session leaves its project block" was to
+render the whole shell. The shell now keeps just the entity write-back
+(`nav.set_sections`). Its heading words (`labels`), title fallback
+(`session_title_label`), avatar initials (`project_initials`) and project label
+(`project_identity_label`) moved with it, which retired the shell's copies of
+all four.
+
+The rail also owns the *encoding* of its blocks, not just their content.
+`project_section_id` / `project_of_section` / `PINNED_SECTION_ID` live beside
+`sections` because the rail writes those ids and the shell used to re-parse them
+with its own `strip_prefix` literal — one format, two files, and the quiet
+failure mode was "collapsing a project does nothing".
+
+`short_session_id` / `short_session_badge` are the same story in miniature:
+three surfaces sliced a session id to its last dash segment's first four
+characters, two upper-casing and one not, so the same session read `session
+8f2a` in the title bar and `8F2A` in the transcript header. Casing stays a
+caller decision; the segment does not. The slice is also `chars().take(4)`
+rather than `&s[..4]` — the byte slice panics on a multibyte id.
+
+Values that look like constants drift the same way. `"Lilex"` was spelled inline
+56 times in `root.rs` plus 16 in `ui/` while every other module used
+`cx.theme().mono_font_family`; `"SF Pro Display"` six more times. A
+user-configurable face would have changed one path and silently left the rest.
+`theme::MONO_FONT_FAMILY` / `DISPLAY_FONT_FAMILY` are now the only spellings, and
+`font_literals_live_only_in_this_module` fails if either reappears at a render
+site.
+
+The same drift shows up in copy, not just in formatting. An inline
+`match language { En => "…", Zh => "…" }` whose English half already exists in
+the catalog is a second copy of a string the catalog owns, and the two diverge
+silently. Seven had: the always-on footer re-spelled "Running · Esc interrupts",
+the inspector re-spelled "Main agent" and "turns", the MCP prompt buttons
+re-spelled "Run", the rail search placeholder re-spelled "Find a session", and
+`ui::transcript_row` re-spelled "Plan" beside `TextKey::PermissionPlan`. They
+now call `TextKey`, and
+`i18n::tests::no_inline_translation_duplicates_a_catalog_value` scans the shell
+files (`root.rs` plus the `ui/` modules that render transcript and rail rows)
+for the pattern and fails naming file, line and key. The language picker stays
+inline on purpose: it names each language in itself (`English` / `中文`), which
+is not the catalog's `英文`.
+
+The manager, extensions, and settings surfaces now follow the same rule for
+their row data. `ui::session_manager` exposes `project_filters` for the project
+column and `session_rows` for headings and session rows, so counts, collapse,
+title fallback, branch subtitle, relative time, and the lock/current/resumable
+states are one tested decision instead of shell code. `ui::extensions` owns the
+surface's `enabled_count`, tab labels, kicker/title, empty and footer copy, and
+the manager table's `TableLabels`. `ui::settings` owns `display_value`,
+`choices`, and `mode_label`, so a setting row's text is a pure function of the
+snapshot. `DesktopRoot` still creates the GPUI entities and binds intents, but
+the surfaces' wording and row composition no longer live in `root.rs`.
 
 ---
 
@@ -741,10 +939,10 @@ flowchart TD
 
     HandleEvent --> KeyCheck{Key type?}
     KeyCheck -- "Ctrl+C" --> SetQuit["should_quit = true"]
-    KeyCheck -- "Ctrl+H" --> ToggleHist["show_history = !show_history"]
+    KeyCheck -- "Ctrl+H" --> ToggleHist["toggle_page(History)"]
     KeyCheck -- "Ctrl+T" --> ToggleTheme["toggle_theme()"]
     KeyCheck -- "Ctrl+L" --> ToggleLang["toggle_language()"]
-    KeyCheck -- "Ctrl+?" --> ToggleHelp["show_help = !show_help"]
+    KeyCheck -- "Ctrl+?" --> ToggleHelp["toggle_page(Help)"]
     KeyCheck -- "Regular key" --> ModeDispatch["Dispatch by input_mode"]
 
     ModeDispatch --> Normal["handle_normal_mode()"]
@@ -924,6 +1122,11 @@ LLM name → ToolRouter::resolve → RegisteredTool(handler + ToolMetadata)
 
 - **External names** remain stable strings used for LLM-facing tool specs and
   `always_allowed_tools` entries. Rust enum variant names are never serialized.
+- **Kernel contract**: `ToolDescriptor` carries a typed `ToolPolicy` (risk,
+  permission prompt, sensitive match, redaction target, argument summary, and
+  presentation). The tool adapter builds it once; the gate and event bridge read
+  fields instead of re-parsing JSON. `metadata` remains an opaque SDK extension
+  bag.
 - **Permission** is derived from `PermissionPolicy` (Read/Write/High/ShellCommand).
 - **Resources** come from `ResourcePolicy` (ReadPath/WritePath/Barrier/SharedState/PatchFiles).
 - **Presentation** converts to protocol `ToolPresentationInfo` via `ToolPresentation::to_protocol()`.

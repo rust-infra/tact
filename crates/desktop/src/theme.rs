@@ -82,7 +82,7 @@ pub fn apply(
     );
     let theme = Theme::global_mut(cx);
     theme.font_family = "IBM Plex Sans".into();
-    theme.mono_font_family = "Lilex".into();
+    theme.mono_font_family = MONO_FONT_FAMILY.into();
     theme.font_size = px(14.);
     theme.mono_font_size = px(12.5);
     theme.radius = px(10.);
@@ -437,6 +437,23 @@ fn alpha(hex: u32, opacity: f32) -> Hsla {
 /// the value's provenance lives, and `0.875 < 1` is the whole invariant.
 pub const BODY_TEXT_SIZE_REM: f32 = 0.875;
 
+/// The mono family the shell uses for ids, counters, and key hints.
+///
+/// One owner for the literal. It used to be spelled `"Lilex"` inline in 56
+/// places across `root.rs` while every `ui/` module used
+/// `cx.theme().mono_font_family` — the same value, two ways of saying it. A
+/// user-configurable font would have changed 21 sites and silently left 56
+/// behind, which is exactly the drift this constant prevents.
+pub const MONO_FONT_FAMILY: &str = "Lilex";
+
+/// The display family for run titles and section headlines.
+///
+/// Separate from `Theme::font_family` (`IBM Plex Sans`, the body face) and from
+/// [`MONO_FONT_FAMILY`]: a headline at 18–23px wants a display cut. Same reason
+/// as the mono constant — one owner, so a font change is one edit rather than
+/// a grep with survivors.
+pub const DISPLAY_FONT_FAMILY: &str = "SF Pro Display";
+
 pub const fn native_font_family() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -481,6 +498,44 @@ pub fn border_width() -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{Appearance, DesktopTheme, color, palette};
+
+    /// A face literal spelled at a render site cannot follow a token change.
+    ///
+    /// `root.rs` used to carry 56 `"Lilex"` and 6 `"SF Pro Display"` literals
+    /// while the `ui/` modules used the theme token. Both now resolve through
+    /// [`super::MONO_FONT_FAMILY`] / [`super::DISPLAY_FONT_FAMILY`], so a font
+    /// change is one edit instead of a grep with stragglers.
+    #[test]
+    fn font_literals_live_only_in_this_module() {
+        for (file, source) in [
+            ("root.rs", include_str!("root.rs")),
+            ("ui/ansi.rs", include_str!("ui/ansi.rs")),
+            ("ui/mermaid.rs", include_str!("ui/mermaid.rs")),
+            (
+                "ui/trajectory_pane.rs",
+                include_str!("ui/trajectory_pane.rs"),
+            ),
+        ] {
+            for literal in ["\"Lilex\"", "\"SF Pro Display\""] {
+                assert!(
+                    !source.contains(literal),
+                    "{file} spells the font family inline ({literal}); \
+                     use theme::MONO_FONT_FAMILY / DISPLAY_FONT_FAMILY"
+                );
+            }
+        }
+    }
+
+    /// The tokens are the values `apply` installs, so they cannot drift apart.
+    ///
+    /// The literal moved out of `apply` and into [`super::MONO_FONT_FAMILY`];
+    /// this pins the value so a "cleanup" that retypes the string in `apply`
+    /// fails here rather than silently forking the face.
+    #[test]
+    fn the_font_tokens_hold_the_faces_the_shell_was_built_for() {
+        assert_eq!(super::MONO_FONT_FAMILY, "Lilex");
+        assert_eq!(super::DISPLAY_FONT_FAMILY, "SF Pro Display");
+    }
 
     #[test]
     fn contrast_and_transparency_helpers_have_solid_fallbacks() {

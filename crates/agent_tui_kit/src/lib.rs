@@ -9,17 +9,19 @@
 //!   [`bridge::AgentBridge`] implementation.
 //!
 //! The kit depends only on `tact_protocol` (the types-only wire contract) and
-//! the ratatui/crossterm family. It never depends on a concrete agent.
+//! the ratatui family. It never depends on a concrete agent.
 //!
 //! Rendering architecture: `docs/tui_rendering.md`.
 //!
-//! # Status
+//! # Shape
 //!
-//! [`Component`] covers state, update intake and key handling; the host paints
-//! from component state. See `crates/tui/src/render/` for the drawing side.
+//! [`state::TuiSessionLog`] owns everything an agent update writes — plan,
+//! tool cards, stream parse state, status-bar stats, sticky panels — and takes
+//! the shared log so a card owns its rows from the moment it exists. Hosts
+//! keep the log and paint from the session's typed sub-states; there is no
+//! registry, no type erasure, and no event outbox between the two.
 
 pub mod bridge;
-pub mod components;
 pub mod i18n;
 pub mod protocol;
 pub mod render;
@@ -27,33 +29,8 @@ pub mod state;
 pub mod theme;
 pub mod widgets;
 
-use crossterm::event::KeyEvent;
-
-/// Cross-component access: the minimal shared surface a component may touch.
-///
-/// Components **never** see each other's state. Shared state lives here and is
-/// owned by the shell / the `LogCoordinator` (priority-0 component).
-///
-/// TODO(Phase 3): add `theme: &'a Theme`, `messages: &'a Messages`,
-/// `scroll: &'a mut LogScroll` when those modules move into the kit.
-pub struct Ctx<'a> {
-    /// Shared log rows (user/assistant/system) — owned by the coordinator.
-    pub log: &'a mut LogCoordinator,
-    /// Current keyboard input mode, deciding how key presses are interpreted.
-    pub input_mode: InputMode,
-    /// Messages queued while the agent is busy (submitted on idle).
-    pub pending: &'a mut PendingQueue,
-    /// Outbox for parsed stream events: components push, the shell applies
-    /// them to the log/UI after the update dispatch.
-    pub stream_events: &'a mut Vec<crate::state::StreamEvent>,
-    /// Outbox for tool-lifecycle events (placeholder-row allocation/resize/
-    /// finalize): the `ToolComponent` pushes, the shell applies the log
-    /// side effects (phys_idx allocation, gap rows, scroll) after dispatch.
-    pub tool_events: &'a mut Vec<crate::components::tool::ToolEvent>,
-}
-
-/// Shared-log ownership + model (priority-0 component), re-exported at the
-/// crate root because hosts build a [`Ctx`] from them.
+/// Shared-log ownership + model, re-exported at the crate root because hosts
+/// build a session over them.
 pub use state::{InputMode, LogCoordinator, LogItem, LogItemKind, SystemMsgStyle};
 
 /// A message queued while the agent is busy (Codex-style submit-on-idle).
@@ -67,68 +44,4 @@ pub struct PendingMessage {
     pub display: String,
     /// Text dispatched to the agent as the `SubmitTask` payload.
     pub agent_task: String,
-}
-
-/// Messages queued while the agent is busy.
-///
-/// TODO(Phase 1): moves from `App::pending_messages` (draft payload `String`;
-/// the real `PendingMessage` carries more metadata).
-#[derive(Default)]
-pub struct PendingQueue {
-    pub items: Vec<PendingMessage>,
-}
-
-/// A self-contained UI unit: state, update intake and key handling.
-///
-/// The registry dispatches updates and keys. Drawing is not part of this
-/// contract: each shell reads the component state it needs through
-/// [`Component::as_any`] and paints it, because the panels share one log
-/// surface and a component cannot lay itself out against that alone.
-///
-/// `U` defaults to [`protocol::AgentUpdate`]; hosts that emit a different
-/// update enum implement `Component<TheirUpdate>` and map at the boundary.
-///
-/// `Send` is required so hosts can move a shell holding a `ComponentRegistry`
-/// onto a worker task (Tact's `run_tui` runs on a `tokio::spawn`).
-pub trait Component<U = protocol::AgentUpdate>: 'static + Send {
-    /// Handle one protocol update. Returns `true` if the frame must repaint.
-    fn on_update(&mut self, update: &U, ctx: &mut Ctx<'_>) -> bool;
-
-    /// Handle a key event. Returns `true` if consumed (stops bubbling).
-    fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> bool {
-        let _ = (key, ctx);
-        false
-    }
-
-    /// Update/key ordering priority; lower runs first (coordinator = 0).
-    fn priority(&self) -> u8 {
-        100
-    }
-
-    /// Downcast support: the shell needs to read a component's state for
-    /// rendering (state lives in the component, render reads it).
-    fn as_any(&self) -> &dyn std::any::Any;
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
-}
-
-impl<U: 'static> Component<U> for Box<dyn Component<U>> {
-    fn on_update(&mut self, update: &U, ctx: &mut Ctx<'_>) -> bool {
-        (**self).on_update(update, ctx)
-    }
-
-    fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> bool {
-        (**self).on_key(key, ctx)
-    }
-
-    fn priority(&self) -> u8 {
-        (**self).priority()
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        (**self).as_any()
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        (**self).as_any_mut()
-    }
 }

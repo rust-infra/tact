@@ -22,13 +22,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::worktree_store::{SqliteWorktreeStore, WorktreeStore};
 
+/// The persisted lifecycle state of a tracked worktree.
+///
+/// A lane is either present (active) or its tracking row is deleted, so
+/// `Active` is the only stored state. The enum keeps the `worktrees.status`
+/// column from accepting arbitrary strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeStatus {
+    Active,
+}
+
+impl WorktreeStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+        }
+    }
+}
+
+impl std::str::FromStr for WorktreeStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "active" => Ok(Self::Active),
+            other => anyhow::bail!("unknown worktree status {other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeRecord {
     pub name: String,
     pub path: String,
     pub branch: String,
     pub task_id: Option<u64>,
-    pub status: String,
+    pub status: WorktreeStatus,
 }
 
 pub struct WorktreeManager {
@@ -161,7 +191,7 @@ impl WorktreeManager {
             path: dir.display().to_string(),
             branch,
             task_id,
-            status: "active".to_string(),
+            status: WorktreeStatus::Active,
         };
         // Concurrent duplicate: the UNIQUE name constraint rejects the row.
         if !self.store.create_worktree(&record, &session_id).await? {
@@ -325,6 +355,18 @@ impl SharedWorktreeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_status_keeps_its_wire_string() {
+        assert_eq!(
+            serde_json::to_string(&WorktreeStatus::Active).unwrap(),
+            "\"active\""
+        );
+        assert_eq!(
+            "active".parse::<WorktreeStatus>().unwrap(),
+            WorktreeStatus::Active
+        );
+    }
     use crate::tool::test_support::test_context;
 
     #[test]

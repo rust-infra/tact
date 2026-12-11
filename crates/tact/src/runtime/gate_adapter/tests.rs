@@ -3,13 +3,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tact_agent_api::{
-    AgentContentBlock, ResourceAccess, RunContext, RunId, SessionRef, ToolCall, ToolDescriptor,
-    ToolDirective, ToolError, ToolExecutionError, ToolExecutionErrorKind, ToolExecutionResult,
-    ToolExecutionStatus, ToolGate, ToolGateContext, ToolOutcome, ToolResolver,
+    AgentContentBlock, AgentMessage, AgentRole, MessageOrigin, ResourceAccess, RunContext, RunId,
+    SessionRef, ToolCall, ToolDescriptor, ToolDirective, ToolError, ToolExecutionError,
+    ToolExecutionErrorKind, ToolExecutionResult, ToolExecutionStatus, ToolGate, ToolGateContext,
+    ToolOutcome, ToolPermissionPrompt, ToolPolicy, ToolPresentation, ToolResolver, ToolRisk,
+    ToolSensitive, ToolSensitiveKind, ToolSensitiveTier,
 };
-use tact_llm::{Message, Role};
 use tact_protocol::{AgentUpdate, UiResponse, UpdateSink};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -92,34 +93,16 @@ impl ToolResolver for PolicyResolver {
             .unwrap_or_default();
         let credential = path.contains(".ssh/") || path.ends_with("id_ed25519");
         let risk = if call.name == "high_risk" || call.name.starts_with("mcp__danger__") {
-            "high"
+            ToolRisk::High
         } else if call.name == "write_file" {
-            "write"
+            ToolRisk::Write
         } else {
-            "read"
+            ToolRisk::Read
         };
-        let sensitive = credential.then(|| {
-            json!({
-                "tier": "credential",
-                "kind": "private_key",
-                "matched": path,
-            })
-        });
-        let metadata = json!({
-            "kind": "native",
-            "stable_name": call.name,
-            "risk": risk,
-            "permission_prompt": {"kind": "path", "field": "path"},
-            "sensitive": sensitive,
-            "redaction_target": path,
-            "auto_approved": false,
-            "arg_full": call.input.to_string(),
-            "arg_summary": path,
-            "presentation": {
-                "kind": "generic",
-                "label": call.name,
-                "detail": "result",
-            },
+        let sensitive = credential.then(|| ToolSensitive {
+            tier: ToolSensitiveTier::Credential,
+            kind: ToolSensitiveKind::PrivateKey,
+            matched: path.to_string(),
         });
         Ok(ResolvedToolCall {
             call_id: call.id.clone(),
@@ -129,7 +112,20 @@ impl ToolResolver for PolicyResolver {
             descriptor: ToolDescriptor {
                 name: call.name.clone(),
                 description: "test policy tool".into(),
-                metadata,
+                policy: ToolPolicy {
+                    stable_name: call.name.clone(),
+                    risk,
+                    permission_prompt: ToolPermissionPrompt::Path {
+                        field: "path".into(),
+                    },
+                    sensitive,
+                    redaction_target: (!path.is_empty()).then(|| path.to_string()),
+                    auto_approved: false,
+                    arg_full: call.input.to_string(),
+                    arg_summary: path.to_string(),
+                    presentation: ToolPresentation::generic(call.name.clone()),
+                },
+                metadata: Value::Null,
             },
         })
     }
@@ -218,8 +214,8 @@ fn call(name: &str, path: &str) -> ToolCall {
     }
 }
 
-fn transcript_message() -> Message {
-    Message::new_text(Role::User, "hello")
+fn transcript_message() -> AgentMessage {
+    AgentMessage::text(AgentRole::User, MessageOrigin::User, "hello")
 }
 
 #[tokio::test]
