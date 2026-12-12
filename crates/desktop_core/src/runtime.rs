@@ -94,24 +94,36 @@ enum Backend {
     AcpSubprocess,
 }
 
-/// Read the backend out of `TACT_DESKTOP_ACP`.
+/// The backend named by `TACT_DESKTOP_ACP`'s value.
 ///
 /// `1` or `inprocess` runs the agent in this process; `subprocess` (or `process`)
 /// spawns it. Anything else — including `0` and an unset variable — keeps the
 /// direct host. The subprocess value is the only one that needs a packaged
 /// `tact-acp` binary, which is why it is not the default.
-#[cfg(feature = "acp-host")]
-fn backend_from_env() -> Backend {
-    match std::env::var("TACT_DESKTOP_ACP").ok().as_deref() {
-        Some("subprocess" | "process") => Backend::AcpSubprocess,
-        Some(value) if value != "0" => Backend::AcpInProcess,
-        _ => Backend::Direct,
+fn backend_from(value: Option<&str>) -> Backend {
+    #[cfg(feature = "acp-host")]
+    {
+        match value {
+            Some("subprocess" | "process") => Backend::AcpSubprocess,
+            Some(value) if value != "0" => Backend::AcpInProcess,
+            _ => Backend::Direct,
+        }
+    }
+    #[cfg(not(feature = "acp-host"))]
+    {
+        let _ = value;
+        Backend::Direct
     }
 }
 
+#[cfg(feature = "acp-host")]
+fn backend_from_env() -> Backend {
+    backend_from(std::env::var("TACT_DESKTOP_ACP").ok().as_deref())
+}
+
 #[cfg(not(feature = "acp-host"))]
-const fn backend_from_env() -> Backend {
-    Backend::Direct
+fn backend_from_env() -> Backend {
+    backend_from(None)
 }
 
 #[async_trait]
@@ -191,11 +203,8 @@ mod tests {
 
     #[test]
     fn an_unset_override_keeps_the_direct_host() {
-        // SAFETY: this test owns the variable for its duration and nothing else
-        // in this crate reads it.
-        unsafe { std::env::remove_var("TACT_DESKTOP_ACP") };
         assert_eq!(
-            backend_from_env(),
+            backend_from(None),
             Backend::Direct,
             "an unset variable must leave the direct host in charge"
         );
@@ -204,32 +213,26 @@ mod tests {
     #[cfg(feature = "acp-host")]
     #[test]
     fn the_acp_backend_is_chosen_by_name() {
-        // SAFETY: this test owns the variable for its duration and nothing else
-        // in this crate reads it.
-        unsafe { std::env::set_var("TACT_DESKTOP_ACP", "1") };
         assert_eq!(
-            backend_from_env(),
+            backend_from(Some("1")),
             Backend::AcpInProcess,
             "opting in must not require a packaged binary"
         );
-
-        // SAFETY: see above.
-        unsafe { std::env::set_var("TACT_DESKTOP_ACP", "subprocess") };
         assert_eq!(
-            backend_from_env(),
+            backend_from(Some("subprocess")),
             Backend::AcpSubprocess,
             "the subprocess transport must be requested by name"
         );
-
-        // SAFETY: see above.
-        unsafe { std::env::set_var("TACT_DESKTOP_ACP", "0") };
         assert_eq!(
-            backend_from_env(),
+            backend_from(Some("process")),
+            Backend::AcpSubprocess,
+            "`process` is the documented alias"
+        );
+        assert_eq!(
+            backend_from(Some("0")),
             Backend::Direct,
             "an explicit 0 must keep the direct host"
         );
-
-        // SAFETY: see above.
-        unsafe { std::env::remove_var("TACT_DESKTOP_ACP") };
+        assert_eq!(backend_from(None), Backend::Direct);
     }
 }
