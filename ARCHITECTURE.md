@@ -601,6 +601,7 @@ The runtime builds the system prompt via `SystemPrompt` (Tera template in `crate
 | Memory | `~/.tact/projects/<repo>/memory/*.md` via `MemoryManager` (one directory per git repository, shared across its worktrees). Only `MEMORY.md` is injected; bodies via `load_memory` |
 | CLAUDE.md | `~/.claude/CLAUDE.md`, project `CLAUDE.md`, optional subdir — **cached once per session** |
 | AGENTS.md | project `AGENTS.md` (and cwd if it differs), injected via `additional` — **cached once per session** |
+| Task planning | `TASK_PLANNING_GUIDANCE` (`crates/tact/src/task/mod.rs`) when `task_create` is in the tool set; subagents and custom toolsets do not get it |
 | **Dynamic context** | `load_dynamic_context()` — date, workdir, model, platform, **Project structure** |
 
 ### Project structure snapshot

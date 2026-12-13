@@ -547,6 +547,12 @@ ghost 边。</p>
 <p><code>task_update</code>
 的状态字符串：<code>pending</code>、<code>in_progress</code>、<code>completed</code>、<code>deleted</code>（通过
 <code>strum</code> 的 snake_case）。</p>
+<p>当主 agent 的工具集包含 <code>task_create</code> 时，系统提示词会注入
+<code>TASK_PLANNING_GUIDANCE</code>（定义在
+<code>crates/tact/src/task/mod.rs</code>）：3 步以上先建清单，开始一项标
+<code>in_progress</code>，完成标 <code>completed</code>，用
+<code>addBlockedBy</code> 表达依赖，压缩/重启后用 <code>task_list</code>
+恢复。subagent 工具集不含任务工具，因此不注入。</p>
 <p>Task 可以通过 <code>goal_id</code> 关联一个持久
 Goal；<code>SharedTaskManager::list_for_goal</code> 只返回该 Goal
 下未软删除的记录，并保留依赖边。旧数据库通过幂等
