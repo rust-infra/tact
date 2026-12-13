@@ -469,6 +469,10 @@
 # Constraints that must be adhered to
 - ...
 
+# Task planning
+
+&lt;工具集含 task_create 时注入；否则整节不出现&gt;
+
 # Memory guidance
 ...
 
@@ -512,6 +516,12 @@
 <td>静态</td>
 </tr>
 <tr>
+<td><code>task_planning</code></td>
+<td><code>TASK_PLANNING_GUIDANCE</code>（<code>task/mod.rs</code>，仅当工具集含
+<code>task_create</code>）</td>
+<td>静态</td>
+</tr>
+<tr>
 <td><code>memory_guidance</code></td>
 <td>常量提示文本</td>
 <td>静态</td>
@@ -551,6 +561,12 @@
 描述不得把自己的调用写成强制」。第二段是 <code>load_skill</code>
 不被滥用的依据，改模板时别只搬第一段。Responses provider 使用
 <code>responses_system_prompt_template.md</code>，两段都在。</p>
+<p><code># Task planning</code> 只在工具集包含
+<code>task_create</code> 时注入（内容为
+<code>TASK_PLANNING_GUIDANCE</code>）：3 步以上先建清单、开始前标
+<code>in_progress</code>、完成后标 <code>completed</code>、用
+<code>addBlockedBy</code> 表达依赖，并在压缩或重启后用
+<code>task_list</code> 恢复。subagent 工具集没有任务工具，因此不会白付这段 token。</p>
 <hr />
 <h2 id="3-代码地图">3. 代码地图</h2>
 <h3 id="31-模板与渲染">3.1 模板与渲染</h3>
