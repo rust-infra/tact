@@ -375,6 +375,7 @@
 </div>
 <div class="toc-group">
 <ol class="toc-list">
+<li class="toc-l2"><a href="#2026-12-13--acp-%E5%85%A8%E9%83%A8%E4%BB%BB%E5%8A%A1%E5%AE%8C%E6%88%90%E5%90%8E%E8%AE%A1%E5%88%92%E5%8D%A1%E7%89%87%E4%BB%8D%E5%81%9C%E7%95%99%E5%9C%A8-3-3" title="2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3"><span class="toc-label">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</span></a></li>
 <li class="toc-l2"><a href="#2026-11-27--windows-%E4%B8%8A%E6%97%A0%E6%B3%95%E8%AF%BB%E5%8F%96%E8%BF%9B%E7%A8%8B%E8%BA%AB%E4%BB%BD" title="2026-11-27 — Windows 上无法读取进程身份"><span class="toc-label">2026-11-27 — Windows 上无法读取进程身份</span></a></li>
 <li class="toc-l2"><a href="#2026-11-21--tui-%E5%9B%BA%E5%AE%9A%E5%9C%A8%E6%97%A5%E5%BF%97%E9%A1%B6%E9%83%A8%E7%9A%84%E7%94%A8%E6%88%B7-prompt" title="2026-11-21 — TUI：把当前回合的 prompt 固定在日志顶部"><span class="toc-label">2026-11-21 — TUI：把当前回合的 prompt 固定在日志顶部</span></a></li>
 <li class="toc-l2"><a href="#2026-11-21--try-again-%E7%BB%AD%E8%B7%91%E8%A2%AB%E4%B8%AD%E6%96%AD%E7%9A%84%E5%9B%9E%E5%90%88" title="2026-11-21 — /try-again：续跑被中断的回合"><span class="toc-label">2026-11-21 — /try-again：续跑被中断的回合</span></a></li>
@@ -848,6 +849,22 @@ bugfix日志</strong>，记录有用户可见或 API
 <a href="../ARCHITECTURE.md"><code>ARCHITECTURE.md</code></a> 和对应章节，
 更早的设计与实施记录保存在 Git 历史中。正文中出现的旧 spec / plan
 文件名只用于标识当时的修订，文件本身已删除。</p>
+<h2 id="2026-12-13--acp-全部任务完成后计划卡片仍停留在-3-3">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</h2>
+<p><strong>现象：</strong> T3 的待办面板在任务被逐个完成（而不是被删除）之后，
+仍停在最后一份清单上，显示类似「Tasks 3/3」；进入下一轮也不会消失。</p>
+<p><strong>根因：</strong> ACP 的计划更新是整体替换，但计划只能用
+<code>plan_removed</code> 结束。<code>plan_entries</code> 把
+<code>Completed</code> 任务也映射成计划项，所以「全部完成」快照仍会发布一份
+非空列表；客户端看到内容未变，便继续保留最后一份计划。</p>
+<p><strong>决策：</strong> 新增 <code>plan_entries_for_client</code>：快照里没有
+<code>Pending</code> 或 <code>InProgress</code> 任务时返回空列表，让
+<code>publish_plan</code> 走 <code>plan_message</code> 的移除分支；只要还有
+开放任务，已完成步骤仍随计划一起显示，与 TUI 任务面板的可见性规则一致。</p>
+<p><strong>验证：</strong> 两条单元测试分别钉住「全部完成 → 空列表 → 移除」与
+「完成 + 待办 → 保留已完成步骤」；<code>scripts/check-rust.sh</code>
+全量通过（含 book 检查）。</p>
+<p><strong>代码位置：</strong><code>crates/tact-acp/src/lib.rs</code>（
+<code>plan_entries_for_client</code>、<code>publish_plan</code>）。</p>
 <h2 id="2026-11-27--windows-上无法读取进程身份">2026-11-27 — Windows 上无法读取进程身份</h2>
 <p><strong>现象：</strong> Windows 桌面构建打开任何会话都在 ACP 的
 <code>session/new</code> 阶段失败，报

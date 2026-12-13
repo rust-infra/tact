@@ -1243,6 +1243,28 @@ fn plan_entries(tasks: &[TaskSnapshot]) -> Vec<(String, schema::PlanEntryStatus)
         .collect()
 }
 
+/// The entries a client should hold for this snapshot.
+///
+/// A task list with nothing left to do is not a plan the client should keep
+/// showing: the TUI hides its task panel under the same rule, and ACP has one
+/// stable plan id whose only dismissal is `plan_removed`. Returning an empty
+/// list here lets `publish_plan` retire the plan once the last open task
+/// completes, while still carrying completed steps alongside open ones during
+/// a run.
+fn plan_entries_for_client(tasks: &[TaskSnapshot]) -> Vec<(String, schema::PlanEntryStatus)> {
+    let has_open = tasks.iter().any(|task| {
+        matches!(
+            task.status,
+            TaskStatusSnapshot::Pending | TaskStatusSnapshot::InProgress
+        )
+    });
+    if has_open {
+        plan_entries(tasks)
+    } else {
+        Vec::new()
+    }
+}
+
 /// `_meta` key carrying the structured Goal list beside the Goal notice text.
 ///
 /// ACP has no Goal update, and a Plan cannot hold one: a `PlanEntry` is a step
@@ -2350,11 +2372,12 @@ impl SessionActor {
     /// The task list is the only user-facing checklist Tact has, so it is what
     /// a client's todo panel should show. One stable plan id means each update
     /// replaces the previous list, which is the semantics ACP gives it — and a
-    /// task list that empties out must be *removed*, not replaced by an empty
-    /// list, or the client's todo panel keeps showing the last checklist
-    /// forever. That is the one place a plan is not just "replace contents".
+    /// task list that has nothing open must be *removed*, not replaced by a
+    /// list of completed entries, or the client's todo panel keeps showing the
+    /// last checklist forever. The TUI hides its task panel under the same
+    /// rule; `plan_entries_for_client` applies it to the ACP payload.
     fn publish_plan(&mut self, tasks: &[TaskSnapshot]) {
-        let next = plan_entries(tasks);
+        let next = plan_entries_for_client(tasks);
         match plan_message(self.last_plan.as_deref(), &next) {
             PlanMessage::Unchanged => {}
             PlanMessage::Remove => {
@@ -5361,6 +5384,61 @@ mod tests {
             plan_message(Some(&current), &[]),
             PlanMessage::Remove
         ));
+    }
+
+    /// A finished checklist is not a live plan: when every task is completed,
+    /// the next snapshot is empty so `publish_plan` retires the client plan.
+    #[test]
+    fn an_all_completed_task_list_retires_the_plan() {
+        let tasks = [
+            TaskSnapshot {
+                id: 1,
+                subject: "done".to_string(),
+                status: TaskStatusSnapshot::Completed,
+                ..TaskSnapshot::default()
+            },
+            TaskSnapshot {
+                id: 2,
+                subject: "also done".to_string(),
+                status: TaskStatusSnapshot::Completed,
+                ..TaskSnapshot::default()
+            },
+        ];
+        let next = plan_entries_for_client(&tasks);
+        assert!(next.is_empty());
+
+        let current = [("done".to_string(), schema::PlanEntryStatus::Completed)];
+        assert!(matches!(
+            plan_message(Some(&current), &next),
+            PlanMessage::Remove
+        ));
+    }
+
+    /// Completed steps stay visible while at least one task is still open; the
+    /// plan is only retired once the work is actually finished.
+    #[test]
+    fn completed_steps_stay_in_an_active_plan() {
+        let tasks = [
+            TaskSnapshot {
+                id: 1,
+                subject: "done".to_string(),
+                status: TaskStatusSnapshot::Completed,
+                ..TaskSnapshot::default()
+            },
+            TaskSnapshot {
+                id: 2,
+                subject: "next".to_string(),
+                status: TaskStatusSnapshot::Pending,
+                ..TaskSnapshot::default()
+            },
+        ];
+        assert_eq!(
+            plan_entries_for_client(&tasks),
+            vec![
+                ("done".to_string(), schema::PlanEntryStatus::Completed),
+                ("next".to_string(), schema::PlanEntryStatus::Pending),
+            ]
+        );
     }
 
     /// A client that never saw a plan has nothing to remove, so an empty list
