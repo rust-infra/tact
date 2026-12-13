@@ -23,7 +23,7 @@ pub struct TaskCreateInput {
 
 pub const TASK_CREATE_METADATA: ToolMetadata = ToolMetadata::task_write(
     "task_create",
-    "Create a new persistent task.",
+    "Create a new persistent task. Use at the start of multi-step work (3+ steps) to record the plan.",
     "📋 Task",
     TaskOperation::Create,
 );
@@ -91,7 +91,7 @@ pub struct TaskListInput {}
 
 pub const TASK_LIST_METADATA: ToolMetadata = ToolMetadata::task_read(
     "task_list",
-    "List all tasks with status summary.",
+    "List all tasks with status summary. Use to recover the plan after compaction or a restart.",
     "📋 Task",
     TaskOperation::List,
 );
@@ -122,7 +122,7 @@ pub struct TaskUpdateInput {
 
 pub const TASK_UPDATE_METADATA: ToolMetadata = ToolMetadata::task_write(
     "task_update",
-    "Update a task's status, owner, or dependencies.",
+    "Update a task's status, owner, or dependencies. Mark a task in_progress before starting it and completed when done.",
     "📋 Task",
     TaskOperation::Update,
 );

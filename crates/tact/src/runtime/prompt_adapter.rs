@@ -26,6 +26,7 @@ use crate::{
     memory::MemoryManager,
     prompt::{SystemPrompt, responses_prompt_template},
     skill::{SharedSkillRegistry, catalog_budget_chars, lock_skills},
+    task::TASK_PLANNING_GUIDANCE,
 };
 
 /// Prompt sections cached for the lifetime of one logical agent.
@@ -134,6 +135,9 @@ impl SystemPromptAssembler {
                 "If a tool result was truncated and you need the details, re-run the relevant tool (e.g., read_file)",
                 "For small edits to existing files, prefer edit_file over write_file; use write_file only for new files or complete rewrites",
             ]);
+        if let Some(guidance) = self.task_planning_guidance() {
+            prompt_builder.task_planning(guidance);
+        }
         if !assembled {
             return prompt_builder
                 .build()?
@@ -198,6 +202,14 @@ impl SystemPromptAssembler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .caches
             .clone()
+    }
+
+    /// Task-planning guidance is only useful when the model can actually call
+    /// the task tools; subagents and custom toolsets must not pay for it.
+    fn task_planning_guidance(&self) -> Option<&'static str> {
+        self.tool_names
+            .contains("task_create")
+            .then_some(TASK_PLANNING_GUIDANCE)
     }
 
     fn context_advisory(&self, state: &ContextView<'_>) -> Option<String> {
@@ -290,6 +302,56 @@ mod tests {
         assert!(
             estimate_agent_context_tokens(&[message])
                 <= MESSAGE_OVERHEAD_TOKENS + BLOCK_OVERHEAD_TOKENS + IMAGE_TOKEN_ESTIMATE
+        );
+    }
+
+    fn assembler_with_tools(names: &[&str]) -> SystemPromptAssembler {
+        let specs = names
+            .iter()
+            .map(|name| ToolSpec {
+                name: (*name).to_string(),
+                description: Some(String::new()),
+                input_schema: serde_json::json!({"type": "object"}),
+            })
+            .collect::<Vec<_>>();
+        assembler_with_specs(&specs)
+    }
+
+    fn assembler_with_specs(specs: &[ToolSpec]) -> SystemPromptAssembler {
+        SystemPromptAssembler::new(
+            None,
+            false,
+            PathBuf::new(),
+            crate::config::test_support::resolved_config().agent,
+            Arc::new(Mutex::new(crate::skill::SkillRegistry::new(
+                Vec::<PathBuf>::new(),
+            ))),
+            Arc::new(Mutex::new(MemoryManager::new(PathBuf::new()))),
+            McpCatalogHandle::new(crate::mcp::MCPToolRouter::new()),
+            specs,
+            PromptCaches::default(),
+        )
+    }
+
+    #[test]
+    fn task_planning_guidance_follows_the_tool_set() {
+        assert!(
+            assembler_with_tools(&["read_file"])
+                .task_planning_guidance()
+                .is_none()
+        );
+
+        assert_eq!(
+            assembler_with_tools(&["task_create"]).task_planning_guidance(),
+            Some(TASK_PLANNING_GUIDANCE)
+        );
+
+        let subagent = crate::tool::subagent_toolset().tool_specs();
+        assert!(
+            assembler_with_specs(&subagent)
+                .task_planning_guidance()
+                .is_none(),
+            "subagents have no task tools, so the prompt must stay lean"
         );
     }
 }

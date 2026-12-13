@@ -34,6 +34,12 @@ Skill loading policy. Do not call `load_skill` for greetings, small talk, or ord
 {% endfor %}
 {% endif -%}
 
+{% if task_planning -%}
+# Task planning
+
+{{task_planning}}
+{% endif -%}
+
 {% if memory_guidance -%}
 # Memory guidance
 
