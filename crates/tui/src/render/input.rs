@@ -5,7 +5,13 @@
 //! adjustment, `[Cancel]` hit area, voice button hit area) plus the
 //! App-integration tests that render through the wrapper.
 
-use ratatui::{Frame, layout::Rect};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
+};
 
 use agent_tui_kit::render::input as kit_input;
 
@@ -19,6 +25,19 @@ pub(crate) fn render_input_box(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
+    // The agent's next-prompt line owns the top row; the kit owns the rest.
+    let content_area = if app.prompt_suggestion_lines() == 0 {
+        area
+    } else {
+        render_prompt_suggestions(frame, Rect::new(area.x, area.y, area.width, 1), app);
+        Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        )
+    };
+
     // Codex-style queued messages: the hint + "↳ message" rows sit above the
     // bordered input box, which shrinks to the remaining height.
     let pending_lines = if app.pending_messages.is_empty() {
@@ -27,13 +46,13 @@ pub(crate) fn render_input_box(frame: &mut Frame, area: Rect, app: &mut App) {
         (1 + app.pending_messages.len()).min(4) as u16
     };
     let input_area = if pending_lines == 0 {
-        area
+        content_area
     } else {
         Rect::new(
-            area.x,
-            area.y + pending_lines,
-            area.width,
-            area.height - pending_lines,
+            content_area.x,
+            content_area.y + pending_lines,
+            content_area.width,
+            content_area.height.saturating_sub(pending_lines),
         )
     };
 
@@ -53,7 +72,7 @@ pub(crate) fn render_input_box(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let ctx = app.render_ctx();
     let skill_names = skill_name_set(&app.skills_data);
-    let cancel_area = kit_input::render_input_box(frame, area, &ctx, &skill_names);
+    let cancel_area = kit_input::render_input_box(frame, content_area, &ctx, &skill_names);
     app.set_cancel_button_area(cancel_area);
     // Deliberately **not** `set_scroll_back_area` here: this runs after the Log
     // panel, and the pill on its bottom border owns that hit area. Writing it
@@ -64,6 +83,41 @@ pub(crate) fn render_input_box(frame: &mut Frame, area: Rect, app: &mut App) {
 pub(crate) fn render_command_line(frame: &mut Frame, area: Rect, app: &App) {
     let ctx = app.render_ctx();
     kit_input::render_command_line(frame, area, &ctx);
+}
+
+/// Draw the agent's next-prompt hint above the input box.
+///
+/// One dim line, at most two candidates: a terminal cannot offer the desktop's
+/// chips, and the full list would push the input off screen. `Tab` accepts the
+/// first; the hint says so.
+fn render_prompt_suggestions(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = area.width.saturating_sub(2) as usize;
+    if width == 0 {
+        return;
+    }
+    let suggestions = app
+        .prompt_suggestions
+        .iter()
+        .take(2)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    let text = super::util::truncate_to_width(&format!("↳ {suggestions}  (Tab)"), width);
+    let theme = app.theme;
+    let line = Line::from(Span::styled(
+        text,
+        Style::default()
+            .fg(theme.muted)
+            .bg(theme.input_box_bg)
+            .add_modifier(Modifier::DIM),
+    ));
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme.input_box_bg)),
+        area,
+    );
 }
 
 fn update_voice_button_area(app: &mut App, area: Rect) {
@@ -96,7 +150,7 @@ mod render_tests {
         super::test_harness::{buffer_text, make_app},
         render_input_box,
     };
-    use crate::widgets::state::{App, SkillEntry, VoicePhase, VoiceState};
+    use crate::widgets::state::{App, SkillEntry, Status, VoicePhase, VoiceState};
 
     /// Draw the input box and return its text plus the buffer, so a test can
     /// assert on styling as well as content.
@@ -126,6 +180,35 @@ mod render_tests {
             "below the minimum width the hint would overwrite the title:\n{text}"
         );
         assert!(text.contains("Input"), "the title is still there:\n{text}");
+    }
+
+    #[test]
+    fn next_prompt_hint_renders_above_the_input() {
+        let mut app = make_app();
+        app.status = Status::Done;
+        app.prompt_suggestions = vec!["Review the diff".into(), "Run the tests".into()];
+
+        let (text, _) = draw_input(&mut app, 80);
+
+        assert!(text.contains("Review the diff"), "{text}");
+        assert!(text.contains("Run the tests"), "{text}");
+        assert!(text.contains("(Tab)"), "{text}");
+    }
+
+    #[test]
+    fn next_prompt_hint_yields_to_typing() {
+        let mut app = make_app();
+        app.status = Status::Done;
+        app.prompt_suggestions = vec!["Review the diff".into()];
+        app.input = "typing".into();
+        app.input_cursor = app.input.len();
+
+        let (text, _) = draw_input(&mut app, 80);
+
+        assert!(
+            !text.contains("Review the diff"),
+            "a non-empty draft owns the input area:\n{text}"
+        );
     }
 
     #[test]

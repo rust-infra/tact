@@ -148,6 +148,9 @@ pub struct App {
     /// Messages queued while the agent is busy (Codex-style "submit after the
     /// current task"); auto-submitted on Idle/Done, or immediately on Esc.
     pub(crate) pending_messages: Vec<PendingMessage>,
+    /// The agent's predicted next prompts, shown above the input box while it
+    /// is empty. Session-scoped and ephemeral: a new run clears it.
+    pub(crate) prompt_suggestions: Vec<String>,
     pub(crate) cmd_line: String,
     /// Model context window in tokens (from agent config `model_context_window`).
     pub(crate) model_context_window: Option<usize>,

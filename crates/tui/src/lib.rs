@@ -386,7 +386,9 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
                 // Pending (Codex-style queued) messages add a hint row plus one
                 // row per queued message above the input box.
                 let pending_lines = app.pending_display_lines();
-                let input_height = input_lines + 2 + pending_lines;
+                // The agent's next-prompt line sits above the input box too.
+                let suggestion_lines = app.prompt_suggestion_lines();
+                let input_height = input_lines + 2 + pending_lines + suggestion_lines;
                 let bottom_height = 2u16;
                 // One layout for the whole frame: the log rect the scrollbar
                 // maths reads and the rects the renderers draw into must come

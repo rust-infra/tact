@@ -664,7 +664,8 @@ impl TrajectoryLog {
             | AgentUpdate::PopupMarkdown { .. }
             | AgentUpdate::SurfaceSnapshot { .. }
             | AgentUpdate::BackgroundTaskFinished { .. }
-            | AgentUpdate::SubagentFinished { .. } => {}
+            | AgentUpdate::SubagentFinished { .. }
+            | AgentUpdate::PromptSuggestions { .. } => {}
         }
     }
 

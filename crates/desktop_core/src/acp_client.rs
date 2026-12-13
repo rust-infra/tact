@@ -360,10 +360,22 @@ impl AcpClientHost {
                 )
                 .connect_with(transport, async move |connection| {
                     let initialize = connection
-                        .send_request(schema::InitializeRequest::new(
-                            agent_client_protocol::schema::ProtocolVersion::V2,
-                            schema::Implementation::new("tact-desktop", env!("CARGO_PKG_VERSION")),
-                        ))
+                        .send_request(
+                            schema::InitializeRequest::new(
+                                agent_client_protocol::schema::ProtocolVersion::V2,
+                                schema::Implementation::new(
+                                    "tact-desktop",
+                                    env!("CARGO_PKG_VERSION"),
+                                ),
+                            )
+                            .capabilities(
+                                schema::ClientCapabilities::new().session(
+                                    schema::ClientSessionCapabilities::new().prompt_suggestions(
+                                        schema::PromptSuggestionsCapabilities::new(),
+                                    ),
+                                ),
+                            ),
+                        )
                         .block_task()
                         .await?;
                     if initialize.capabilities.session.is_none() {

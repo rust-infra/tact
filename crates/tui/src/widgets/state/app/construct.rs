@@ -73,6 +73,7 @@ impl App {
             input_cursor: 0,
             input_scroll: 0,
             pending_messages: Vec::new(),
+            prompt_suggestions: Vec::new(),
             cmd_line: String::new(),
             model_context_window: Some(200_000),
             log: LogCoordinator::default(),

@@ -332,6 +332,7 @@ impl App {
                 self.status = Status::Idle;
                 self.freeze_last_prompt_cost();
                 self.task_done_time = None;
+                self.prompt_suggestions.clear();
             }
             AgentUpdate::TaskIdle => {
                 // An out-of-band turn (a Goal activation) ended without going
@@ -343,6 +344,7 @@ impl App {
                 self.status = Status::Idle;
                 self.freeze_last_prompt_cost();
                 self.task_done_time = None;
+                self.prompt_suggestions.clear();
             }
             // Error handling. A truncated reply or a refusal is still a failed
             // turn for this log — the difference is which sentence it carries,
@@ -354,6 +356,7 @@ impl App {
                 self.add_system_message(msgs.error_tmpl.replace("{}", kind.message()));
                 self.status = Status::Idle;
                 self.freeze_last_prompt_cost();
+                self.prompt_suggestions.clear();
             }
             // Add system message
             AgentUpdate::Info(msg) => {
@@ -515,6 +518,14 @@ impl App {
             AgentUpdate::TasksChanged { tasks, reason } => {
                 self.on_tasks_changed_tail(tasks, reason);
             }
+            AgentUpdate::PromptSuggestions { suggestions } => {
+                self.prompt_suggestions = suggestions;
+            }
+            AgentUpdate::RunStarted { .. } => {
+                // A new activation invalidates the previous turn's prediction
+                // before its first token arrives.
+                self.prompt_suggestions.clear();
+            }
             // TokenUsage / ModelInfo / TurnStats → StatusBarComponent (dispatch).
             // ToolMeta → ToolComponent (dispatch).
             // StreamChunk → StreamComponent parse + apply_stream_events.
@@ -525,7 +536,6 @@ impl App {
             // The typed compaction lifecycle writes no row of its own: the
             // `Info` line sent beside it is the one that reaches the log.
             | AgentUpdate::Compaction(_)
-            | AgentUpdate::RunStarted { .. }
             | AgentUpdate::RunFinished { .. }
             | AgentUpdate::RunFailed { .. }
             | AgentUpdate::ToolMeta { .. }
@@ -666,7 +676,8 @@ impl App {
             | AgentUpdate::PopupMarkdown { .. }
             | AgentUpdate::RequestSelect { .. }
             | AgentUpdate::RequestMultiSelect { .. }
-            | AgentUpdate::UiResponseRejected { .. } => false,
+            | AgentUpdate::UiResponseRejected { .. }
+            | AgentUpdate::PromptSuggestions { .. } => false,
         }
     }
 

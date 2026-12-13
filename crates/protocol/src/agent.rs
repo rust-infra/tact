@@ -655,6 +655,13 @@ pub enum AgentUpdate {
     ToolTranscriptStream { tool_id: String, text: String },
     /// The entire task is complete
     TaskComplete(String),
+    /// The next prompts the agent predicts the user will send.
+    ///
+    /// Session-scoped: the list replaces the previous one, and an empty list
+    /// withdraws it. This is not transcript content — it is never persisted and
+    /// never replayed on resume. A frontend shows it where the next prompt is
+    /// written (the composer), not as part of the answer.
+    PromptSuggestions { suggestions: Vec<String> },
     /// The in-flight task was cancelled by the user. TUI must leave
     /// `Planning` / `Executing` so a new prompt can be submitted.
     /// Emitted by the command driver after `agent_loop` returns with

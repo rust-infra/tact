@@ -411,6 +411,20 @@ impl Agent {
         self
     }
 
+    /// Whether this session should publish next-prompt suggestions.
+    ///
+    /// The rules are local and cheap; this switch exists for a reader who
+    /// wants the hint gone, not for cost control. A frontend that never
+    /// advertised the ACP capability ignores the update regardless.
+    pub fn prompt_suggestions_enabled(&self) -> bool {
+        self.agent_settings.prompt_suggestions
+    }
+
+    /// How this session should produce next-prompt suggestions.
+    pub fn prompt_suggestion_mode(&self) -> crate::config::PromptSuggestionMode {
+        self.agent_settings.prompt_suggestions_mode
+    }
+
     /// Cap the number of LLM turns the agent loop will run (subagent runaway
     /// guard). `None` disables the cap.
     pub fn with_max_turns(mut self, max_turns: Option<u32>) -> Self {

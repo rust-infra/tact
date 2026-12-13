@@ -2675,6 +2675,13 @@ impl DesktopRoot {
         );
         let footer_status: Option<SharedString> =
             running.then(|| SharedString::from(self.text(TextKey::RunningEscInterrupts)));
+        let follow_ups = self
+            .snapshot
+            .composer
+            .suggestions
+            .iter()
+            .map(|text| SharedString::from(text.to_string()))
+            .collect::<Vec<_>>();
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_models(models, cx);
             if !current_model.is_empty() {
@@ -2692,6 +2699,7 @@ impl DesktopRoot {
             prompt.set_footer_status(footer_status, cx);
             prompt.set_submit(PromptSubmit::Plane, cx);
             prompt.set_mentions(mentions, cx);
+            prompt.set_follow_ups(follow_ups, cx);
         });
         self.sync_prompt_commands(cx);
     }
@@ -2750,6 +2758,11 @@ impl DesktopRoot {
     ) {
         match event {
             PromptBarEvent::Submit { submission, .. } => {
+                // The reader is sending the next prompt, so the previous
+                // turn's chips are stale before the host even acknowledges
+                // the submit. Clearing here avoids a frame where they sit
+                // above an empty composer.
+                prompt.update(cx, |prompt, cx| prompt.set_follow_ups(Vec::new(), cx));
                 let text = submission.text().trim().to_string();
                 if text.starts_with('/') {
                     self.execute_slash_text(&text, window, cx);
@@ -12977,6 +12990,7 @@ fn prompt_bar_labels(locale: tact_catalog::CatalogLocale) -> PromptBarLabels {
             failed_prefix: "Failed: ".into(),
             attachments: "Prompt attachments".into(),
             suggestions: "Prompt suggestions".into(),
+            follow_ups: "Next prompts".into(),
             attach: "Attach".into(),
             enhance: "Enhance".into(),
             cancel: "Cancel".into(),
@@ -12995,6 +13009,7 @@ fn prompt_bar_labels(locale: tact_catalog::CatalogLocale) -> PromptBarLabels {
             failed_prefix: "失败：".into(),
             attachments: "提示词附件".into(),
             suggestions: "提示词建议".into(),
+            follow_ups: "下一步".into(),
             attach: "附加".into(),
             enhance: "增强".into(),
             cancel: "取消".into(),

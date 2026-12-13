@@ -23,7 +23,7 @@ fn unique_workspace_name(prefix: &str) -> String {
     format!("{prefix}-{n}")
 }
 
-fn default_test_config() -> tact::config::ResolvedConfig {
+pub(crate) fn default_test_config() -> tact::config::ResolvedConfig {
     tact::config::ResolvedConfig {
         llm: tact::config::LlmSettings {
             provider: ProviderKind::OpenAi,
@@ -47,6 +47,8 @@ fn default_test_config() -> tact::config::ResolvedConfig {
             max_token_usage_bodies: tact::store::session_store::MAX_TOKEN_USAGE_BODIES,
             micro_compact_enabled: true,
             memory_enabled: true,
+            prompt_suggestions: true,
+            prompt_suggestions_mode: Default::default(),
             skill_body_auto_inject: false,
             skill_dirs: Vec::new(),
             skill_description_cap: tact::skill::DEFAULT_SKILL_DESCRIPTION_CAP,

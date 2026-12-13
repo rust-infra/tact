@@ -5,6 +5,20 @@ use tact_llm::{OpenAiProtocol, OpenAiReasoningEffort, ProviderInfo, ProviderKind
 
 use crate::permission::{CapabilityRisk, PermissionMode};
 
+/// How the host produces next-prompt suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSuggestionMode {
+    /// Local rules only; no extra model call.
+    #[default]
+    Rules,
+    /// Ask the model with a compact post-turn brief; fall back to the rules on
+    /// error, timeout, or an unparseable reply.
+    Model,
+    /// Never publish suggestions.
+    Off,
+}
+
 /// Top-level TOML config (`.tact/config.toml` or `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -197,6 +211,23 @@ pub struct AgentTomlConfig {
     /// is registered. Files under `~/.tact/projects/<slug>/memory` are never
     /// deleted by this switch.
     pub memory_enabled: Option<bool>,
+
+    /// Publish the agent's predicted next prompts after a successful turn
+    /// (default: true).
+    ///
+    /// The suggestion rules are local and cheap; they only fire on an
+    /// actionable artifact (an edit, a failed command, an open task, or the
+    /// active Goal). A frontend that did not advertise the ACP capability
+    /// ignores the update, so this switch is for a reader who wants the hint
+    /// gone everywhere.
+    pub prompt_suggestions: Option<bool>,
+
+    /// How suggestions are produced (default: `rules`).
+    ///
+    /// `model` adds one extra model call per successful turn and falls back to
+    /// the rules on error/timeout. `off` is equivalent to
+    /// `prompt_suggestions = false`.
+    pub prompt_suggestions_mode: Option<PromptSuggestionMode>,
 
     /// How many ordinary LLM-call request bodies `token_usages` keeps per
     /// session (default: 1).
@@ -511,6 +542,10 @@ pub struct AgentSettings {
     pub micro_compact_enabled: bool,
     /// Whether Tact's persistent memory is active (prompt + `save_memory`).
     pub memory_enabled: bool,
+    /// Whether the host publishes next-prompt suggestions after a turn.
+    pub prompt_suggestions: bool,
+    /// How those suggestions are produced.
+    pub prompt_suggestions_mode: PromptSuggestionMode,
     /// Request bodies kept per session in `token_usages` (see
     /// [`AgentTomlConfig::max_token_usage_bodies`]).
     pub max_token_usage_bodies: usize,
@@ -543,6 +578,8 @@ impl AgentSettings {
     /// field to `true` while this resolver defaulted it to `false`, so a fresh
     /// install offered a switch that read "on" and did nothing.
     pub const DEFAULT_MICRO_COMPACT_ENABLED: bool = false;
+    /// Built-in default for next-prompt suggestions.
+    pub const DEFAULT_PROMPT_SUGGESTIONS: bool = true;
 }
 
 #[derive(Debug, Clone)]

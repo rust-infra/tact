@@ -6,9 +6,9 @@ use super::{
     cli::CliArgs,
     instruction_sources::InstructionSources,
     types::{
-        AgentSettings, GoalSettings, LlmSettings, McpSettings, ProviderEntryToml, ResolvedConfig,
-        SubagentSettings, TactTomlConfig, ToolSettings, UiSettings, VisionImageSettings,
-        VoiceProvider, VoiceSettings,
+        AgentSettings, GoalSettings, LlmSettings, McpSettings, PromptSuggestionMode,
+        ProviderEntryToml, ResolvedConfig, SubagentSettings, TactTomlConfig, ToolSettings,
+        UiSettings, VisionImageSettings, VoiceProvider, VoiceSettings,
     },
 };
 use crate::permission::PermissionMode;
@@ -578,6 +578,8 @@ struct NonLlmSettings {
     snapshot_max_items: usize,
     micro_compact_enabled: bool,
     memory_enabled: bool,
+    prompt_suggestions: bool,
+    prompt_suggestions_mode: PromptSuggestionMode,
     max_token_usage_bodies: usize,
     skill_body_auto_inject: bool,
     skill_dirs: Vec<String>,
@@ -640,6 +642,11 @@ fn resolve_non_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<
     };
 
     let memory_enabled = toml_cfg.agent.memory_enabled.unwrap_or(true);
+    let prompt_suggestions = toml_cfg
+        .agent
+        .prompt_suggestions
+        .unwrap_or(AgentSettings::DEFAULT_PROMPT_SUGGESTIONS);
+    let prompt_suggestions_mode = toml_cfg.agent.prompt_suggestions_mode.unwrap_or_default();
 
     let max_token_usage_bodies = toml_cfg
         .agent
@@ -731,6 +738,8 @@ fn resolve_non_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<
         snapshot_max_items,
         micro_compact_enabled,
         memory_enabled,
+        prompt_suggestions,
+        prompt_suggestions_mode,
         max_token_usage_bodies,
         skill_body_auto_inject,
         skill_dirs,
@@ -784,6 +793,8 @@ pub(super) fn resolve_non_llm_settings(
             snapshot_max_items: non_llm.snapshot_max_items,
             micro_compact_enabled: non_llm.micro_compact_enabled,
             memory_enabled: non_llm.memory_enabled,
+            prompt_suggestions: non_llm.prompt_suggestions,
+            prompt_suggestions_mode: non_llm.prompt_suggestions_mode,
             max_token_usage_bodies: non_llm.max_token_usage_bodies,
             skill_body_auto_inject: non_llm.skill_body_auto_inject,
             skill_dirs: non_llm.skill_dirs,
@@ -1148,6 +1159,8 @@ pub(super) fn resolve_config(
             snapshot_max_items: non_llm.snapshot_max_items,
             micro_compact_enabled: non_llm.micro_compact_enabled,
             memory_enabled: non_llm.memory_enabled,
+            prompt_suggestions: non_llm.prompt_suggestions,
+            prompt_suggestions_mode: non_llm.prompt_suggestions_mode,
             max_token_usage_bodies: non_llm.max_token_usage_bodies,
             skill_body_auto_inject: non_llm.skill_body_auto_inject,
             skill_dirs: non_llm.skill_dirs,
@@ -2234,6 +2247,38 @@ model = "gpt-4o"
 
         let resolved = resolve_config(&empty_cli_args(), &toml_cfg, None).unwrap();
         assert!(!resolved.agent.memory_enabled);
+    }
+
+    #[test]
+    fn prompt_suggestions_default_on_and_can_be_disabled() {
+        let resolved = resolve_config(&empty_cli_args(), &openai_toml_config(), None).unwrap();
+        assert_eq!(
+            resolved.agent.prompt_suggestions,
+            AgentSettings::DEFAULT_PROMPT_SUGGESTIONS
+        );
+        assert!(resolved.agent.prompt_suggestions);
+
+        let mut toml_cfg = openai_toml_config();
+        toml_cfg.agent.prompt_suggestions = Some(false);
+        let resolved = resolve_config(&empty_cli_args(), &toml_cfg, None).unwrap();
+        assert!(!resolved.agent.prompt_suggestions);
+    }
+
+    #[test]
+    fn prompt_suggestions_mode_defaults_to_rules_and_parses_model() {
+        let resolved = resolve_config(&empty_cli_args(), &openai_toml_config(), None).unwrap();
+        assert_eq!(
+            resolved.agent.prompt_suggestions_mode,
+            PromptSuggestionMode::Rules
+        );
+
+        let mut toml_cfg = openai_toml_config();
+        toml_cfg.agent.prompt_suggestions_mode = Some(PromptSuggestionMode::Model);
+        let resolved = resolve_config(&empty_cli_args(), &toml_cfg, None).unwrap();
+        assert_eq!(
+            resolved.agent.prompt_suggestions_mode,
+            PromptSuggestionMode::Model
+        );
     }
 
     #[test]

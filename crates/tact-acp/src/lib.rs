@@ -101,6 +101,13 @@ pub async fn serve(
                         .is_some_and(|elicitation| elicitation.supports_form());
                     manager.set_elicitation_form(form);
                     manager.set_child_sessions(client_renders_child_sessions(&request.info));
+                    let prompt_suggestions = request
+                        .capabilities
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.prompt_suggestions.as_ref())
+                        .is_some();
+                    manager.set_prompt_suggestions(prompt_suggestions);
                     responder.respond(
                         schema::InitializeResponse::new(
                             request.protocol_version,
@@ -451,6 +458,9 @@ struct ManagerInner {
     /// Connection-scoped, captured once in `initialize`. ACP has one
     /// connection per process, so this is not per session.
     elicitation_form: AtomicBool,
+    /// Whether the client advertised `session.promptSuggestions`. Suggestions
+    /// must not be sent to a client that did not opt in.
+    prompt_suggestions: AtomicBool,
     /// Whether the client renders child sessions, also from `initialize`. A
     /// `OnceLock` rather than an atomic because there is no meaningful "unset"
     /// value to publish: before `initialize` no session exists.
@@ -476,6 +486,8 @@ struct SessionHandle {
 struct ClientSupport {
     /// The client advertised form elicitation.
     elicitation_form: bool,
+    /// The client advertised `session.promptSuggestions`.
+    prompt_suggestions: bool,
     /// The client renders ACP v2 child sessions.
     child_sessions: bool,
 }
@@ -507,6 +519,7 @@ impl ManagerInner {
     fn support(&self) -> ClientSupport {
         ClientSupport {
             elicitation_form: self.elicitation_form.load(Ordering::Acquire),
+            prompt_suggestions: self.prompt_suggestions.load(Ordering::Acquire),
             // `initialize` runs once per connection, so the first answer is the
             // one every session gets. A client that never identified itself
             // keeps the full protocol behaviour.
@@ -527,6 +540,7 @@ impl SessionManager {
                 next_message: Arc::new(AtomicU64::new(1)),
                 config_error,
                 elicitation_form: AtomicBool::new(false),
+                prompt_suggestions: AtomicBool::new(false),
                 child_sessions: OnceLock::new(),
             }),
         }
@@ -534,6 +548,12 @@ impl SessionManager {
 
     fn set_elicitation_form(&self, form: bool) {
         self.inner.elicitation_form.store(form, Ordering::Release);
+    }
+
+    fn set_prompt_suggestions(&self, supported: bool) {
+        self.inner
+            .prompt_suggestions
+            .store(supported, Ordering::Release);
     }
 
     fn set_child_sessions(&self, child_sessions: bool) {
@@ -2206,6 +2226,9 @@ impl SessionActor {
             AgentUpdate::TaskIdle => {
                 self.finish_turn(schema::StopReason::EndTurn, None);
             }
+            AgentUpdate::PromptSuggestions { suggestions } => {
+                self.publish_prompt_suggestions(&suggestions);
+            }
             AgentUpdate::Error(kind) => {
                 let text = kind.to_string();
                 self.notice(
@@ -2302,6 +2325,24 @@ impl SessionActor {
             | AgentUpdate::StepAdded(_) => {}
             other => debug!(%self.session_id, ?other, "unmapped Tact update"),
         }
+    }
+
+    /// Publish the next-prompt suggestions for this session.
+    ///
+    /// ACP gives the list session scope: each update replaces the previous one,
+    /// and an empty list withdraws it. Suggestions are not history — they are
+    /// never replayed by `session/resume` — so this deliberately does not go
+    /// through the transcript.
+    fn publish_prompt_suggestions(&self, suggestions: &[String]) {
+        if !self.support.prompt_suggestions {
+            return;
+        }
+        self.send(prompt_suggestions_update(suggestions));
+    }
+
+    /// Withdraw the previous suggestions before a new prompt starts.
+    fn withdraw_prompt_suggestions(&self) {
+        self.publish_prompt_suggestions(&[]);
     }
 
     /// Publish Tact's persistent task list as an ACP plan.
@@ -2774,6 +2815,10 @@ impl SessionActor {
             debug!(%self.session_id, %key, "duplicate idempotency key; nothing inserted");
             return Ok(Some(existing.clone()));
         }
+        // The reader is writing the next prompt, so the previous turn's
+        // suggestions are already stale. Withdrawing here also covers clients
+        // that do not clear the list themselves on submit.
+        self.withdraw_prompt_suggestions();
         self.handle_prompt(text);
         if let Some(key) = key {
             // ACP bounds the key at 255 characters and clients use one per
@@ -3911,6 +3956,27 @@ fn prompt_text(
     Ok(parts.join("\n\n"))
 }
 
+/// Build the ACP update for a session's next-prompt list.
+///
+/// ACP carries prompts, not plain strings: each suggestion is a content-block
+/// list that the client can send back through `session/prompt` unchanged. This
+/// adapter only produces text blocks, and drops a blank suggestion rather than
+/// sending an invalid prompt.
+fn prompt_suggestions_update(suggestions: &[String]) -> schema::SessionUpdate {
+    let suggestions = suggestions
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| {
+            schema::PromptSuggestion::new(vec![schema::ContentBlock::Text(
+                schema::TextContent::new(text.clone()),
+            )])
+        })
+        .collect::<Vec<_>>();
+    schema::SessionUpdate::PromptSuggestionsUpdate(schema::PromptSuggestionsUpdate::new(
+        suggestions,
+    ))
+}
+
 /// Write one prompt image under the workspace and return its markdown
 /// reference.
 ///
@@ -4828,6 +4894,26 @@ mod tests {
             schema.properties[ELICITATION_FIELD],
             schema::ElicitationPropertySchema::Array(_)
         ));
+    }
+
+    #[test]
+    fn prompt_suggestions_are_text_blocks_and_blanks_are_dropped() {
+        let schema::SessionUpdate::PromptSuggestionsUpdate(update) =
+            prompt_suggestions_update(&["Review the diff".to_string(), "   ".to_string()])
+        else {
+            panic!("expected a prompt-suggestions update");
+        };
+        assert_eq!(update.suggestions.len(), 1);
+        let schema::ContentBlock::Text(text) = &update.suggestions[0].prompt[0] else {
+            panic!("expected a text block");
+        };
+        assert_eq!(text.text, "Review the diff");
+
+        let schema::SessionUpdate::PromptSuggestionsUpdate(empty) = prompt_suggestions_update(&[])
+        else {
+            panic!("expected a prompt-suggestions update");
+        };
+        assert!(empty.suggestions.is_empty());
     }
 
     #[test]

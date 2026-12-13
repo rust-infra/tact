@@ -171,6 +171,8 @@ pub struct PromptBarLabels {
     pub failed_prefix: SharedString,
     pub attachments: SharedString,
     pub suggestions: SharedString,
+    /// Group label for the agent's next-prompt chips.
+    pub follow_ups: SharedString,
     pub attach: SharedString,
     pub enhance: SharedString,
     pub cancel: SharedString,
@@ -192,6 +194,7 @@ impl Default for PromptBarLabels {
             failed_prefix: "Failed: ".into(),
             attachments: "Prompt attachments".into(),
             suggestions: "Prompt suggestions".into(),
+            follow_ups: "Next prompts".into(),
             attach: "Attach".into(),
             enhance: "Enhance".into(),
             cancel: "Cancel".into(),
@@ -297,6 +300,10 @@ pub struct PromptBar {
     model_query: SharedString,
     model_search: Entity<InputState>,
     suggestions_row: RowScroll,
+    /// The agent's predicted next prompts, shown above the editor while the
+    /// draft is empty. Unlike `mentions`/`commands` this is session state, not
+    /// a function of the draft.
+    follow_ups: Vec<SharedString>,
     last_draft: SharedString,
     _subscription: Subscription,
     _model_search_subscription: Subscription,
@@ -378,6 +385,7 @@ impl PromptBar {
             model_query: SharedString::default(),
             model_search,
             suggestions_row: RowScroll::default(),
+            follow_ups: Vec::new(),
             last_draft: SharedString::default(),
             _subscription: subscription,
             _model_search_subscription: model_search_subscription,
@@ -443,6 +451,19 @@ impl PromptBar {
                     || mention.id().to_lowercase().contains(&token.to_lowercase())
             })
             .cloned()
+    }
+
+    /// Fill the composer with one next-prompt chip.
+    ///
+    /// This never submits: the reader still gets to edit and send. The chips
+    /// are only shown while the draft is empty, so replacing the draft is the
+    /// same as inserting it.
+    fn apply_follow_up(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.follow_ups.get(index).cloned() else {
+            return;
+        };
+        self.set_draft_at_end(text, window, cx);
+        self.focus(window, cx);
     }
 
     fn insert_mention(
@@ -565,6 +586,18 @@ impl PromptBar {
             return;
         }
         self.mentions = mentions;
+        cx.notify();
+    }
+
+    /// Replace the agent's next-prompt chips.
+    ///
+    /// An empty list withdraws them; the bar never keeps a stale prediction
+    /// for a later turn.
+    pub fn set_follow_ups(&mut self, follow_ups: Vec<SharedString>, cx: &mut Context<Self>) {
+        if self.follow_ups == follow_ups {
+            return;
+        }
+        self.follow_ups = follow_ups;
         cx.notify();
     }
 
@@ -702,6 +735,8 @@ impl Render for PromptBar {
         let suggestions_row = self.suggestions_row.clone();
         let weak_for_suggestions = cx.weak_entity();
         let running = matches!(self.progress, ProgressState::Running);
+        let show_follow_ups =
+            !self.follow_ups.is_empty() && self.last_draft.trim().is_empty() && !running;
         let model_label = self
             .selected_model
             .as_ref()
@@ -1113,6 +1148,42 @@ impl Render for PromptBar {
                                     }))
                             },
                         ))),
+                )
+            })
+            .when(show_follow_ups, |bar| {
+                bar.child(
+                    h_flex()
+                        .id("composer-follow-ups")
+                        .debug_selector(|| "composer-follow-ups".into())
+                        .role(Role::Group)
+                        .aria_label(self.labels.follow_ups.clone())
+                        .flex_wrap()
+                        .gap_1()
+                        .children(self.follow_ups.iter().enumerate().map(|(index, text)| {
+                            div()
+                                .id(ElementId::Name(
+                                    format!("composer-follow-up-{index}").into(),
+                                ))
+                                .debug_selector(move || format!("composer-follow-up-{index}"))
+                                .role(Role::Button)
+                                .aria_label(text.clone())
+                                .min_w_0()
+                                .max_w(px(360.))
+                                .truncate()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .px_3()
+                                .py(px(3.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(cx.theme().accent))
+                                .child(text.clone())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.apply_follow_up(index, window, cx);
+                                }))
+                        })),
                 )
             })
             .child(
