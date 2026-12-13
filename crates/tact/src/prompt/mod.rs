@@ -31,6 +31,10 @@ pub struct SystemPrompt {
     #[builder(default)]
     memory_guidance: Option<String>,
 
+    /// Task-planning guidance injected when the task tools are available.
+    #[builder(default)]
+    task_planning: Option<String>,
+
     /// Additional guidelines for the agent to follow
     #[builder(default, setter(custom))]
     guidelines: Vec<String>,
@@ -132,6 +136,12 @@ impl SystemPrompt {
         self
     }
 
+    /// Sets the task-planning guidance section.
+    pub fn with_task_planning(&mut self, guidance: impl Into<String>) -> &mut Self {
+        self.task_planning = Some(guidance.into());
+        self
+    }
+
     /// Sets the additional markdown field.
     pub fn with_additional(&mut self, additional: impl Into<String>) -> &mut Self {
         self.additional = Some(additional.into());
@@ -159,6 +169,7 @@ impl From<String> for SystemPrompt {
             memory: None,
             dynamic_context: None,
             memory_guidance: None,
+            task_planning: None,
             guidelines: Vec::new(),
             constraints: Vec::new(),
             additional: None,
@@ -176,6 +187,7 @@ impl From<&'static str> for SystemPrompt {
             memory: None,
             dynamic_context: None,
             memory_guidance: None,
+            task_planning: None,
             guidelines: Vec::new(),
             constraints: Vec::new(),
             additional: None,
@@ -193,6 +205,7 @@ impl From<SystemPrompt> for SystemPromptBuilder {
             memory: Some(val.memory),
             dynamic_context: Some(val.dynamic_context),
             memory_guidance: Some(val.memory_guidance),
+            task_planning: Some(val.task_planning),
             guidelines: Some(val.guidelines),
             constraints: Some(val.constraints),
             additional: Some(val.additional),
@@ -210,6 +223,7 @@ impl From<Prompt> for SystemPrompt {
             memory: None,
             dynamic_context: None,
             memory_guidance: None,
+            task_planning: None,
             guidelines: Vec::new(),
             constraints: Vec::new(),
             additional: None,
@@ -227,6 +241,7 @@ impl Default for SystemPrompt {
             memory: None,
             dynamic_context: None,
             memory_guidance: None,
+            task_planning: None,
             guidelines: Vec::new(),
             constraints: Vec::new(),
             additional: None,
@@ -296,6 +311,7 @@ impl Into<Prompt> for SystemPrompt {
             memory,
             dynamic_context,
             memory_guidance,
+            task_planning,
             guidelines,
             constraints,
             template,
@@ -309,6 +325,7 @@ impl Into<Prompt> for SystemPrompt {
             .with_context_value("memory", memory)
             .with_context_value("dynamic_context", dynamic_context)
             .with_context_value("memory_guidance", memory_guidance)
+            .with_context_value("task_planning", task_planning)
             .with_context_value("guidelines", guidelines)
             .with_context_value("constraints", constraints)
             .with_context_value("additional", additional)
@@ -442,6 +459,7 @@ mod tests {
             .add_guideline("Keep functions small")
             .add_constraint("Never expose secrets")
             .memory_guidance("Save user preferences")
+            .task_planning("Use task_create for multi-step work.")
             .additional("# Project rules\n\nUse Rust.")
             .memory("You previously discussed async runtime")
             .dynamic_context("Current file: src/prompt/mod.rs")
@@ -465,6 +483,8 @@ mod tests {
         assert!(output.contains("# Constraints that must be adhered to"));
         assert!(output.contains("- Never expose secrets"));
         assert!(output.contains("# Memory guidance"));
+        assert!(output.contains("# Task planning"));
+        assert!(output.contains("Use task_create for multi-step work."));
         assert!(output.contains("# Additional context"));
         let additional = output.find("# Additional context").unwrap();
         let project_rules = output.find("# Project rules").unwrap();
@@ -588,6 +608,27 @@ mod tests {
         assert!(!output.contains("# Available skills"));
         assert!(!output.contains("# Guidelines you need to follow"));
         assert!(!output.contains("# Constraints that must be adhered to"));
+        assert!(!output.contains("# Task planning"));
         assert!(!output.contains("=== DYNAMIC_BOUNDARY ==="));
+    }
+
+    #[test]
+    fn task_planning_renders_in_both_templates() {
+        for template in [default_prompt_template(), responses_prompt_template()] {
+            let output = SystemPrompt::builder()
+                .task_planning("Use task_create for multi-step work.")
+                .template(template)
+                .build()
+                .unwrap()
+                .to_prompt()
+                .render()
+                .unwrap();
+
+            assert!(output.contains("# Task planning"), "{output}");
+            assert!(
+                output.contains("Use task_create for multi-step work."),
+                "{output}"
+            );
+        }
     }
 }

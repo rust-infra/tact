@@ -34,6 +34,12 @@ Skill loading policy for this Responses request. Do not call `load_skill` for gr
 {% endfor %}
 {% endif -%}
 
+{% if task_planning -%}
+# Task planning
+
+{{task_planning}}
+{% endif -%}
+
 {% if memory_guidance -%}
 # Memory guidance
 

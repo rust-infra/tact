@@ -26,6 +26,18 @@ pub use display::{format_id_list, format_id_transition, format_task_tool_title};
 
 mod display;
 
+/// Prompt section injected when the task tools are available.
+///
+/// Kept next to the task domain so the status names and dependency fields in
+/// the prose cannot drift from `TaskStatus` / `TaskUpdate` without a test.
+pub const TASK_PLANNING_GUIDANCE: &str = "\
+Use the task tools to plan multi-step work before acting:
+- For work that needs 3 or more steps, create the plan with `task_create` before starting; skip the task list for simple single-step requests and ordinary conversation.
+- Mark a task `in_progress` with `task_update` before working on it, and `completed` when it is done. Keep at most one task `in_progress` at a time.
+- Express ordering with `addBlockedBy` instead of relying on list order.
+- After a context compaction or a restart, call `task_list` to recover the plan.
+- Treat the task list as the plan: update it when the plan changes instead of narrating every step twice.";
+
 /// Task lifecycle states.
 ///
 /// Each state has a visual marker for LLM-friendly list rendering

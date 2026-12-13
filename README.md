@@ -847,7 +847,7 @@ them.
 
 The agent loop:
 1. Optionally auto-compacts **old** history (reserving space for the incoming user turn), then appends the turn
-2. Builds the system prompt from role, guidelines, constraints, memory, and dynamic context
+2. Builds the system prompt from role, guidelines, constraints, task planning (when task tools are available), memory, and dynamic context
 3. Micro-compacts old tool results when enabled; auto-compacts again if the window is still over the threshold
 4. Sends the conversation to the LLM with tool definitions
 5. Processes streaming responses: text → display, tool calls → execute

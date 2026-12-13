@@ -44,6 +44,25 @@ fn kernel_prompt_assembler_matches_legacy_chat_completions_prompt() {
 }
 
 #[test]
+fn dynamic_prompt_teaches_task_planning_when_task_tools_are_available() {
+    ensure_config();
+    let mut agent = chat_completions_test_agent("task_planning_prompt");
+    agent.system_prompt = AgentSystemPrompt::Dynamic;
+
+    let prompt = agent.build_system_prompt().unwrap();
+
+    assert!(prompt.contains("# Task planning"), "{prompt}");
+    assert!(
+        prompt.contains("create the plan with `task_create`"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Keep at most one task `in_progress`"),
+        "{prompt}"
+    );
+}
+
+#[test]
 fn preview_system_prompt_assembles_project_context_on_demand() {
     ensure_config();
     let mut agent = chat_completions_test_agent("preview_system_prompt");
