@@ -324,6 +324,13 @@ draw a second summary: one stretch of work gets one summary, the region's, and
 `runs_covered_by_region` suppresses the inner run while the region exists. A
 tool-only span still folds through `tool_group`, whose summary names each call.
 
+A turn end folds the regions the reader opened during it: `TaskComplete` drops
+the explicit opens recorded after the last turn boundary (`fold_finished_turn`),
+so a region opened to read a failure folds back before the next turn starts. A
+region opened in an earlier turn is left alone — it is no longer "this turn's".
+The sweep runs before the turn-end separator is appended, which is what keeps the
+turn that just ended on the current side of the boundary.
+
 Failures survive folding: the summary counts them (`1 failed`) and paints the
 row in the error colour with `⚠`.
 

@@ -308,6 +308,11 @@ impl App {
             AgentUpdate::TaskComplete(summary) => {
                 // Task complete: flush leftover streaming lines
                 self.flush_stream_pending();
+                // A region opened to read this turn's failure has done its job;
+                // fold it back before the separator closes the turn, so the
+                // next turn starts from the same clean shape as an untouched
+                // one. Earlier turns' opens are left alone.
+                self.fold_finished_turn();
                 // Don't re-render summary into messages (StreamChunk already displayed it).
                 // Summary is only saved to task_history for history viewing.
                 if let Some(entry) = self.task_history.last_mut() {
