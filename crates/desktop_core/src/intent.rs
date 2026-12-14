@@ -26,6 +26,7 @@ pub enum DesktopIntent {
     ResumeLast,
     Submit(Submission),
     Queue(Submission),
+    Steer(Submission),
     EditQueued {
         index: usize,
         text: String,

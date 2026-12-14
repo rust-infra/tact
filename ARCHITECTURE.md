@@ -194,6 +194,16 @@ v2 has no per-method flags for `session/list`/`resume`/`close`, so a client
 only has them when that object is non-null. T3 reads it that way and gates both
 its native-session list and resume-after-restart on it.
 
+A prompt that arrives while a turn is running is routed as
+`UserCommand::SteerTask` when the client declared `_meta.tact.steering` in
+`initialize` (or identified itself as T3). The host places it in the active
+turn's steer inbox, and the context policy injects it before the next model
+request instead of opening another turn. Clients that did not declare steering
+keep the queued-follow-up behavior. `initialize` advertises the same capability
+in `agentCapabilities._meta.tact.steering`; the desktop's ACP host uses it to
+enable the explicit Steer action, while unsupported agents fall back to the
+Desktop queue.
+
 The command surface includes Goal control (`/goal create|list|show|steer|pause|resume|cancel|accept|archive|unarchive`).
 ACP has no Goal update, so Goal snapshots are projected as deduplicated notices
 and a Goal activation owns the turn until the runner emits `TaskIdle`.

@@ -197,6 +197,7 @@ pub(crate) struct AcpClientHost {
     events: mpsc::Receiver<HostEvent>,
     gates: Arc<PendingGateRegistry>,
     extension_host: HostExtensionService,
+    supports_steer: bool,
     closed: bool,
 }
 
@@ -242,7 +243,7 @@ impl AcpClientHost {
             _ => None,
         };
         let (ready_tx, ready_rx) = oneshot::channel::<
-            Result<(ConnectionTo<agent_client_protocol::Agent>, String), String>,
+            Result<(ConnectionTo<agent_client_protocol::Agent>, String, bool), String>,
         >();
 
         let handler_gates = gates.clone();
@@ -368,13 +369,21 @@ impl AcpClientHost {
                                     env!("CARGO_PKG_VERSION"),
                                 ),
                             )
-                            .capabilities(
-                                schema::ClientCapabilities::new().session(
-                                    schema::ClientSessionCapabilities::new().prompt_suggestions(
-                                        schema::PromptSuggestionsCapabilities::new(),
-                                    ),
-                                ),
-                            ),
+                            .capabilities({
+                                let mut meta = schema::Meta::new();
+                                meta.insert(
+                                    "tact".to_string(),
+                                    serde_json::json!({ "steering": true }),
+                                );
+                                schema::ClientCapabilities::new()
+                                    .session(
+                                        schema::ClientSessionCapabilities::new()
+                                            .prompt_suggestions(
+                                                schema::PromptSuggestionsCapabilities::new(),
+                                            ),
+                                    )
+                                    .meta(meta)
+                            }),
                         )
                         .block_task()
                         .await?;
@@ -401,8 +410,12 @@ impl AcpClientHost {
                     };
                     match opened {
                         Ok(session_id) => {
-                            let _ =
-                                ready_tx.send(Ok((connection.clone(), session_id.0.to_string())));
+                            let supports_steer = agent_supports_steering(&initialize.capabilities);
+                            let _ = ready_tx.send(Ok((
+                                connection.clone(),
+                                session_id.0.to_string(),
+                                supports_steer,
+                            )));
                         }
                         Err(error) => {
                             let _ = ready_tx.send(Err(format!("session setup failed: {error}")));
@@ -420,7 +433,7 @@ impl AcpClientHost {
             let _ = event_tx.send(HostEvent::Disconnected).await;
         });
 
-        let (connection, session_id) = ready_rx
+        let (connection, session_id, supports_steer) = ready_rx
             .await
             .map_err(|_| HostStartError::Bootstrap(format!("{label} agent did not start")))?
             .map_err(HostStartError::Bootstrap)?;
@@ -440,6 +453,7 @@ impl AcpClientHost {
             events,
             gates,
             extension_host,
+            supports_steer,
             closed: false,
         })
     }
@@ -590,6 +604,16 @@ fn permission_mode_value(mode: PermissionMode) -> String {
     mode.as_str().to_string()
 }
 
+fn agent_supports_steering(capabilities: &schema::AgentCapabilities) -> bool {
+    capabilities
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("tact"))
+        .and_then(|tact| tact.get("steering"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 #[async_trait]
 impl HostBackend for AcpClientHost {
     fn session_id(&self) -> &str {
@@ -618,6 +642,21 @@ impl HostBackend for AcpClientHost {
                     schema::SessionId::new(self.session_id.clone()),
                     vec![schema::ContentBlock::Text(schema::TextContent::new(text))],
                 ));
+                Ok(())
+            }
+            UserCommand::SteerTask(text) => {
+                if !self.supports_steer {
+                    return Err(HostSendError::Unsupported("steer-task"));
+                }
+                let mut meta = schema::Meta::new();
+                meta.insert("tact".to_string(), serde_json::json!({ "steer": true }));
+                self.spawn_request(
+                    schema::PromptRequest::new(
+                        schema::SessionId::new(self.session_id.clone()),
+                        vec![schema::ContentBlock::Text(schema::TextContent::new(text))],
+                    )
+                    .meta(meta),
+                );
                 Ok(())
             }
             UserCommand::Cancel => self
@@ -665,6 +704,10 @@ impl HostBackend for AcpClientHost {
         self.gates.snapshot()
     }
 
+    fn supports_steer(&self) -> bool {
+        self.supports_steer
+    }
+
     fn extension_host(&self) -> HostExtensionService {
         self.extension_host.clone()
     }
@@ -706,6 +749,29 @@ pub async fn session_id_for_test(
     .await
     .map_err(|error| error.to_string())?;
     Ok(host.session_id().to_string())
+}
+
+/// Whether a real ACP agent advertises active steering to the desktop host.
+pub async fn supports_steer_for_test(
+    transport: AcpTransport,
+    config: &DesktopConfig,
+    project_root: &std::path::Path,
+) -> Result<bool, String> {
+    let mut registry = crate::project::ProjectRegistry::open(&config.app_data_dir)
+        .map_err(|error| error.to_string())?;
+    let record = registry
+        .register(project_root)
+        .map_err(|error| error.to_string())?;
+    let host = AcpClientHost::start(
+        transport,
+        config,
+        &record,
+        &InitialSession::New,
+        crate::session_lock::registry(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(host.supports_steer())
 }
 
 /// Run one prompt through an ACP-backed host over `transport` and return the
@@ -781,6 +847,23 @@ pub async fn transcript_after_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_capability_requires_the_tact_meta_flag() {
+        assert!(!agent_supports_steering(&schema::AgentCapabilities::new()));
+
+        let mut meta = schema::Meta::new();
+        meta.insert("tact".into(), serde_json::json!({ "steering": true }));
+        assert!(agent_supports_steering(
+            &schema::AgentCapabilities::new().meta(meta)
+        ));
+
+        let mut disabled = schema::Meta::new();
+        disabled.insert("tact".into(), serde_json::json!({ "steering": false }));
+        assert!(!agent_supports_steering(
+            &schema::AgentCapabilities::new().meta(disabled)
+        ));
+    }
 
     #[test]
     fn gate_registry_allocates_monotonic_ids_and_cleans_up_prompts_on_take() {

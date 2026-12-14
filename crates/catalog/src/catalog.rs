@@ -500,9 +500,10 @@ const fn cli_availability(entry: CliEntry) -> Availability {
 const fn composer_availability(action: ComposerAction) -> Availability {
     match action {
         ComposerAction::Voice => Availability::Disabled(DisabledReason::Unavailable),
-        ComposerAction::Stop | ComposerAction::Compact | ComposerAction::Queue => {
-            Availability::NeedsActiveSession
-        }
+        ComposerAction::Stop
+        | ComposerAction::Compact
+        | ComposerAction::Queue
+        | ComposerAction::Steer => Availability::NeedsActiveSession,
         ComposerAction::SessionActions => Availability::NeedsProject,
         ComposerAction::MentionFile | ComposerAction::AttachImage => Availability::Always,
     }

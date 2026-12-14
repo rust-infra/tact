@@ -8,7 +8,7 @@ use std::{
 };
 
 use tact::{
-    Agent,
+    Agent, AgentMessage, AgentRole, MessageOrigin,
     background::SharedBackgroundManager,
     goal::SharedGoalManager,
     stats::SessionStats,
@@ -51,6 +51,7 @@ struct SharedHostHandles {
     cancel_flag: Arc<tact::CancelController>,
     events: UpdateSink,
     stats: Arc<RwLock<SessionStats>>,
+    steer_inputs: Arc<std::sync::Mutex<VecDeque<AgentMessage>>>,
     ui_responder: UiResponder,
     subagent_manager: SharedSubagentManager,
     background_manager: SharedBackgroundManager,
@@ -67,6 +68,7 @@ impl SharedHostHandles {
             cancel_flag: agent.cancel_handle(),
             events: agent.events().clone(),
             stats: agent.stats(),
+            steer_inputs: agent.pending_steer_inputs(),
             ui_responder: agent.tool_context.ui_responder.clone(),
             subagent_manager: agent.tool_context.subagent_manager.clone(),
             background_manager: agent.tool_context.background_manager.clone(),
@@ -99,6 +101,22 @@ impl SharedHostHandles {
             UserCommand::Cancel => {
                 self.cancel_flag.cancel();
                 self.events.send(AgentUpdate::Info("Cancelling...".into()));
+                Ok(())
+            }
+            UserCommand::SteerTask(text) => {
+                const MAX_PENDING_STEERS: usize = 16;
+                let mut queue = self
+                    .steer_inputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queue.len() >= MAX_PENDING_STEERS {
+                    return Err(UserCommand::SteerTask(text));
+                }
+                queue.push_back(AgentMessage::text(
+                    AgentRole::User,
+                    MessageOrigin::User,
+                    text,
+                ));
                 Ok(())
             }
             UserCommand::SetPermissionMode(mode) => {
@@ -294,6 +312,15 @@ impl CommandScheduler {
     }
 
     async fn accept(&mut self, cmd: UserCommand) {
+        let cmd = match cmd {
+            UserCommand::SteerTask(text) if self.active.is_none() => {
+                self.pending_exclusive
+                    .push_back(UserCommand::SubmitTask(text));
+                self.drain_ready_exclusive().await;
+                return;
+            }
+            other => other,
+        };
         let cmd = match self
             .handles
             .try_handle_immediate(cmd, self.local_active_goal())
@@ -317,10 +344,27 @@ impl CommandScheduler {
     }
 
     async fn on_active_finished(&mut self, finished_agent: Agent) {
+        let leftover_steers = {
+            let queue = finished_agent.pending_steer_inputs();
+            let mut queue = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.drain(..).collect::<Vec<_>>()
+        };
         self.agent = Some(finished_agent);
         self.active = None;
         self.active_goal_run = false;
         self.active_goal_id = None;
+
+        if !leftover_steers.is_empty() {
+            let text = leftover_steers
+                .iter()
+                .map(AgentMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            self.pending_exclusive
+                .push_back(UserCommand::SubmitTask(text));
+        }
 
         self.drain_ready_exclusive().await;
 
@@ -341,7 +385,7 @@ impl CommandScheduler {
 
     async fn dispatch_exclusive(&mut self, cmd: UserCommand) {
         match cmd {
-            UserCommand::SubmitTask(task) => {
+            UserCommand::SubmitTask(task) | UserCommand::SteerTask(task) => {
                 let answer_for = if task.contains('@') || task.contains("![") {
                     None
                 } else {
@@ -643,7 +687,7 @@ async fn handle_user_command_with_account(
         }
         UserCommand::ResumeGoal { goal_id } => resume_goal(agent, &goal_id).await,
         UserCommand::AcceptGoal { goal_id, text } => accept_goal(agent, &goal_id, &text).await,
-        UserCommand::SubmitTask(task) => {
+        UserCommand::SubmitTask(task) | UserCommand::SteerTask(task) => {
             let _ = run_user_turn(agent, &task, image_work_dir, begin_turn).await;
         }
         UserCommand::Compact => run_compact_command(agent).await,
@@ -2654,6 +2698,24 @@ mod tests {
         assert!(agent.is_cancelled());
         let update = agent_rx.try_recv().expect("expected Cancelling info");
         assert!(matches!(update, AgentUpdate::Info(msg) if msg.contains("Cancelling")));
+    }
+
+    #[tokio::test]
+    async fn steer_task_enters_the_active_turn_queue() {
+        install_test_config();
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (agent, _) = build_test_agent(MockClient::new(vec![]), Some(agent_tx));
+        let handles = super::SharedHostHandles::from_agent(&agent);
+
+        handles
+            .try_handle_immediate(UserCommand::SteerTask("change direction".to_string()), None)
+            .await
+            .expect("a steer is an immediate command");
+
+        let queue = agent.pending_steer_inputs();
+        let queue = queue.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text_content(), "change direction");
     }
 
     #[tokio::test]

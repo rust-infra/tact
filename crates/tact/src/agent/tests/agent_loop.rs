@@ -1548,6 +1548,90 @@ async fn agent_loop_drains_pending_subagent_results() {
     );
 }
 
+#[tokio::test]
+async fn a_steer_queued_during_the_final_response_gets_one_more_request() {
+    ensure_config();
+    let context = test_context("agent_loop_steer_next_request");
+    // The slot exists only so the responder can take the agent's own queue
+    // once it exists. The aliases keep `clippy::type_complexity` off the test.
+    #[allow(clippy::type_complexity)]
+    type SteerQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<AgentMessage>>>;
+    #[allow(clippy::type_complexity)]
+    type SteerSlot = std::sync::Arc<std::sync::Mutex<Option<SteerQueue>>>;
+    let queue_slot: SteerSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let responder_slot = queue_slot.clone();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let responder_calls = calls.clone();
+    let mock = MockClient::with_responder(move |request, idx| {
+        responder_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx == 0 {
+            let queue = responder_slot
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the agent's steer queue is installed before the loop");
+            queue.lock().unwrap().push_back(AgentMessage::text(
+                AgentRole::User,
+                MessageOrigin::User,
+                "change direction",
+            ));
+            return Ok((
+                vec![make_text_block("first")],
+                Some(StopReason::EndTurn),
+                None,
+            ));
+        }
+        let has_steer = request.messages.iter().any(|message| {
+            match &message.content {
+            MessageContent::Text { content } => content.contains("change direction"),
+            MessageContent::Blocks { content } => content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text } if text.contains("change direction"))
+            }),
+        }
+        });
+        if !has_steer {
+            return Err(LlmError::Mock(
+                "the next request did not contain the steer".into(),
+            ));
+        }
+        Ok((
+            vec![make_text_block("second")],
+            Some(StopReason::EndTurn),
+            None,
+        ))
+    });
+    let mut agent = Agent::new(
+        LlmProvider::Mock(mock),
+        context,
+        crate::tool::toolset(),
+        crate::mcp::MCPToolRouter::new(),
+        crate::permission::PermissionManager::try_new(crate::permission::PermissionMode::Default)
+            .unwrap(),
+        AgentSystemPrompt::Static("test".to_string()),
+    );
+    *queue_slot.lock().unwrap() = Some(agent.pending_steer_inputs());
+
+    let outcome = agent
+        .agent_loop_detailed(Some(Message::new_text(Role::User, "hi")))
+        .await
+        .expect("the steer keeps the turn alive");
+
+    assert_eq!(outcome.stop, AgentLoopStop::Completed);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "the queued steer must trigger one more model request"
+    );
+    let text = agent
+        .context()
+        .iter()
+        .map(|message| crate::extract_text(&message.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("change direction"));
+    assert!(text.contains("second"));
+}
+
 /// A `SessionStart` hook's context reaches the model as a message of its
 /// own, framed so it does not read as user input.
 ///

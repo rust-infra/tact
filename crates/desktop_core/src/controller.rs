@@ -739,6 +739,9 @@ impl DesktopActor {
             DesktopIntent::Submit(submission) | DesktopIntent::Queue(submission) => {
                 self.submit(submission)?;
             }
+            DesktopIntent::Steer(submission) => {
+                self.steer(submission)?;
+            }
             DesktopIntent::EditQueued { index, text } => {
                 self.edit_queued(index, text);
             }
@@ -1650,6 +1653,63 @@ impl DesktopActor {
             self.sync_queue();
             return Err(error);
         }
+        Ok(())
+    }
+
+    /// Deliver an explicit steer to the active turn when the backend supports
+    /// it, otherwise fall back to the existing prompt queue.
+    fn steer(&mut self, submission: Submission) -> Result<(), String> {
+        if submission.text.trim().is_empty() {
+            return Ok(());
+        }
+        let can_steer = self
+            .live
+            .host
+            .as_ref()
+            .is_some_and(|host| host.supports_steer())
+            && self.state.runtime.current_phase.is_live()
+            && matches!(
+                self.state.session.phase,
+                SessionPhase::Ready | SessionPhase::Running
+            );
+        if !can_steer {
+            return self.submit(submission);
+        }
+
+        let mut text = submission.text.clone();
+        for attachment in &submission.attachments {
+            text.push_str(&format!(" @{}", attachment.display()));
+        }
+        if let Err(_error) = self.send_command(UserCommand::SteerTask(text.clone())) {
+            return self.submit(submission);
+        }
+        if let Some(store) = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.store_handle())
+            && let Some(session_id) = self.state.session.id.as_ref().map(|id| id.0.clone())
+        {
+            let text_for_history = text.clone();
+            tokio::spawn(async move {
+                let _ = store
+                    .append_input_history(&session_id, &text_for_history)
+                    .await;
+            });
+        }
+        let mut history = Vec::with_capacity(self.state.composer.history.len() + 1);
+        history.push(Arc::<str>::from(text.as_str()));
+        history.extend(
+            self.state
+                .composer
+                .history
+                .iter()
+                .filter(|entry| entry.as_ref() != text)
+                .cloned(),
+        );
+        history.truncate(100);
+        self.state.composer.history = history.into();
+        let row = self.state.reducer.push_user(text, submission.attachments);
+        self.publish_rows(vec![row], SectionMask::TRANSCRIPT);
         Ok(())
     }
 
@@ -2747,6 +2807,7 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         commands: Arc<Mutex<Vec<UserCommand>>>,
         close_results: Mutex<VecDeque<Result<(), HostCloseError>>>,
+        supports_steer: bool,
         startup_failure: bool,
         emit_ready: bool,
         start_failure: Option<HostStartError>,
@@ -2760,6 +2821,7 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 commands: Arc::new(Mutex::new(Vec::new())),
                 close_results: Mutex::new(VecDeque::new()),
+                supports_steer: false,
                 startup_failure: false,
                 emit_ready: true,
                 start_failure: None,
@@ -2773,6 +2835,7 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 commands: Arc::new(Mutex::new(Vec::new())),
                 close_results: Mutex::new(VecDeque::new()),
+                supports_steer: false,
                 startup_failure: true,
                 emit_ready: true,
                 start_failure: None,
@@ -2786,6 +2849,7 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 commands: Arc::new(Mutex::new(Vec::new())),
                 close_results: Mutex::new(VecDeque::new()),
+                supports_steer: false,
                 startup_failure: false,
                 emit_ready: false,
                 start_failure: None,
@@ -2799,6 +2863,7 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 commands: Arc::new(Mutex::new(Vec::new())),
                 close_results: Mutex::new(VecDeque::new()),
+                supports_steer: false,
                 startup_failure: false,
                 emit_ready: false,
                 start_failure: Some(HostStartError::Lock("already locked".into())),
@@ -2814,6 +2879,7 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 commands: Arc::new(Mutex::new(Vec::new())),
                 close_results: Mutex::new(results.into_iter().collect()),
+                supports_steer: false,
                 startup_failure: false,
                 emit_ready: true,
                 start_failure: None,
@@ -2826,6 +2892,13 @@ mod tests {
             let events = self.host_events.lock().unwrap();
             events.last().expect("host started").send(event).unwrap();
         }
+
+        fn with_steer_support(mut self: Arc<Self>) -> Arc<Self> {
+            Arc::get_mut(&mut self)
+                .expect("FakeFactory must be unique when enabling steer")
+                .supports_steer = true;
+            self
+        }
     }
 
     struct FakeHost {
@@ -2836,6 +2909,7 @@ mod tests {
         commands: Arc<Mutex<Vec<UserCommand>>>,
         close_results: Arc<Mutex<VecDeque<Result<(), HostCloseError>>>>,
         extension_host: HostExtensionService,
+        supports_steer: bool,
         pending: Arc<Mutex<Vec<tact::ui_responder::PendingUiRequest>>>,
     }
 
@@ -2870,6 +2944,10 @@ mod tests {
 
         fn pending_requests(&self) -> Vec<tact::ui_responder::PendingUiRequest> {
             self.pending.lock().unwrap().clone()
+        }
+
+        fn supports_steer(&self) -> bool {
+            self.supports_steer
         }
 
         fn extension_host(&self) -> HostExtensionService {
@@ -2935,6 +3013,7 @@ mod tests {
                     skill_registry,
                     None,
                 ),
+                supports_steer: self.supports_steer,
                 pending: self.pending.clone(),
             }))
         }
@@ -3116,6 +3195,99 @@ mod tests {
             })
             .any(|text| text.contains("queued.png"));
         assert!(flushed, "the flushed prompt must still reference its image");
+        controller.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_explicit_steer_uses_the_live_host_instead_of_the_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let factory = FakeFactory::new().with_steer_support();
+        let (controller, _events) =
+            DesktopController::start_with_factory(config(tmp.path()), factory.clone()).unwrap();
+        wait_ready(&controller).await;
+
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "long task".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(controller.snapshot().session.phase, SessionPhase::Running);
+
+        controller
+            .dispatch(DesktopIntent::Steer(Submission {
+                text: "change direction".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+
+        assert!(
+            factory
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    UserCommand::SteerTask(text) if text == "change direction"
+                )),
+            "a supported host must receive the explicit steer"
+        );
+        assert!(
+            controller.snapshot().composer.queue.is_empty(),
+            "a supported steer must not wait in the Desktop queue"
+        );
+        controller.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_steer_falls_back_to_the_existing_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let factory = FakeFactory::new();
+        let (controller, _events) =
+            DesktopController::start_with_factory(config(tmp.path()), factory.clone()).unwrap();
+        wait_ready(&controller).await;
+
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "long task".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+
+        controller
+            .dispatch(DesktopIntent::Steer(Submission {
+                text: "queued instead".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+
+        assert!(
+            !factory
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, UserCommand::SteerTask(_))),
+            "an unsupported host must not receive a steer command"
+        );
+        let queue = controller.snapshot().composer.queue.clone();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text.as_ref(), "queued instead");
         controller.shutdown().await.unwrap();
     }
 

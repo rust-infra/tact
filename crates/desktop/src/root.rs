@@ -2870,6 +2870,30 @@ impl DesktopRoot {
         self.slash_dismissed_for = None;
     }
 
+    fn steer_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.prompt.read(cx).draft(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if text.starts_with('/') {
+            self.execute_slash_text(&text, window, cx);
+        } else {
+            self.history_cursor = None;
+            self.dispatch(DesktopIntent::Steer(Submission {
+                text,
+                attachments: self.attachments(),
+                model: None,
+                permission_mode: None,
+            }));
+        }
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_draft("", window, cx));
+        self.attachments.clear();
+        self.sync_prompt_attachments(cx);
+        self.slash_overlay = None;
+        self.slash_dismissed_for = None;
+    }
+
     fn sync_nested_commands(
         &mut self,
         parent: &CommandId,
@@ -3383,6 +3407,9 @@ impl DesktopRoot {
                         self.prompt
                             .update(cx, |prompt, cx| prompt.set_draft("", window, cx));
                     }
+                }
+                tact_catalog::ComposerAction::Steer => {
+                    self.steer_composer_draft(window, cx);
                 }
                 tact_catalog::ComposerAction::Stop => self.dispatch(DesktopIntent::CancelRun),
                 tact_catalog::ComposerAction::Compact => {
@@ -12417,6 +12444,12 @@ impl Render for DesktopRoot {
                     return;
                 }
                 this.submit_composer_draft(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &keymap::SteerComposer, window, cx| {
+                if this.overlay.is_some() {
+                    return;
+                }
+                this.steer_composer_draft(window, cx);
             }))
             .on_action(cx.listener(|this, _: &keymap::SlashNext, _, cx| {
                 this.move_slash_selection(1, cx);

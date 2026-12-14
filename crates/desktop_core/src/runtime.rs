@@ -16,6 +16,9 @@ pub(crate) trait HostBackend: Send {
     async fn next_event(&mut self) -> Option<tact_host::HostEvent>;
     fn try_next_event(&mut self) -> TryHostEvent;
     fn send(&self, command: UserCommand) -> Result<(), HostSendError>;
+    fn supports_steer(&self) -> bool {
+        false
+    }
     fn pending_requests(&self) -> Vec<tact::ui_responder::PendingUiRequest>;
     fn extension_host(&self) -> HostExtensionService;
     async fn close(&mut self) -> Result<HostExit, HostCloseError>;
@@ -37,6 +40,10 @@ impl HostBackend for HostSession {
 
     fn send(&self, command: UserCommand) -> Result<(), HostSendError> {
         HostSession::send(self, command)
+    }
+
+    fn supports_steer(&self) -> bool {
+        true
     }
 
     fn pending_requests(&self) -> Vec<tact::ui_responder::PendingUiRequest> {

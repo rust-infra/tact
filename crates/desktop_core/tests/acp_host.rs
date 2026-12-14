@@ -63,10 +63,25 @@ async fn the_desktop_backend_opens_a_session_against_the_real_agent() {
     .await;
 
     match started {
-        Ok(Ok(session_id)) => assert!(
-            !session_id.is_empty(),
-            "a started session must report the agent's session id"
-        ),
+        Ok(Ok(session_id)) => {
+            assert!(
+                !session_id.is_empty(),
+                "a started session must report the agent's session id"
+            );
+            let supports_steer = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                tact_desktop_core::acp_client::supports_steer_for_test(
+                    tact_desktop_core::acp_client::AcpTransport::Subprocess,
+                    &config,
+                    project.path(),
+                ),
+            )
+            .await;
+            assert!(
+                matches!(supports_steer, Ok(Ok(true))),
+                "tact-acp must advertise active steering, got {supports_steer:?}"
+            );
+        }
         Ok(Err(error)) => panic!("ACP handshake failed: {error}"),
         Err(_) => panic!("ACP handshake did not finish within {HANDSHAKE_TIMEOUT:?}"),
     }

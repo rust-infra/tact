@@ -353,6 +353,58 @@ async fn queued_context_is_appended_once_before_the_request() {
 }
 
 #[tokio::test]
+async fn a_steer_is_appended_before_the_next_request() {
+    let services = services();
+    services
+        .pending_steer_inputs
+        .lock()
+        .unwrap()
+        .push_back(AgentMessage::text(
+            AgentRole::User,
+            MessageOrigin::User,
+            "change direction",
+        ));
+    let policy = policy(services.clone(), &[], false);
+    assert!(policy.has_pending_steers());
+
+    let session = SessionRef::new("session");
+    let transcript = vec![AgentMessage::text(
+        AgentRole::User,
+        MessageOrigin::User,
+        "question",
+    )];
+    let model = model();
+    let capabilities = model.capabilities();
+    let state = ContextView {
+        session: &session,
+        transcript: &transcript,
+        cursor: None,
+        total_turns: 1,
+        max_total_turns: None,
+        last_token_total: None,
+        pending_inputs: &[],
+        capabilities: &capabilities,
+        remaining_turns: None,
+    };
+    let decision = policy
+        .prepare_request(&state, &model, CancelToken::new())
+        .await
+        .unwrap();
+    let PreparationDecision::Continue(plan) = decision else {
+        panic!("expected continue");
+    };
+    assert_eq!(plan.appended_messages.len(), 1);
+    assert_eq!(plan.appended_messages[0].text_content(), "change direction");
+    assert!(plan.request.messages.iter().any(|message| {
+        message.content.iter().any(
+            |block| matches!(block, AgentContentBlock::Text { text } if text == "change direction"),
+        )
+    }));
+    assert!(!policy.has_pending_steers());
+    assert!(services.pending_steer_inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn skipped_prepare_run_compaction_does_not_replay_stale_inputs() {
     let services = services();
     let hook_runs = Arc::new(AtomicUsize::new(0));

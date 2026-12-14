@@ -294,6 +294,14 @@ impl TactContextPolicy {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.drain(..).collect()
         };
+        let steers: Vec<AgentMessage> = {
+            let mut queue = self
+                .services
+                .pending_steer_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.drain(..).collect()
+        };
 
         subagents
             .into_iter()
@@ -312,7 +320,17 @@ impl TactContextPolicy {
                     .into_iter()
                     .map(|chunk| self.hook_message(chunk)),
             )
+            .chain(steers)
             .collect()
+    }
+
+    fn has_pending_steers(&self) -> bool {
+        let queue = self
+            .services
+            .pending_steer_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !queue.is_empty()
     }
 
     fn hook_message(&self, chunk: HookContextChunk) -> AgentMessage {
@@ -424,6 +442,10 @@ impl TactContextPolicy {
 
 #[async_trait]
 impl ContextPolicy for TactContextPolicy {
+    fn has_pending_steers(&self) -> bool {
+        TactContextPolicy::has_pending_steers(self)
+    }
+
     async fn prepare_run(
         &self,
         input: &RunInput,

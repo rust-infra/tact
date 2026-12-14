@@ -942,6 +942,11 @@ impl UiResponse {
 pub enum UserCommand {
     /// Submit a new natural-language task
     SubmitTask(String),
+    /// Add a user message to the active task without starting a new turn.
+    ///
+    /// Hosts that cannot steer a running task treat this as a queued
+    /// [`Self::SubmitTask`] rather than dropping the message.
+    SteerTask(String),
     /// Cancel the current in-flight task through the session cancellation
     /// controller.
     /// The agent loop exits cooperatively at the next check point and does not
@@ -1124,6 +1129,7 @@ impl UserCommand {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::SubmitTask(_) => "submit",
+            Self::SteerTask(_) => "steer",
             Self::Cancel => "cancel",
             Self::Compact => "compact",
             Self::QueryBalance => "balance",

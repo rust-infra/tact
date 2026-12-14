@@ -665,6 +665,15 @@ impl Agent {
         self.shared_services.pending_subagent_results.clone()
     }
 
+    /// Messages explicitly delivered as steers for the currently running turn.
+    ///
+    /// The host pushes into this queue; the context policy drains it before the
+    /// next model request. A host that no longer has an active turn should turn
+    /// leftovers into a normal follow-up turn instead of dropping them.
+    pub fn pending_steer_inputs(&self) -> Arc<Mutex<VecDeque<AgentMessage>>> {
+        self.shared_services.pending_steer_inputs.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_hook_context(&self) -> &Arc<Mutex<VecDeque<HookContextChunk>>> {
         &self.shared_services.pending_hook_context
