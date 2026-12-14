@@ -2,17 +2,23 @@
 //!
 //! The desktop renders these as chips; a terminal has no room for that, so it
 //! gets one dim line and `Tab` accepts the first. Suggestions are session
-//! state, not a function of the draft: the line only appears while the input is
-//! empty and the run has settled.
+//! state, not a function of the draft: the line only appears while the
+//! composer is in Insert mode, empty, and the run has settled.
 
-use crate::widgets::state::{App, Status};
+use crate::widgets::state::{App, InputMode, Status};
 
 impl App {
     /// Whether the next-prompt line should be drawn.
+    ///
+    /// Insert mode is part of the condition, not decoration: the line says
+    /// `(Tab)`, and only Insert binds Tab to accept. Normal mode's Tab cycles
+    /// the trajectory tab, and Palette/overlay modes do not render the input
+    /// box at all.
     pub(crate) fn prompt_suggestion_visible(&self) -> bool {
         !self.prompt_suggestions.is_empty()
             && self.input.trim().is_empty()
             && matches!(self.status, Status::Idle | Status::Done)
+            && matches!(self.input_mode, InputMode::Insert)
             && !self.slash_command.active
     }
 

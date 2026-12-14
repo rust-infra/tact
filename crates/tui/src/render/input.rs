@@ -150,7 +150,7 @@ mod render_tests {
         super::test_harness::{buffer_text, make_app},
         render_input_box,
     };
-    use crate::widgets::state::{App, SkillEntry, Status, VoicePhase, VoiceState};
+    use crate::widgets::state::{App, InputMode, SkillEntry, Status, VoicePhase, VoiceState};
 
     /// Draw the input box and return its text plus the buffer, so a test can
     /// assert on styling as well as content.
@@ -209,6 +209,55 @@ mod render_tests {
             !text.contains("Review the diff"),
             "a non-empty draft owns the input area:\n{text}"
         );
+    }
+
+    /// The hint advertises `Tab`, and only Insert binds Tab to accept. Normal
+    /// mode's Tab cycles the trajectory tab, and Palette renders the command
+    /// line instead of the input box, so neither may draw the hint.
+    #[test]
+    fn next_prompt_hint_requires_insert_mode() {
+        let mut app = make_app();
+        app.status = Status::Done;
+        app.prompt_suggestions = vec!["Review the diff".into()];
+
+        app.input_mode = InputMode::Normal;
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(!text.contains("Review the diff"), "normal mode:\n{text}");
+
+        app.input_mode = InputMode::Palette;
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(!text.contains("Review the diff"), "palette mode:\n{text}");
+
+        app.input_mode = InputMode::Insert;
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(text.contains("Review the diff"), "insert mode:\n{text}");
+    }
+
+    /// Only a settled, non-slash composer shows the hint.
+    #[test]
+    fn next_prompt_hint_waits_for_a_settled_composer() {
+        let mut app = make_app();
+        app.prompt_suggestions = vec!["Review the diff".into()];
+
+        app.status = Status::Planning;
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(!text.contains("Review the diff"), "planning:\n{text}");
+
+        app.status = Status::Executing {
+            current_step: 0,
+            total: 1,
+        };
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(!text.contains("Review the diff"), "executing:\n{text}");
+
+        app.status = Status::Idle;
+        app.slash_command.active = true;
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(!text.contains("Review the diff"), "slash popup:\n{text}");
+
+        app.slash_command.active = false;
+        let (text, _) = draw_input(&mut app, 80);
+        assert!(text.contains("Review the diff"), "idle insert:\n{text}");
     }
 
     #[test]
