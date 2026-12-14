@@ -837,6 +837,9 @@
 <li class="toc-l2"><a href="#103-2026-12-09--%E5%90%8C%E4%B8%80%E4%B8%AA%E4%BC%9A%E8%AF%9D%E5%9C%A8%E6%A0%87%E9%A2%98%E6%A0%8F%E6%98%AF-8f2a-%E5%9C%A8%E5%A4%B4%E9%83%A8%E6%98%AF-8f2a" title="103. 2026-12-09 — 同一个会话在标题栏是 `8f2a`，在头部是 `8F2A`"><span class="toc-label">103. 2026-12-09 — 同一个会话在标题栏是 `8f2a`，在头部是 `8F2A`</span></a></li>
 <li class="toc-l2"><a href="#104-2026-12-09--%E2%80%9Clilex%E2%80%9D-%E8%BF%99%E4%B8%AA%E5%AD%97%E7%AC%A6%E4%B8%B2%E5%9C%A8-shell-%E9%87%8C%E5%86%99%E4%BA%86-72-%E9%81%8D" title="104. 2026-12-09 — 「Lilex」这个字符串在 shell 里写了 72 遍"><span class="toc-label">104. 2026-12-09 — 「Lilex」这个字符串在 shell 里写了 72 遍</span></a></li>
 <li class="toc-l2"><a href="#105-2026-12-14--%E4%B8%80%E6%AC%A1-compact-%E5%9C%A8-t3-%E9%87%8C%E5%8F%98%E6%88%90%E4%B8%80%E4%B8%B2-tact-%E9%80%9A%E7%9F%A5" title="105. 2026-12-14 — 一次 /compact 在 T3 里变成一串 Tact 通知"><span class="toc-label">105. 2026-12-14 — 一次 /compact 在 T3 里变成一串 Tact 通知</span></a></li>
+<li class="toc-l2"><a href="#106-2026-12-14--%E6%8A%98%E5%8F%A0%E5%B7%A5%E5%85%B7%E6%91%98%E8%A6%81%E6%8C%89-mcp-server-%E5%90%88%E5%B9%B6" title="106. 2026-12-14 — 折叠工具摘要按 MCP server 合并"><span class="toc-label">106. 2026-12-14 — 折叠工具摘要按 MCP server 合并</span></a></li>
+<li class="toc-l2"><a href="#107-2026-12-14--%E6%8A%98%E5%8F%A0%E5%B7%A5%E5%85%B7%E6%91%98%E8%A6%81%E7%BB%9F%E4%B8%80-task-%E4%B8%8E-background-%E5%AE%B6%E6%97%8F" title="107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族"><span class="toc-label">107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族</span></a></li>
+<li class="toc-l2"><a href="#108-2026-12-14--sticky-%E5%BE%85%E5%A4%84%E7%90%86%E4%BB%BB%E5%8A%A1%E6%8C%89-id-%E5%8D%87%E5%BA%8F" title="108. 2026-12-14 — sticky 待处理任务按 id 升序"><span class="toc-label">108. 2026-12-14 — sticky 待处理任务按 id 升序</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25602,6 +25605,100 @@ request/response、转写文件路径）于是被第二次、以纯文本播报�
 <p><strong>Pointers：</strong>
 <code>crates/tact-acp/src/lib.rs</code>（<code>is_compaction_progress</code>、
 <code>handle_update</code> 的 <code>Info</code> 分支、两条新测试）。</p>
+<h2 id="106-2026-12-14--折叠工具摘要按-mcp-server-合并">106. 2026-12-14 — 折叠工具摘要按 MCP server 合并</h2>
+<p><strong>现象：</strong>一轮里调用同一个 MCP 的多个 tool 时，TUI 的折叠 tool run /
+活动区摘要把每个完整名字都列出来（<code>Mcp__server__search_notes</code>、
+<code>Mcp__server__read_note</code>、…），一行很快溢出；桌面端折叠的
+tool group 标题更把前两个 <code>mcp__server__tool</code> 连同参数 JSON
+一起塞进头部。用户要的是把同一个 MCP 的工具放在一起统计，不要逐个显示 MCP
+的每个 tool。</p>
+<p><strong>根因：</strong>折叠摘要只在完整 tool 标签上做去重，
+<code>mcp__&lt;server&gt;__&lt;tool&gt;</code> 的每个 tool 都是不同标签；桌面端则直接
+取前两个调用的 <code>name</code> 与 <code>arg_summary</code>，两者都没有按
+server 归并的概念。</p>
+<p><strong>决策：</strong><code>tact_protocol::mcp_server_name</code>
+统一解析 MCP 名字：前缀大小写不敏感（TUI 展示名会把首字母大写为
+<code>Mcp__…</code>），并按<strong>最后一个</strong> <code>__</code>
+切分，保留含双下划线的 server key（如
+<code>mcp__plugin__canva__canva__list_designs</code>）。TUI 的
+<code>tool_group::summary_label</code> 把 MCP 标签归为
+<code>MCP &lt;server&gt;</code>，<code>tools_summary</code> 按这个标签计数：
+同 server 的读、写、搜索合并成 <code>MCP server ×3</code>，其他 MCP
+server 各自保留；其他工具仍按 tool 名计数。桌面端
+<code>tool_group_title</code> 同样按 server 归并条目，显示
+<code>MCP server ×N</code>，超出前两个条目的调用数仍用 <code>+N</code>
+准确汇总。折叠只改变摘要行：展开后的 tool 行、详情卡和弹窗仍显示真实
+tool 名与参数。</p>
+<p><strong>验证：</strong>
+<code>cargo test -p tact_protocol mcp_server_name</code>、
+<code>cargo test -p agent_tui_kit mcp_calls_collapse_to_one_label_per_server</code>、
+<code>cargo test -p tui a_folded_run_groups_mcp_tools_by_server</code> 与
+<code>cargo test -p tact-desktop an_mcp_server_counts_as_one_entry_in_a_tool_group_title</code>
+通过；随后运行 <code>scripts/check-rust.sh</code> 作为完整门禁。</p>
+<p><strong>Pointers：</strong>
+<code>crates/protocol/src/agent.rs</code>（<code>mcp_server_name</code>）、
+<code>crates/agent_tui_kit/src/state/tool_group.rs</code>（<code>summary_label</code>、
+<code>tools_summary</code>）、
+<code>crates/tui/src/render/tool_fold_tests.rs</code>、
+<code>crates/desktop/src/root.rs</code>（<code>tool_group_title</code>）、
+<code>crates/desktop/src/root/tests/transcript.rs</code>。</p>
+<h2 id="107-2026-12-14--折叠工具摘要统一-task-与-background-家族">107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族</h2>
+<p><strong>现象：</strong>折叠后的工具摘要仍把同一类工具拆开显示：TUI 里多个任务调用按
+<code># Task.1</code>、<code># Task.2</code> 分别出现，
+<code>background_run</code>、<code>check_background</code>、<code>wait_background</code>
+也各占一个标签；桌面端折叠标题则把 <code>task_create</code> /
+<code>background_run</code> 连同参数逐个列进头部。</p>
+<p><strong>根因：</strong>第 106 条只按 MCP server 归并了名称；task 标签保留了任务 id
+和操作，background 的三个动作各有不同 display name，桌面标题又按调用逐个生成
+预览条目。</p>
+<p><strong>决策：</strong>新增共享的
+<code>tact_protocol::folded_tool_family_label</code>：把
+<code>task_create</code> / <code>task_update</code> / <code>task_get</code> /
+<code>task_list</code> 以及 <code># Task[.N]</code> / <code>📋 Task</code>
+归为 <code># Task</code>，把三个 background tool 及对应展示名归为
+<code>⚙️ Background</code>。TUI 的 <code>summary_label</code> 与桌面端
+<code>tool_group_title</code> 都按这个家族标签聚合计数（例如
+<code>5 tools · # Task ×2 · ⚙️ Background ×3</code>）；展开后的 tool 行仍保留
+具体任务 id、操作名与参数。</p>
+<p><strong>验证：</strong>
+<code>cargo test -p tact_protocol folded_tool_family_label</code>、
+<code>cargo test -p agent_tui_kit --lib</code>（556 passed，含
+<code>task_and_background_tools_collapse_into_their_families</code>）、
+<code>cargo test -p tui a_folded_run_groups_task_and_background_tools_as_families</code>
+与
+<code>cargo test -p tact-desktop task_and_background_families_count_once_in_a_tool_group_title</code>
+通过；随后 <code>scripts/check-rust.sh</code> 完整门禁通过。</p>
+<p><strong>Pointers：</strong>
+<code>crates/protocol/src/agent.rs</code>（<code>folded_tool_family_label</code>）、
+<code>crates/agent_tui_kit/src/state/tool_group.rs</code>（<code>summary_label</code>）、
+<code>crates/desktop/src/root.rs</code>（<code>tool_group_title</code>）、
+<code>crates/tui/src/render/tool_fold_tests.rs</code>、
+<code>crates/desktop/src/root/tests/transcript.rs</code>。</p>
+<h2 id="108-2026-12-14--sticky-待处理任务按-id-升序">108. 2026-12-14 — sticky 待处理任务按 id 升序</h2>
+<p><strong>现象：</strong>TUI 与桌面端的 Tasks sticky 展开后，Pending 组按
+<code>created_at</code> 降序排列（最新创建的在最前），而不是按任务 id 从小到大。
+任务条被期望按队列顺序阅读，并且时间戳缺失或时钟偏差会让顺序看起来随机。</p>
+<p><strong>根因：</strong><code>agent_tui_kit::state::task_panel::format_grouped_lines</code>
+使用 <code>Reverse(created_at)</code> 排序 Pending，桌面镜像
+<code>desktop::ui::sticky::group_tasks</code> 也使用
+<code>Reverse(created_at)</code>；两处的折叠态当前任务选择又直接取输入顺序里的
+第一个 Pending，输入顺序未被统一时与展开列表不一致。</p>
+<p><strong>决策：</strong>两处 Pending 都改为按 <code>task.id</code> 升序排序；
+<code>focus_subject</code> 与 <code>active_task</code> 在没有 InProgress 时取 id
+最小的 Pending。InProgress 的排序与 Completed 隐藏规则不变。</p>
+<p><strong>验证：</strong>
+<code>cargo test -p agent_tui_kit --lib</code> 556 passed（新增
+<code>pending_tasks_sort_by_id_ascending</code> 与
+<code>focus_subject_picks_the_lowest_pending_id</code>）；
+<code>cargo test -p tact-desktop ui::sticky::tests</code> 11 passed（更新
+<code>pending_lists_the_lowest_id_first</code> 并覆盖当前任务选择）；
+<code>a_long_task_list_scrolls_inside_the_strip</code> 改为断言窗口先显示 id 1–10，
+滚动后再到 id 14；完整 <code>scripts/check-rust.sh</code> 门禁通过。</p>
+<p><strong>Pointers：</strong>
+<code>crates/agent_tui_kit/src/state/task_panel.rs</code>（<code>format_grouped_lines</code>、
+<code>focus_subject</code>）、
+<code>crates/desktop/src/ui/sticky.rs</code>（<code>group_tasks</code>、
+<code>active_task</code>）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

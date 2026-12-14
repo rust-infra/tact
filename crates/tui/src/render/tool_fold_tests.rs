@@ -128,6 +128,129 @@ fn a_failed_member_folds_and_the_summary_says_so() {
 }
 
 #[test]
+fn a_folded_run_groups_mcp_tools_by_server() {
+    let mut app = make_app();
+    app.handle_agent_update(AgentUpdate::StreamChunk("Checking memory.\n".into()));
+    seed(
+        &mut app,
+        0,
+        "m1",
+        "mcp__auto-memory-rs__search_notes",
+        r#"{"query":"folded summary"}"#,
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        1,
+        "m2",
+        "mcp__auto-memory-rs__read_note",
+        r#"{"identifier":"release-notes"}"#,
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        2,
+        "m3",
+        "mcp__auto-memory-rs__write_note",
+        r#"{"title":"summary"}"#,
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        3,
+        "r1",
+        "read_file",
+        "src/main.rs",
+        StepStatus::Success,
+    );
+    app.handle_agent_update(AgentUpdate::StreamChunk("Done.\n".into()));
+
+    let text = render_log_panel_text(&mut app, 100, 24);
+    // The buffer holds one cell per column, so a wide character's second cell
+    // is blank: compare the glyphs, not the contiguous string.
+    let glyphs: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        glyphs.contains("4tools") && glyphs.contains("MCPauto-memory-rs×3"),
+        "the run must show one counted label for the MCP server: {text}"
+    );
+    assert!(
+        glyphs.contains("📖Read"),
+        "non-MCP tools keep their own label: {text}"
+    );
+    for hidden in ["search_notes", "read_note", "write_note"] {
+        assert!(
+            !glyphs.contains(hidden),
+            "the folded row must not list each MCP tool ({hidden}): {text}"
+        );
+    }
+}
+
+#[test]
+fn a_folded_run_groups_task_and_background_tools_as_families() {
+    let mut app = make_app();
+    app.handle_agent_update(AgentUpdate::StreamChunk("Tracking work.\n".into()));
+    seed(
+        &mut app,
+        0,
+        "t1",
+        "task_create",
+        "# Task.1 · create * subject: ship it",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        1,
+        "t2",
+        "task_update",
+        "# Task.1 · execute * subject: ship it",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        2,
+        "b1",
+        "background_run",
+        "cargo test",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        3,
+        "b2",
+        "check_background",
+        "bg-1",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        4,
+        "b3",
+        "wait_background",
+        "bg-1",
+        StepStatus::Success,
+    );
+    app.handle_agent_update(AgentUpdate::StreamChunk("Done.\n".into()));
+
+    let text = render_log_panel_text(&mut app, 100, 24);
+    let glyphs: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        glyphs.contains("5tools") && glyphs.contains("#Task×2") && glyphs.contains("Background×3"),
+        "task and background calls must each count as one family entry: {text}"
+    );
+    for hidden in [
+        "#Task.1",
+        "BackgroundRun",
+        "BackgroundCheck",
+        "WaitBackground",
+    ] {
+        assert!(
+            !glyphs.contains(hidden),
+            "the folded row must not list each family member ({hidden}): {text}"
+        );
+    }
+}
+
+#[test]
 fn a_running_tool_keeps_its_own_rows() {
     let mut app = make_app();
     app.handle_agent_update(AgentUpdate::StreamChunk("Checking.\n".into()));

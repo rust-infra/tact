@@ -81,13 +81,15 @@ pub fn focus_subject(tasks: &[TaskSnapshot]) -> Option<&str> {
         .or_else(|| {
             tasks
                 .iter()
-                .find(|t| t.status == TaskStatusSnapshot::Pending)
+                .filter(|t| t.status == TaskStatusSnapshot::Pending)
+                .min_by_key(|t| t.id)
         })
         .map(|t| t.subject.as_str())
 }
 
-/// Dependency-tree-free grouped lines: In Progress, Pending, Completed.
-/// Each group is sorted by recency/duration. Supports scrolling.
+/// Dependency-tree-free grouped lines: In Progress, Pending. Completed tasks
+/// are hidden. In Progress sorts by elapsed time ascending; Pending sorts by
+/// task id ascending. Supports scrolling.
 pub fn format_grouped_lines(
     tasks: &[TaskSnapshot],
     scroll: usize,
@@ -113,12 +115,12 @@ pub fn format_grouped_lines(
         }
     }
 
-    // Sort: InProgress by duration ascending, Pending by created_at descending
+    // Sort: InProgress by elapsed time, Pending by id ascending (queue order).
     in_progress.sort_by_key(|t| {
         let start = t.started_at.unwrap_or(0);
         (now - start).max(0)
     });
-    pending.sort_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
+    pending.sort_by_key(|t| t.id);
 
     let mut all_lines: Vec<String> = Vec::new();
 
@@ -286,6 +288,51 @@ mod tests {
 
         // Owner should show (only alice — bob's task is completed and hidden)
         assert!(text.contains("alice"), "owner alice");
+    }
+
+    #[test]
+    fn pending_tasks_sort_by_id_ascending() {
+        let tasks = vec![
+            TaskSnapshot {
+                id: 12,
+                subject: "twelfth".into(),
+                status: TaskStatusSnapshot::Pending,
+                created_at: Some(100),
+                ..Default::default()
+            },
+            TaskSnapshot {
+                id: 3,
+                subject: "third".into(),
+                status: TaskStatusSnapshot::Pending,
+                created_at: Some(500),
+                ..Default::default()
+            },
+            TaskSnapshot {
+                id: 7,
+                subject: "seventh".into(),
+                status: TaskStatusSnapshot::Pending,
+                created_at: Some(300),
+                ..Default::default()
+            },
+        ];
+
+        let text = format_grouped_lines(&tasks, 0, 10).join("\n");
+        let third = text.find("#3 third").expect("task 3");
+        let seventh = text.find("#7 seventh").expect("task 7");
+        let twelfth = text.find("#12 twelfth").expect("task 12");
+        assert!(
+            third < seventh && seventh < twelfth,
+            "pending rows must run by id ascending, regardless of created_at:\n{text}"
+        );
+    }
+
+    #[test]
+    fn focus_subject_picks_the_lowest_pending_id() {
+        let tasks = vec![
+            snap(9, TaskStatusSnapshot::Pending),
+            snap(2, TaskStatusSnapshot::Pending),
+        ];
+        assert_eq!(focus_subject(&tasks), Some("task-2"));
     }
 
     #[test]

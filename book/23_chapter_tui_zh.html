@@ -2239,7 +2239,15 @@ logical-to-physical 映射稳定。Phase 3 用单个 direct cell 替换 thinking
 见下面的活动区。</p>
 <p><strong>两级折叠单位。</strong> 相邻且已结束的 tool 调用合成一个
 <em>tool run</em>（<code>tool_group::runs</code>），摘要按工具名计数量：
-<code>3 tools · 📖 Read ×2 · $ Bash · 1.2s</code>。相邻的 <em>thinking 卡 +
+<code>3 tools · 📖 Read ×2 · $ Bash · 1.2s</code>。需要合并的工具家族按一个标签计数：
+MCP 同一个 server 的所有 tool 合并成
+<code>MCP &lt;server&gt;</code>（<code>4 tools · MCP auto-memory-rs ×3 · 📖 Read</code>），
+不再逐个列出 <code>Mcp__&lt;server&gt;__&lt;tool&gt;</code>；Task 的
+create/update/get/list 以及带任务 id 的标题统一成 <code># Task</code>，
+<code>background_run</code> / <code>check_background</code> /
+<code>wait_background</code> 统一成 <code>⚙️ Background</code>（如
+<code>5 tools · # Task ×2 · ⚙️ Background ×3</code>）。展开后每个成员仍显示自己的
+tool 名。相邻的 <em>thinking 卡 +
 tool 块</em>合成一个更大的 <em>活动区</em>
 （<code>activity_region::regions</code>），摘要同时计两半：
 <code>1 thought · 2 tools · 1 failed · Read ×2 · 0.9s</code>。</p>

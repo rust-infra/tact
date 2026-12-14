@@ -13079,11 +13079,32 @@ fn tool_group_title(
         });
     }
     if !tools.is_empty() {
-        let summary = tools
-            .iter()
-            .take(2)
-            .map(|tool| {
-                if tool.arg_summary.is_empty() {
+        // One preview entry per call, except grouped tool families: every tool
+        // of one MCP server shares an entry, all task tools share `# Task`, and
+        // all background tools share `⚙️ Background`. Listing
+        // `mcp__server__search · mcp__server__read` or every `# Task.<id>`
+        // spends the header on names that only differ after the family or id;
+        // `MCP server ×2` and `# Task ×3` say what the reader needs before
+        // deciding to expand.
+        let mut entries: Vec<(String, usize)> = Vec::new();
+        for tool in &tools {
+            let grouped_label = tact_desktop_core::folded_tool_family_label(&tool.name)
+                .map(str::to_owned)
+                .or_else(|| {
+                    tact_desktop_core::mcp_server_name(&tool.name)
+                        .map(|server| format!("MCP {server}"))
+                });
+            if let Some(label) = grouped_label {
+                if let Some((_, count)) = entries
+                    .iter_mut()
+                    .find(|(known, _)| known.as_str() == label.as_str())
+                {
+                    *count += 1;
+                } else {
+                    entries.push((label, 1));
+                }
+            } else {
+                let label = if tool.arg_summary.is_empty() {
                     tool.name.to_string()
                 } else {
                     // The header is one compact row: a summary that kept its
@@ -13094,12 +13115,25 @@ fn tool_group_title(
                         tool.name,
                         tact_desktop_core::one_line_summary(&tool.arg_summary)
                     )
+                };
+                entries.push((label, 1));
+            }
+        }
+        let summary = entries
+            .iter()
+            .take(2)
+            .map(|(label, count)| {
+                if *count > 1 {
+                    format!("{label} ×{count}")
+                } else {
+                    label.clone()
                 }
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        parts.push(if tools.len() > 2 {
-            format!("{summary} +{}", tools.len() - 2)
+        let hidden_calls: usize = entries.iter().skip(2).map(|(_, count)| *count).sum();
+        parts.push(if hidden_calls > 0 {
+            format!("{summary} +{hidden_calls}")
         } else {
             summary
         });

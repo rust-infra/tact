@@ -139,6 +139,59 @@ impl ToolPresentationInfo {
     }
 }
 
+/// The MCP server an `mcp__<server>__<tool>` name belongs to.
+///
+/// Splits on the **last** `__` because a server key may itself contain them
+/// (plugin-scoped servers arrive as `mcp__plugin__canva__canva__list_designs`
+/// with server `plugin__canva__canva`). The prefix check is case-insensitive:
+/// TUI display names capitalize an unknown tool's first letter, so the label
+/// reaches folded summaries as `Mcp__server__tool`.
+pub fn mcp_server_name(tool_name: &str) -> Option<&str> {
+    let prefix = tool_name.get(..5)?;
+    if !prefix.eq_ignore_ascii_case("mcp__") {
+        return None;
+    }
+    let (server, tool) = tool_name[5..].rsplit_once("__")?;
+    (!server.is_empty() && !tool.is_empty()).then_some(server)
+}
+
+/// The shared label for tool families that fold into one counted entry.
+///
+/// Task calls are all one family regardless of operation or task id, and the
+/// three background tools (`background_run`, `check_background`,
+/// `wait_background`) are one family too. A folded row counts the family once
+/// (`# Task ×3`, `⚙️ Background ×2`) instead of listing each `# Task.<id>` or
+/// each background verb.
+///
+/// Accepts either a raw tool name (`task_create`, what desktop rows carry) or
+/// the display label a TUI title carries (`# Task.2`, `⏳ Wait Background`).
+pub fn folded_tool_family_label(name_or_label: &str) -> Option<&'static str> {
+    let family = match name_or_label {
+        "task_create" | "task_update" | "task_get" | "task_list" => Some("# Task"),
+        "background_run" | "check_background" | "wait_background" => Some("⚙️ Background"),
+        _ => None,
+    };
+    if family.is_some() {
+        return family;
+    }
+    if name_or_label == "# Task"
+        || name_or_label == "📋 Task"
+        || name_or_label
+            .strip_prefix("# Task.")
+            .is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Some("# Task");
+    }
+    let bare = name_or_label
+        .strip_prefix("⚙️ ")
+        .or_else(|| name_or_label.strip_prefix("⏳ "))
+        .unwrap_or(name_or_label);
+    match bare {
+        "Background Run" | "Background Check" | "Wait Background" => Some("⚙️ Background"),
+        _ => None,
+    }
+}
+
 /// Structured result of a step execution.
 #[derive(Debug, Clone)]
 pub struct StepResult {
@@ -1171,8 +1224,60 @@ mod tests {
         AgentUpdate, GoalAcceptanceSnapshot, GoalCriterionSnapshot, GoalCriterionStatusSnapshot,
         GoalPhaseSnapshot, GoalRunBudgetSnapshot, GoalSnapshot, GoalStatusSnapshot, TaskSnapshot,
         TaskStatusSnapshot, TasksChangeReason, ToolDetailKind, ToolPopupKind, ToolPresentationInfo,
-        ToolVisualKind, UserCommand,
+        ToolVisualKind, UserCommand, folded_tool_family_label, mcp_server_name,
     };
+
+    #[test]
+    fn mcp_server_name_extracts_the_server_from_every_spelling() {
+        assert_eq!(mcp_server_name("mcp__demo__search"), Some("demo"));
+        assert_eq!(mcp_server_name("Mcp__demo__search"), Some("demo"));
+        assert_eq!(
+            mcp_server_name("mcp__plugin__canva__canva__list_designs"),
+            Some("plugin__canva__canva"),
+            "a server key may contain double underscores"
+        );
+        for not_mcp in [
+            "read_file",
+            "mcp__demo",
+            "mcp____search",
+            "mcp__demo__",
+            "mcp_",
+        ] {
+            assert_eq!(mcp_server_name(not_mcp), None, "{not_mcp:?}");
+        }
+    }
+
+    #[test]
+    fn folded_tool_family_label_groups_task_and_background_variants() {
+        for task in [
+            "task_create",
+            "task_update",
+            "task_get",
+            "task_list",
+            "# Task",
+            "# Task.1",
+            "📋 Task",
+        ] {
+            assert_eq!(folded_tool_family_label(task), Some("# Task"), "{task}");
+        }
+        for background in [
+            "background_run",
+            "check_background",
+            "wait_background",
+            "⚙️ Background Run",
+            "⚙️ Background Check",
+            "⏳ Wait Background",
+        ] {
+            assert_eq!(
+                folded_tool_family_label(background),
+                Some("⚙️ Background"),
+                "{background}"
+            );
+        }
+        assert_eq!(folded_tool_family_label("read_file"), None);
+        assert_eq!(folded_tool_family_label("# Task.abc"), None);
+        assert_eq!(folded_tool_family_label("⏳ Wait"), None);
+    }
 
     #[test]
     fn generic_tool_presentation_has_no_native_privileges() {

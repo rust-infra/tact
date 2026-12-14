@@ -8,10 +8,11 @@
 //!   ledger already carries.
 //! - In progress sorts by elapsed time ascending, so the most recently started
 //!   task leads — that is the one the agent is on right now.
-//! - Pending sorts by `created_at` descending, so the newest request leads.
+//! - Pending sorts by task id ascending, so the queue reads from the oldest
+//!   pending task to the newest.
 //!
-//! Both groups therefore lead with the newest activity, which is what makes the
-//! strip readable at a glance: the top row is always what just happened.
+//! The in-progress group therefore leads with the newest activity; pending rows
+//! stay in creation/queue order (ids are assigned monotonically).
 //!
 //! Everything here is pure so the ranking can be asserted without a window.
 
@@ -34,7 +35,8 @@ pub fn active_task(inspector: &InspectorView) -> Option<&TaskView> {
             inspector
                 .tasks
                 .iter()
-                .find(|task| task.status == TaskStatusSnapshot::Pending)
+                .filter(|task| task.status == TaskStatusSnapshot::Pending)
+                .min_by_key(|task| task.id)
         })
 }
 
@@ -95,10 +97,8 @@ pub fn group_tasks<'a>(tasks: &[&'a TaskView], now_ms: i64) -> Vec<TaskGroup<'a>
                 GroupStatus::InProgress => {
                     matching.sort_by_key(|task| (now_ms - task.started_at.unwrap_or(0)).max(0))
                 }
-                // Newest request first.
-                GroupStatus::Pending => {
-                    matching.sort_by_key(|task| std::cmp::Reverse(task.created_at))
-                }
+                // Task id ascending: pending is a queue, not a recency feed.
+                GroupStatus::Pending => matching.sort_by_key(|task| task.id),
             }
             (!matching.is_empty()).then_some(TaskGroup {
                 status,
@@ -290,26 +290,26 @@ mod tests {
     }
 
     #[test]
-    fn pending_leads_with_the_newest_request() {
-        let older = TaskView {
-            created_at: Some(1_000),
+    fn pending_lists_the_lowest_id_first() {
+        let low_id = TaskView {
+            created_at: Some(5_000),
             ..task(20, TaskStatusSnapshot::Pending)
         };
-        let newer = TaskView {
-            created_at: Some(5_000),
+        let high_id = TaskView {
+            created_at: Some(1_000),
             ..task(21, TaskStatusSnapshot::Pending)
         };
         let undated = task(22, TaskStatusSnapshot::Pending);
 
-        let groups = group_tasks(&[&older, &undated, &newer], 0);
+        let groups = group_tasks(&[&high_id, &undated, &low_id], 0);
         assert_eq!(
             groups[0]
                 .tasks
                 .iter()
                 .map(|task| task.id)
                 .collect::<Vec<_>>(),
-            vec![21, 20, 22],
-            "newest first, undated last"
+            vec![20, 21, 22],
+            "pending sorts by id ascending and ignores created_at"
         );
     }
 
@@ -453,11 +453,11 @@ mod tests {
         ]);
         assert_eq!(active_task(&running).map(|task| task.id), Some(2));
 
-        // With nothing running, the first row still waiting is current.
+        // With nothing running, the lowest-id pending row is current.
         let waiting = with([
+            task(7, TaskStatusSnapshot::Pending),
             task(4, TaskStatusSnapshot::Pending),
             task(5, TaskStatusSnapshot::Completed),
-            task(7, TaskStatusSnapshot::Completed),
         ]);
         assert_eq!(active_task(&waiting).map(|task| task.id), Some(4));
 
