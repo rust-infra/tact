@@ -1585,6 +1585,35 @@ fn command_answer(
     }
 }
 
+/// Whether an `Info` line is compaction *progress* instead of a read-out.
+///
+/// The ACP adapter already publishes the compaction lifecycle as a typed card
+/// (`SessionUpdate::CompactionUpdate`), so the runtime's diagnostic lines would
+/// be a second, text-only rendering of the same event. One `/compact` emits a
+/// start line per layer (`[compacting]` from the host, `[compact]` from the
+/// kernel), a transcript path, and a `[compact summary n/m]` pair per
+/// summarizer call — all of it useful in the TUI log, all of it noise in a
+/// client that draws the card.
+///
+/// Terminal lines are deliberately *not* matched: `Compaction complete`,
+/// `Nothing to compact`, `Compaction cancelled`, and the post-commit warning
+/// are the only text a client gets when it ignores the card, and the failure
+/// must stay visible even when the compaction itself committed.
+fn is_compaction_progress(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("[compact]")
+        || text.starts_with("[compact summary ")
+        || text.starts_with("[compact continue ")
+        || text.starts_with("[compact fallback]")
+        || text.starts_with("[compact retry ")
+        || text.starts_with("[transcript saved: ")
+        || text.starts_with("[compacting]")
+        || text.starts_with("[auto compact]")
+        || text.starts_with("[manual compact]")
+        || text.starts_with("[micro compact]")
+        || text.starts_with("[native compact]")
+}
+
 enum SessionCommand {
     /// A prompt or slash command from `session/prompt`. The actor decides
     /// whether it becomes a model turn or a session action, and answers with
@@ -2321,7 +2350,15 @@ impl SessionActor {
                 self.handle_compaction(&event);
             }
             AgentUpdate::Info(text) | AgentUpdate::MdInfo(text) => {
-                self.notice(schema::NoticeSeverity::Info, "Tact", Some(text));
+                // A live compaction already has a typed card. Its progress
+                // lines are diagnostics for the TUI's own log, not chat
+                // entries: forwarding them here painted one `/compact` as a
+                // burst of `Tact [...]` notices in T3. Terminal text still
+                // goes through, because a client without the card has no
+                // other way to see how the compaction ended.
+                if !is_compaction_progress(&text) {
+                    self.notice(schema::NoticeSeverity::Info, "Tact", Some(text));
+                }
             }
             // Commands the host answers as a read-out rather than a turn:
             // `/stats`, `/background`, `/mcp list`, and a Goal's own report.
@@ -5950,6 +5987,61 @@ mod tests {
             Some(CommandAnswer::Settled),
             "a plain read-out is the answer"
         );
+    }
+
+    /// Compaction progress is a diagnostic, not a chat line.
+    ///
+    /// Every string below is copied from its producer: `[compacting]` from the
+    /// host's `/compact` entry, `[compact]`/`[auto compact]`/... from the
+    /// kernel's `CompactionStarted`, and the rest from the summarizer. They
+    /// must not become `Tact [...]` notices beside the typed card.
+    #[test]
+    fn compaction_progress_lines_are_not_notices() {
+        for line in [
+            "[compacting]",
+            "[compact]",
+            "[compact] started",
+            "[auto compact]",
+            "[manual compact]",
+            "[micro compact]",
+            "[native compact]",
+            "[transcript saved: /tmp/transcript_1.jsonl]",
+            "[compact summary 1/6] request model=m max_tokens=10000",
+            "[compact summary 1/6] response stop=end_turn, no usage reported",
+            "[compact continue 1/5] summary truncated (continue), next attempt max_tokens=20000",
+            "[compact fallback] summary still truncated at stage 1/2; using the best-effort partial summary",
+            "[compact retry 1/3] retrying in 1.0s — overloaded",
+            "  [compact]",
+        ] {
+            assert!(
+                is_compaction_progress(line),
+                "{line:?} is progress and must not become a Notice"
+            );
+        }
+    }
+
+    /// The lines that tell the user what happened still reach the client.
+    ///
+    /// A client that does not render `CompactionUpdate` has only this text, so
+    /// filtering the whole family would trade one noise bug for a silent one.
+    #[test]
+    fn compaction_terminal_and_warning_lines_stay_notices() {
+        for line in [
+            "Compaction complete (Command).",
+            "Compaction complete.",
+            "Nothing to compact: transcript is empty",
+            "Compaction cancelled.",
+            "[compact post-commit step failed] PostCompact: no such hook",
+            "[PreCompact hook vetoed compaction] keep my context",
+            "[PostCompact hook blocked] stay out",
+            "[max turns] stopped after 3 turn(s)",
+            "Cancelled by user",
+        ] {
+            assert!(
+                !is_compaction_progress(line),
+                "{line:?} is a read-out or warning and must stay visible"
+            );
+        }
     }
 
     /// Micro compaction's `None` summary is a card with no body, not a failure.

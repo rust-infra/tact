@@ -836,6 +836,7 @@
 <li class="toc-l2"><a href="#102-2026-12-09--%E4%BE%A7%E6%A0%8F%E5%86%99-%E2%80%9Csessions-project-x%E2%80%9Dshell-%E5%86%8D%E8%87%AA%E5%B7%B1%20parsley-%E4%B8%80%E9%81%8D" title="102. 2026-12-09 — 侧栏写 `sessions-project-x`，shell 再自己 parsley 一遍"><span class="toc-label">102. 2026-12-09 — 侧栏写 `sessions-project-x`，shell 再自己 parsley 一遍</span></a></li>
 <li class="toc-l2"><a href="#103-2026-12-09--%E5%90%8C%E4%B8%80%E4%B8%AA%E4%BC%9A%E8%AF%9D%E5%9C%A8%E6%A0%87%E9%A2%98%E6%A0%8F%E6%98%AF-8f2a-%E5%9C%A8%E5%A4%B4%E9%83%A8%E6%98%AF-8f2a" title="103. 2026-12-09 — 同一个会话在标题栏是 `8f2a`，在头部是 `8F2A`"><span class="toc-label">103. 2026-12-09 — 同一个会话在标题栏是 `8f2a`，在头部是 `8F2A`</span></a></li>
 <li class="toc-l2"><a href="#104-2026-12-09--%E2%80%9Clilex%E2%80%9D-%E8%BF%99%E4%B8%AA%E5%AD%97%E7%AC%A6%E4%B8%B2%E5%9C%A8-shell-%E9%87%8C%E5%86%99%E4%BA%86-72-%E9%81%8D" title="104. 2026-12-09 — 「Lilex」这个字符串在 shell 里写了 72 遍"><span class="toc-label">104. 2026-12-09 — 「Lilex」这个字符串在 shell 里写了 72 遍</span></a></li>
+<li class="toc-l2"><a href="#105-2026-12-14--%E4%B8%80%E6%AC%A1-compact-%E5%9C%A8-t3-%E9%87%8C%E5%8F%98%E6%88%90%E4%B8%80%E4%B8%B2-tact-%E9%80%9A%E7%9F%A5" title="105. 2026-12-14 — 一次 /compact 在 T3 里变成一串 Tact 通知"><span class="toc-label">105. 2026-12-14 — 一次 /compact 在 T3 里变成一串 Tact 通知</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -988,6 +989,11 @@ run，thinking 卡永远自成一行。</p>
 展开区域只归还成员行；区域内的调用仍是自己的 tool run，保留 run 的摘要——区域
 回答「这一轮有多少工作」，run 回答「跑了哪些调用」。<code>z</code> 取视口内第一个
 可折叠单位，混合区域优先于同起点的 run。</p>
+<p><strong>回合结束自动回收：</strong> 读者为了读失败信息展开的 region，会在
+<code>TaskComplete</code> 时自动折回——展开只是一次阅读动作，不是永久钉住。
+只回收<strong>本轮内</strong>记录在 <code>unfolded_regions</code> 的 key：更早轮次里
+读者仍然打开的 region 不受影响。<code>TaskComplete</code> 在追加轮次分隔行之前清理，
+所以刚结束的这一轮仍在「本轮」边界之内。</p>
 <p><strong>助手叙述（<code>[ui] fold_commentary</code>，默认开）：</strong>
 桌面端一直把 Commentary 文本折进活动组，TUI 之前从不折叠 assistant 文本。
 现在 <code>MessageFinished</code> 带 <code>Commentary</code> 时，本轮起始行到结束行之间的
@@ -25559,6 +25565,43 @@ RECENT COMMANDS、非空走 RESULTS、中英文同一结构、宽度 320→700
 <p><strong>Pointers：</strong>
 <code>crates/desktop/src/theme.rs</code>（<code>MONO_FONT_FAMILY</code>、<code>DISPLAY_FONT_FAMILY</code>、两条测试）、
 <code>crates/desktop/src/root.rs</code>、<code>crates/desktop/src/ui/{ansi,mermaid,trajectory_pane}.rs</code>。</p>
+<hr />
+<h2 id="105-2026-12-14--一次-compact-在-t3-里变成一串-tact-通知">105. 2026-12-14 — 一次 <code>/compact</code> 在 T3 里变成一串 Tact 通知</h2>
+<p><strong>现象：</strong>在 T3 Code（<code>acpRegistry</code> provider）里执行
+<code>/compact</code>，聊天记录里冒出一串独立条目：
+<code>Tact [compacting]</code>、<code>Tact [compact]</code>、
+<code>Tact [transcript saved: …]</code>、<code>Tact [compact summary 1/6] request …</code>、
+<code>Tact [compact summary 1/6] response …</code>，旁边还有一张正常的
+<code>Context compacted</code> 卡片。同样的行在 TUI 里只是日志，不影响阅读。</p>
+<p><strong>根因：</strong><code>handle_update</code> 把
+<code>AgentUpdate::Info</code> / <code>MdInfo</code> 一律映射成
+<code>SessionUpdate::Notice</code>。压缩的生命周期本身已经通过
+<code>SessionUpdate::CompactionUpdate</code> 发成类型化卡片；而运行时为 TUI
+写的进度行（host 入口一行、kernel 每种 trigger 一行、每次摘要调用的
+request/response、转写文件路径）于是被第二次、以纯文本播报。T3 把每条
+<code>Notice</code> 渲染成一个条目，一次压缩看起来就像很多条消息。</p>
+<p><strong>决策：</strong>在 ACP 适配器加
+<code>is_compaction_progress</code>，<code>handle_update</code> 的
+<code>Info</code> 分支只在非进度时发 <code>Notice</code>。过滤
+<code>[compacting]</code>、<code>[compact]</code>（含
+<code>[compact] …</code>）、<code>[auto compact]</code>、
+<code>[manual compact]</code>、<code>[micro compact]</code>、
+<code>[native compact]</code>、<code>[compact summary …</code>、
+<code>[compact continue …</code>、<code>[compact fallback]</code>、
+<code>[compact retry …</code>、<code>[transcript saved: …</code>。
+终态 <code>Compaction complete…</code>、<code>Nothing to compact…</code>、
+<code>Compaction cancelled.</code> 与
+<code>[compact post-commit step failed]</code> 保留：不渲染卡片的客户端只有这段
+文字能看，而且提交后失败仍然需要可见。<code>command_answer</code> 不变，它继续
+看原始 <code>Info</code> 判断 <code>/compact</code> 是否作答；过滤只发生在通知映射。</p>
+<p><strong>验证：</strong><code>cargo test -p tact-acp --lib</code> 58 passed，含两条
+新测试：所有进度行必须被过滤
+（<code>compaction_progress_lines_are_not_notices</code>），终态与警告必须保留
+（<code>compaction_terminal_and_warning_lines_stay_notices</code>）。
+<code>python3 scripts/book-check.py book</code> 通过。</p>
+<p><strong>Pointers：</strong>
+<code>crates/tact-acp/src/lib.rs</code>（<code>is_compaction_progress</code>、
+<code>handle_update</code> 的 <code>Info</code> 分支、两条新测试）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>
