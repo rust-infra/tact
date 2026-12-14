@@ -83,7 +83,7 @@ impl CliEntry {
             Self::HooksTrust => "hooks trust",
             Self::HooksForget => "hooks forget",
             Self::ListSessions => "--list-sessions",
-            Self::ResumeLast => "--resume-last",
+            Self::ResumeLast => "resume --last",
         }
     }
 

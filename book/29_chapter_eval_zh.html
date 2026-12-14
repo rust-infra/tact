@@ -616,7 +616,7 @@ text = &quot;hello eval&quot;</code></pre>
 "总结一下你做过什么"、以及必须跨多轮才触发的压缩场景，
 用单 prompt 都写不出来——而主循环真正出问题的地方正在这里。
 第一轮之后每一轮都接着上一轮写出的会话（CLI 路径传
-<code>--session</code>；host 路径是同一个 <code>Agent</code> 上再跑一次循环），
+<code>resume &lt;session-id&gt; --headless &lt;prompt&gt;</code>；host 路径是同一个 <code>Agent</code> 上再跑一次循环），
 所以上下文确实被带过去了。<code>timeout_secs</code> 是整段会话的预算。
 判分仍然只看最终状态：答案是最后一轮的文字，文件是最后一轮留下的样子。
 某一轮如果没产出任何回答，会话到此结束——把下一句送进一个上一轮为空的会话，

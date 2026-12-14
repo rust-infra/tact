@@ -95,14 +95,15 @@ Binaries:
 
 | Binary | Source | Mode |
 |---|---|---|
-| `tact-ui` | `crates/tact-ui/` | Interactive TUI by default; `headless` subcommand for CI / non-interactive |
+| `tact-ui` | `crates/tact-ui/` | Interactive TUI by default; `headless` subcommand for CI / non-interactive; `resume [SESSION_ID] [--last]` to continue a persisted session |
 | `tact-acp` | `crates/tact-acp/` | ACP v2 agent over stdio; T3 Code launches it as a `Local command` provider |
 | `tact-desktop` | `crates/desktop/` | Native GPUI desktop app; packaged for macOS, Windows, and Linux |
 
-`tact-ui` crate layout: `main.rs` (dispatch), `interactive.rs`, `headless.rs`, and
-the terminal-specific `headless_session.rs` test harness and `sessions.rs`
-printer. Shared session, driver, Goal, account, permission, and input logic
-lives in `crates/tact_host`.
+`tact-ui` crate layout: `main.rs` (dispatch), `interactive.rs`, `resume.rs`,
+`headless.rs`, and the terminal-specific `headless_session.rs` test harness and
+`sessions.rs` printer; the pre-TUI session chooser lives in
+`crates/tui/src/session_picker.rs`. Shared session, driver, Goal, account,
+permission, and input logic lives in `crates/tact_host`.
 
 ### The desktop's ACP transport
 

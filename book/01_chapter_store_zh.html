@@ -678,10 +678,15 @@ async；默认实现为 <code>SqliteSessionStore</code>。</p>
 <code>crates/tact_host/src/session_bootstrap.rs</code> 的
 <code>open_session</code> 一次做完，两个前端共用（见 §7）：</p>
 <ol type="1">
-<li>解析 id —— <code>--session</code> 指定，或
-<code>--resume-last</code> 取 <code>list_sessions(Some(root_dir))</code>
-的第一行（<code>root_dir</code> 按当前工作目录过滤），否则新建
-UUID。</li>
+<li>解析 id —— 由调用方传入的 <code>SessionSelection</code>
+决定：<code>New</code> 新建 UUID，<code>Resume(id)</code> 指定会话，
+<code>ResumeLast</code> 取 <code>list_sessions(Some(root_dir))</code>
+的第一行（<code>root_dir</code> 按当前工作目录过滤）。
+<code>tact-ui resume</code> 在进入此路径前由
+<code>crates/tact-ui/src/resume.rs</code> 先选出 id（终端选择器 /
+<code>--last</code> / 显式 id），再以
+<code>SessionSelection::Resume(id)</code> 传入；旧的顶层
+<code>--session</code> / <code>--resume-last</code> flag 已移除。</li>
 <li><code>ensure_session_row(id, root_dir, "")</code> ——
 行必须先存在，锁才有东西可锁。</li>
 <li><code>SessionLockGuard::acquire</code>（<code>crates/tact_host/src/session_lock.rs</code>）——
@@ -691,7 +696,7 @@ UUID。</li>
 <li><code>touch_session(id, root_dir)</code> 与
 <code>lock_registry.register(...)</code> ——
 touch 过的会话下次才会被
-<code>--resume-last</code> 找到。</li>
+<code>ResumeLast</code> / <code>tact-ui resume --last</code> 找到。</li>
 </ol>
 <p>锁是 session 级的独占锁：同一进程也只有第一个
 <code>SessionLockGuard</code> 能持有给定 session；registry 会保存所有已登记
@@ -1084,7 +1089,7 @@ agent，两个前端共用）</td>
 <tr>
 <td><code>crates/tact-ui/src/main.rs</code></td>
 <td>打开 SQLite session store（<code>Upgrade</code>
-子命令在此之前返回）；<code>--list-sessions</code>、<code>SessionLockRegistry::spawn_exit_listener()</code></td>
+子命令在此之前返回）；<code>--list-sessions</code>、<code>resume</code> 分发、<code>SessionLockRegistry::spawn_exit_listener()</code></td>
 </tr>
 <tr>
 <td><code>crates/tact/src/task/mod.rs</code></td>

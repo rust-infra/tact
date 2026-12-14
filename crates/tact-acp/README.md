@@ -34,7 +34,7 @@ small wrapper script. Without `--config`, the normal config search paths apply.
 sessions of that workspace. Import resumes one as a T3 thread and Delete
 removes it. A session's lock is what keeps two hosts from writing it at once,
 so importing a session a live host still holds (a running T3 thread, `tact-ui`,
-`--session`) fails `session/resume`; T3 then falls back to a fresh
+`tact-ui resume`) fails `session/resume`; T3 then falls back to a fresh
 `session/new`, and the imported thread starts with no history.
 
 ## Protocol scope

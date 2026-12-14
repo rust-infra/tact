@@ -55,6 +55,22 @@ async fn main() -> anyhow::Result<()> {
         Some(CliCommand::Headless { prompt }) => {
             return run_headless(args, prompt, tact_path, session_store, lock_registry).await;
         }
+        Some(CliCommand::Resume {
+            session_id,
+            last,
+            headless,
+        }) => {
+            return tact_ui::run_resume(
+                args,
+                session_id,
+                last,
+                headless,
+                tact_path,
+                session_store,
+                lock_registry,
+            )
+            .await;
+        }
         Some(CliCommand::Plugin { command }) => {
             if let Err(e) = tact_ui::plugin_cli::run_plugin_cli(command).await {
                 eprintln!("Error: {e:#}");

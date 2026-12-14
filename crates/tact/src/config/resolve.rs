@@ -1209,8 +1209,6 @@ mod tests {
             max_tokens: None,
             thinking_budget: None,
             permission_mode: None,
-            session: None,
-            resume_last: false,
             list_sessions: false,
             notifications: None,
             model_context_window: None,

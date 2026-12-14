@@ -39,7 +39,7 @@ pub use host_session::{
 };
 pub use session_bootstrap::{
     ExtraMcpServers, Frontend, Notices, SessionBuild, SessionSelection, UiWiring,
-    bootstrap_session, open_session, open_session_selected,
+    bootstrap_session, open_session, open_session_selected, validate_session_id,
 };
 pub use session_lock::{SessionLockGuard, SessionLockRegistry};
 pub use tact::{

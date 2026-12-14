@@ -250,7 +250,6 @@ impl HostSession {
     ) -> Result<(Self, Option<HostFrontendChannels>), HostStartError> {
         let (session_id, lock) = open_session_selected(
             config.session.clone(),
-            &config.args,
             &config.tact_path,
             &config.session_store,
             &config.lock_registry,
@@ -502,7 +501,6 @@ impl HostSession {
     ) -> Result<Self, HostStartError> {
         let (session_id, lock) = open_session_selected(
             config.session,
-            &config.args,
             &config.tact_path,
             &config.session_store,
             &config.lock_registry,

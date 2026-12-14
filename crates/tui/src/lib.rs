@@ -14,6 +14,7 @@ pub(crate) mod i18n {
     pub(crate) use agent_tui_kit::i18n::*;
 }
 mod render;
+pub mod session_picker;
 pub(crate) mod system_prompt;
 pub(crate) mod theme {
     pub(crate) use agent_tui_kit::theme::*;
@@ -54,6 +55,7 @@ use tact_protocol::{AccountUpdate, ReasoningEffort, UserCommand};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_stream::StreamExt;
 
+pub use crate::session_picker::pick_session;
 pub use crate::widgets::state::SkillEntry;
 use crate::{
     handlers::{

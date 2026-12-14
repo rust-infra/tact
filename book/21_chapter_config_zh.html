@@ -1322,11 +1322,13 @@ tokio-console subscriber。</li>
 <td><code>[tools]</code></td>
 </tr>
 <tr>
-<td><code>--session</code>、<code>--resume-last</code>、<code>--list-sessions</code></td>
-<td>session store（不在 TOML 中）。<code>--resume-last</code> 与
-<code>--list-sessions</code> 传
+<td><code>--list-sessions</code>、<code>resume [SESSION_ID] [--last] [--headless PROMPT]</code></td>
+<td>session store（不在 TOML 中）。<code>--list-sessions</code>
+与 <code>resume</code> 都传
 <code>list_sessions(Some(root_dir))</code>，仅显示当前工作目录的
-session。</td>
+session。<code>resume</code> 裸调用打开交互式选择器；显式 id 必须已存在；
+<code>--headless PROMPT</code> 在所选会话上跑一轮非交互任务。旧的
+<code>--session</code> / <code>--resume-last</code> 顶层 flag 已移除。</td>
 </tr>
 <tr>
 <td><code>--config</code></td>
