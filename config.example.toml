@@ -233,15 +233,18 @@ mode = "default"
 # hint off everywhere, including the TUI's next-prompt line.
 # prompt_suggestions = true
 
-# How suggestions are produced (default: "rules").
+# How suggestions are produced (default: "model").
 #
-# "rules" is local, instant, and free.
-# "model" adds one extra model call per successful turn (same provider/model,
-# no tools, capped output, 3s timeout). A failed or unparseable reply falls
-# back to the rules. The call is not part of the session transcript and its
-# tokens are not counted in session usage.
+# "model" asks the same provider/model with a compact, tool-content-free brief
+# after each successful turn: one bounded extra call (capped output, 3s
+# timeout). A failed or unparseable reply falls back to the rules; a valid
+# empty array withdraws the list. The call is not part of the session
+# transcript and its tokens are not counted in session usage.
+# "rules" is local, instant, and free, but only fires on an actionable
+# artifact (an edit, a failure, an open task, or the active Goal's next
+# criterion).
 # "off" is equivalent to prompt_suggestions = false.
-# prompt_suggestions_mode = "rules"
+# prompt_suggestions_mode = "model"
 
 # Where to keep persistent memory (optional).
 #

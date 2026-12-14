@@ -48,7 +48,10 @@ pub(crate) fn default_test_config() -> tact::config::ResolvedConfig {
             micro_compact_enabled: true,
             memory_enabled: true,
             prompt_suggestions: true,
-            prompt_suggestions_mode: Default::default(),
+            // Deterministic and call-free: the product default is `model`,
+            // which would add a scripted mock round-trip to every completed
+            // turn. Tests that exercise model mode set it explicitly.
+            prompt_suggestions_mode: tact::config::PromptSuggestionMode::Rules,
             skill_body_auto_inject: false,
             skill_dirs: Vec::new(),
             skill_description_cap: tact::skill::DEFAULT_SKILL_DESCRIPTION_CAP,

@@ -9,11 +9,13 @@ use crate::permission::{CapabilityRisk, PermissionMode};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptSuggestionMode {
-    /// Local rules only; no extra model call.
-    #[default]
+    /// Local rules only; no extra model call. Cheap, but silent unless the
+    /// turn left an actionable artifact.
     Rules,
     /// Ask the model with a compact post-turn brief; fall back to the rules on
-    /// error, timeout, or an unparseable reply.
+    /// error, timeout, or an unparseable reply. The default: one bounded extra
+    /// call per successful turn, so every turn can suggest something.
+    #[default]
     Model,
     /// Never publish suggestions.
     Off,

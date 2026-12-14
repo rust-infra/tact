@@ -156,10 +156,12 @@ pub async fn run_user_turn(
                     || (mode == tact::config::PromptSuggestionMode::Rules
                         && suggestions.is_empty());
                 if need_facts {
-                    // Only the transcript produced nothing: an edit or a
-                    // failed command is the immediate next action, and the
-                    // task/Goal stores cannot improve on it. Asking them here
-                    // keeps the common "review the diff" turn off SQLite.
+                    // Model mode always enriches the brief with the plan and
+                    // Goal facts. Rules mode asks only when the transcript
+                    // produced nothing: an edit or a failed command is the
+                    // immediate next action, and the stores cannot improve on
+                    // it — which keeps the common "review the diff" turn off
+                    // SQLite.
                     let (plan_next, goal_next) = next_plan_and_goal(agent).await;
                     if plan_next.is_some() || goal_next.is_some() {
                         digest.plan_next = plan_next;
@@ -239,9 +241,9 @@ async fn model_suggestions(
 
 /// The session's next open task and the active Goal's next unmet criterion.
 ///
-/// Only called when the transcript alone produced no suggestion: an edit or a
-/// failed command is the immediate next action, and these two queries would not
-/// change that list. Both stores are local SQLite; a failure just means no
+/// Model mode always includes these in the brief. Rules mode calls this only
+/// when the transcript produced no suggestion: an edit or a failed command
+/// outranks the plan. Both stores are local SQLite; a failure just means no
 /// suggestion from that source, never a failed turn.
 async fn next_plan_and_goal(agent: &Agent) -> (Option<String>, Option<String>) {
     let plan_next = match agent.tool_context.session_id.as_deref() {

@@ -655,7 +655,7 @@ snapshot_max_items = 120
 micro_compact_enabled = true
 memory_enabled = true      # 关闭后不注入 MEMORY.md 索引，也不注册 save_memory / load_memory
 prompt_suggestions = true  # 回答结束后预测下一句；关闭后 TUI 与桌面都不再显示
-prompt_suggestions_mode = "rules"  # rules | model | off；model 每轮多一次模型调用
+prompt_suggestions_mode = "model"  # rules | model | off；model 为默认，每轮多一次模型调用
 # 记忆目录（可选）。缺省按仓库派生 ~/.tact/projects/&lt;slug&gt;/memory；
 # ~ / ~/x 展开为 $HOME，相对路径按 workdir 解析。
 # auto_memory_directory = &quot;~/my-memories&quot;
@@ -849,14 +849,15 @@ OpenAI-compatible 代理入口同时提供能读图与不能读图的 id"这种�
 <tr>
 <td><code>prompt_suggestions</code></td>
 <td><code>true</code></td>
-<td>—（回答结束后发布下一句建议；空列表表示撤回。仅声明了 ACP
-<code>session.promptSuggestions</code> 能力的客户端会收到）</td>
+<td>—（回答结束后发布下一句建议；空列表表示撤回。ACP 客户端需声明
+<code>session.promptSuggestions</code>，tact-ui 走进程内 host 直接收到）</td>
 </tr>
 <tr>
 <td><code>prompt_suggestions_mode</code></td>
-<td><code>&quot;rules&quot;</code></td>
-<td>—（<code>rules</code> 本地规则；<code>model</code> 每轮多一次模型调用，
-超时/失败/解析失败回退规则；<code>off</code> 等同关闭）</td>
+<td><code>&quot;model&quot;</code></td>
+<td>—（默认 <code>model</code>：每轮成功回合多一次模型调用，
+超时/失败/解析失败回退规则；<code>rules</code> 本地规则且只在有可操作产物时出声；
+<code>off</code> 等同关闭）</td>
 </tr>
 <tr>
 <td><code>auto_memory_directory</code></td>

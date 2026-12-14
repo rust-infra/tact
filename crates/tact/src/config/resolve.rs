@@ -2265,19 +2265,27 @@ model = "gpt-4o"
     }
 
     #[test]
-    fn prompt_suggestions_mode_defaults_to_rules_and_parses_model() {
+    fn prompt_suggestions_mode_defaults_to_model_and_parses_rules() {
         let resolved = resolve_config(&empty_cli_args(), &openai_toml_config(), None).unwrap();
+        assert_eq!(
+            resolved.agent.prompt_suggestions_mode,
+            PromptSuggestionMode::Model
+        );
+
+        let mut toml_cfg = openai_toml_config();
+        toml_cfg.agent.prompt_suggestions_mode = Some(PromptSuggestionMode::Rules);
+        let resolved = resolve_config(&empty_cli_args(), &toml_cfg, None).unwrap();
         assert_eq!(
             resolved.agent.prompt_suggestions_mode,
             PromptSuggestionMode::Rules
         );
 
         let mut toml_cfg = openai_toml_config();
-        toml_cfg.agent.prompt_suggestions_mode = Some(PromptSuggestionMode::Model);
+        toml_cfg.agent.prompt_suggestions_mode = Some(PromptSuggestionMode::Off);
         let resolved = resolve_config(&empty_cli_args(), &toml_cfg, None).unwrap();
         assert_eq!(
             resolved.agent.prompt_suggestions_mode,
-            PromptSuggestionMode::Model
+            PromptSuggestionMode::Off
         );
     }
 

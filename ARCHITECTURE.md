@@ -227,18 +227,21 @@ Next-prompt suggestions use ACP's `prompt_suggestions_update`: after a
 successful turn the host publishes a session-scoped list, and an empty list
 withdraws it. The adapter forwards the update only to a client that advertised
 `session.promptSuggestions` in `initialize`; a client that did not opt in never
-sees it. The list is not transcript content — it is not persisted and
-`session/resume` does not replay it — and a new prompt withdraws it before the
-turn starts. The rules are pure (`tact::suggest`) and fire only on an
-actionable artifact (a successful edit, a failed command, an open task, or the
-active Goal's next unmet criterion); a turn that only answered a question
-publishes an empty list rather than a generic "continue". The desktop renders
+sees it, while the in-process TUI receives it directly. The capability gates
+delivery, not generation: the host produces the list for the session either
+way, so `prompt_suggestions_mode` controls the cost. The list is not
+transcript content — it is not persisted and `session/resume` does not replay
+it — and a new prompt withdraws it before the turn starts. The desktop renders
 chips above the composer, the TUI renders one dim line and accepts the first
 with `Tab`, and `[agent].prompt_suggestions = false` turns the hint off for
-both. `[agent].prompt_suggestions_mode = "model"` replaces the rule list with
-one bounded extra model call over a tool-content-free brief; a timeout, error,
-or unparseable reply falls back to the rules, while a valid empty array
-withdraws the list.
+both. The default `[agent].prompt_suggestions_mode = "model"` asks the same
+provider/model with a compact, tool-content-free brief, adding one bounded
+call per successful turn; a timeout, error, or unparseable reply falls back to
+the pure rules (`tact::suggest`), and a valid empty array withdraws the list.
+`"rules"` skips the extra call but fires only on an actionable artifact (a
+successful edit, a failed command, an open task, or the active Goal's next
+unmet criterion), so a question-only turn publishes an empty list rather than
+a generic "continue".
 
 Two surfaces are withheld from clients that cannot render them, since a client
 is free to show an unknown update as an error row rather than ignore it. T3

@@ -44,7 +44,9 @@ fn tiny_context_config() -> tact::config::ResolvedConfig {
             micro_compact_enabled: true,
             memory_enabled: true,
             prompt_suggestions: true,
-            prompt_suggestions_mode: Default::default(),
+            // Keep the mock's scripted replies for the turn itself; the
+            // product default (`model`) would add one suggestion call.
+            prompt_suggestions_mode: tact::config::PromptSuggestionMode::Rules,
             skill_body_auto_inject: false,
             skill_dirs: Vec::new(),
             skill_description_cap: tact::skill::DEFAULT_SKILL_DESCRIPTION_CAP,
