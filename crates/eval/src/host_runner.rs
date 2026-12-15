@@ -148,6 +148,9 @@ impl Runner for HostRunner {
                 frontend: Frontend::Observing(tx),
                 notices: Notices::Stderr,
                 extra_mcp_servers: Vec::new(),
+                // Eval observes events but has no composer to show
+                // suggestions in; generating them would only add model calls.
+                prompt_suggestions: false,
             },
         )
         .await

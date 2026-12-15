@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use tact::{Agent, config::CliArgs, consts::TactPath, store::DynSessionStore};
+use tact::{Agent, consts::TactPath, store::DynSessionStore};
 use tact_protocol::{
     AccountUpdate, AgentUpdate, UpdateReceiver, UpdateSender, UserCommand, update_channel,
 };
@@ -55,7 +55,9 @@ pub struct HostSessionConfig {
     pub work_dir: PathBuf,
     /// Explicit session choice. Process flags cannot override this.
     pub session: SessionSelection,
-    pub args: CliArgs,
+    /// Whether the frontend consumes next-prompt suggestions. When false, the
+    /// host skips generating them, including the model call.
+    pub prompt_suggestions: bool,
     pub session_store: DynSessionStore,
     pub lock_registry: Arc<SessionLockRegistry>,
     pub progress_capacity: usize,
@@ -277,6 +279,7 @@ impl HostSession {
         );
         let build_skill_registry = skill_registry.clone();
         let extra_mcp_servers = config.extra_mcp_servers;
+        let prompt_suggestions = config.prompt_suggestions;
         let build = Box::new(move |tx: UpdateSender, responder: UiResponder| {
             let tact_path = tact_path.clone();
             let work_dir = work_dir.clone();
@@ -296,6 +299,7 @@ impl HostSession {
                         frontend: Frontend::Interactive(UiWiring { tx, responder }),
                         notices,
                         extra_mcp_servers,
+                        prompt_suggestions,
                     },
                 )
                 .await
@@ -698,9 +702,7 @@ mod tests {
         time::Duration,
     };
 
-    use clap::Parser;
     use tact::{
-        config::CliArgs,
         consts::TactPath,
         store::{DynSessionStore, open_sqlite_session_store},
     };
@@ -737,7 +739,7 @@ mod tests {
                 tact_path: TactPath::new(self.root.clone()),
                 work_dir: self.root.clone(),
                 session: SessionSelection::New,
-                args: CliArgs::parse_from(["tact"]),
+                prompt_suggestions: true,
                 session_store: self.store.clone(),
                 lock_registry: self.registry.clone(),
                 progress_capacity: 16,

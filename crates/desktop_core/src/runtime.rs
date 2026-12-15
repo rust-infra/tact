@@ -69,6 +69,9 @@ pub(crate) trait HostFactory: Send + Sync {
 }
 
 pub(crate) struct RealHostFactory {
+    /// Used by the ACP backends to configure the agent connection; the direct
+    /// host reads process globals instead.
+    #[cfg_attr(not(feature = "acp-host"), allow(dead_code))]
     config: DesktopConfig,
     lock_registry: Arc<SessionLockRegistry>,
 }
@@ -184,7 +187,7 @@ impl HostFactory for RealHostFactory {
             tact_path: tact::consts::TactPath::new(project.root.clone()),
             work_dir: project.root.clone(),
             session: selection,
-            args: self.config.cli_args(),
+            prompt_suggestions: true,
             session_store: store,
             lock_registry: self.lock_registry.clone(),
             progress_capacity: 256,

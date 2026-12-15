@@ -183,6 +183,9 @@ pub struct Agent {
     /// Next-prompt suggestions already published for this session, newest
     /// first. Ephemeral: never persisted and never replayed on resume.
     recent_prompt_suggestions: Vec<String>,
+    /// Whether the attached frontend consumes next-prompt suggestions. When
+    /// false, the host skips generating them (including the model call).
+    prompt_suggestions_consumer: bool,
 }
 
 impl Agent {
@@ -293,6 +296,7 @@ impl Agent {
             stable_provider_enabled: false,
             cached_tool_specs: Vec::new(),
             recent_prompt_suggestions: Vec::new(),
+            prompt_suggestions_consumer: true,
         };
         agent.rebuild_cached_tool_specs();
         agent
@@ -417,11 +421,23 @@ impl Agent {
 
     /// Whether this session should publish next-prompt suggestions.
     ///
-    /// The rules are local and cheap; this switch exists for a reader who
-    /// wants the hint gone, not for cost control. A frontend that never
-    /// advertised the ACP capability ignores the update regardless.
+    /// This is the master switch combined with the frontend consumer flag; the
+    /// mode (`prompt_suggestion_mode`) decides the cost, including the default
+    /// bounded model call per successful turn. A session with no consumer
+    /// (headless or an ACP client that did not advertise the capability) skips
+    /// generation entirely.
     pub fn prompt_suggestions_enabled(&self) -> bool {
-        self.agent_settings.prompt_suggestions
+        self.agent_settings.prompt_suggestions && self.prompt_suggestions_consumer
+    }
+
+    /// Mark whether the attached frontend consumes next-prompt suggestions.
+    ///
+    /// Headless observers and ACP clients that did not advertise
+    /// `session.promptSuggestions` set this false so the host does not spend a
+    /// model call producing a list nobody can show.
+    pub fn with_prompt_suggestions_consumer(mut self, enabled: bool) -> Self {
+        self.prompt_suggestions_consumer = enabled;
+        self
     }
 
     /// How this session should produce next-prompt suggestions.

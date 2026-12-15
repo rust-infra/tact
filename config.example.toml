@@ -228,16 +228,20 @@ mode = "default"
 # (default: true).
 #
 # Suggestions are session-scoped, never written to the transcript, and never
-# replayed on resume. Only a client that advertises the ACP
-# `session.promptSuggestions` capability receives them; this switch turns the
-# hint off everywhere, including the TUI's next-prompt line.
+# replayed on resume. Only a session with a consumer generates them: the
+# in-process TUI/desktop, or an ACP client that advertises the
+# `session.promptSuggestions` capability. Headless and other ACP clients skip
+# generation (and the extra model call). This switch turns the hint off
+# everywhere, including the TUI's next-prompt line.
 # prompt_suggestions = true
 
 # How suggestions are produced (default: "model").
 #
-# "model" asks the same provider/model with a compact, tool-content-free brief
-# after each successful turn: one bounded extra call (capped output, 3s
-# timeout). A failed or unparseable reply falls back to the rules; a valid
+# "model" asks the same provider/model to predict the user's likely next
+# message from a bounded, tool-content-free excerpt of recent conversation
+# history after each successful turn: one bounded extra call (capped output,
+# 8s timeout). The reply is filtered to at most one concise user-voiced
+# suggestion. A failed or unparseable reply falls back to the rules; a valid
 # empty array withdraws the list. The call is not part of the session
 # transcript and its tokens are not counted in session usage.
 # "rules" is local, instant, and free, but only fires on an actionable

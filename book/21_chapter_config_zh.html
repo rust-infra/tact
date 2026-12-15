@@ -849,13 +849,15 @@ OpenAI-compatible 代理入口同时提供能读图与不能读图的 id"这种�
 <tr>
 <td><code>prompt_suggestions</code></td>
 <td><code>true</code></td>
-<td>—（回答结束后发布下一句建议；空列表表示撤回。ACP 客户端需声明
-<code>session.promptSuggestions</code>，tact-ui 走进程内 host 直接收到）</td>
+<td>—（回答结束后发布下一句建议；空列表表示撤回。仅在有消费者时生成：
+内建 TUI / 桌面，或声明了 <code>session.promptSuggestions</code> 的 ACP
+客户端；headless 与未声明的客户端不生成、也不额外调用模型）</td>
 </tr>
 <tr>
 <td><code>prompt_suggestions_mode</code></td>
 <td><code>&quot;model&quot;</code></td>
-<td>—（默认 <code>model</code>：每轮成功回合多一次模型调用，
+<td>—（默认 <code>model</code>：有消费者时每轮成功回合基于最近对话多一次模型调用，
+预测一句简洁的下一句用户输入（本地过滤后最多保留一条），
 超时/失败/解析失败回退规则；<code>rules</code> 本地规则且只在有可操作产物时出声；
 <code>off</code> 等同关闭）</td>
 </tr>

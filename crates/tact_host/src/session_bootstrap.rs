@@ -125,6 +125,9 @@ pub struct SessionBuild {
     pub frontend: Frontend,
     pub notices: Notices,
     pub extra_mcp_servers: ExtraMcpServers,
+    /// Whether the frontend consumes next-prompt suggestions. When false, the
+    /// host skips generating them, including the model call.
+    pub prompt_suggestions: bool,
 }
 
 /// What a frontend can do with the events a session emits.
@@ -157,12 +160,14 @@ pub enum SessionSelection {
 
 /// Resolve (or start) this run's session, and take its lock.
 ///
-/// Headless calls this with [`SessionSelection::New`]: resume is a decision a
-/// frontend resolves up front (the TUI through `tact-ui resume`, the desktop
-/// through its session rail) and passes as an explicit selection. The steps
-/// are not separable: the row has to exist before the lock can name it, the
-/// lock has to be held before anything writes, and the touch is what makes a
-/// `ResumeLast` selection find the run next time. Returns the id and the
+/// Every frontend passes an explicit selection: plain headless and a fresh TUI
+/// use [`SessionSelection::New`], `tact-ui resume --headless` passes
+/// [`SessionSelection::Resume`], the desktop resolves a session rail entry,
+/// and ACP resolves a protocol request. No process flag overrides this value,
+/// and a host never re-reads the CLI to decide which session to continue. The
+/// steps are not separable: the row has to exist before the lock can name it,
+/// the lock has to be held before anything writes, and the touch is what makes
+/// a `ResumeLast` selection find the run next time. Returns the id and the
 /// *held* lock; releasing it is the caller's, because when a run is over is
 /// the one thing the two frontends disagree about.
 pub async fn open_session(
@@ -270,6 +275,7 @@ pub async fn bootstrap_session(
         frontend,
         notices,
         extra_mcp_servers,
+        prompt_suggestions,
     } = build;
     let client = get_llm_client().await?;
     let mode = permission_mode_from_config();
@@ -387,7 +393,8 @@ pub async fn bootstrap_session(
     )
     .with_stable_provider()
     .with_session(session_id, session_store)
-    .with_provider_kind(provider_kind);
+    .with_provider_kind(provider_kind)
+    .with_prompt_suggestions_consumer(prompt_suggestions);
     agent = match frontend {
         Frontend::Interactive(wiring) => agent.with_ui_channel(wiring.tx),
         // Observation only: the agent keeps its empty responder, so every

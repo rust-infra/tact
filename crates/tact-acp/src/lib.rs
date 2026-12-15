@@ -879,9 +879,7 @@ impl SessionManager {
             tact_path,
             work_dir: cwd.clone(),
             session: selection,
-            // The host ignores `args`; configuration is read from the process
-            // globals installed by `init_from_args`.
-            args: CliArgs::default(),
+            prompt_suggestions: support.prompt_suggestions,
             session_store: store,
             lock_registry: self.inner.lock_registry.clone(),
             progress_capacity: PROGRESS_CAPACITY,

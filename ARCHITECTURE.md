@@ -228,16 +228,20 @@ Next-prompt suggestions use ACP's `prompt_suggestions_update`: after a
 successful turn the host publishes a session-scoped list, and an empty list
 withdraws it. The adapter forwards the update only to a client that advertised
 `session.promptSuggestions` in `initialize`; a client that did not opt in never
-sees it, while the in-process TUI receives it directly. The capability gates
-delivery, not generation: the host produces the list for the session either
-way, so `prompt_suggestions_mode` controls the cost. The list is not
+sees it, while the in-process TUI receives it directly. Generation follows the
+consumer too: a session with no consumer (headless observer, or an ACP client
+that did not advertise the capability) skips producing suggestions entirely,
+including the extra model call, while `prompt_suggestions_mode` controls the
+cost for sessions that do have one. The list is not
 transcript content — it is not persisted and `session/resume` does not replay
 it — and a new prompt withdraws it before the turn starts. The desktop renders
 chips above the composer, the TUI renders one dim line and accepts the first
 with `Tab`, and `[agent].prompt_suggestions = false` turns the hint off for
 both. The default `[agent].prompt_suggestions_mode = "model"` asks the same
-provider/model with a compact, tool-content-free brief, adding one bounded
-call per successful turn; a timeout, error, or unparseable reply falls back to
+provider/model to predict the user's likely next message from a bounded,
+tool-content-free excerpt of recent conversation history, adding one bounded
+call per successful turn; the reply is filtered to at most one concise,
+user-voiced suggestion. A timeout, error, or unparseable reply falls back to
 the pure rules (`tact::suggest`), and a valid empty array withdraws the list.
 `"rules"` skips the extra call but fires only on an actionable artifact (a
 successful edit, a failed command, an open task, or the active Goal's next

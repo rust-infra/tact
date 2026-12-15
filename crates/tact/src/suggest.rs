@@ -2,9 +2,11 @@
 //!
 //! The host builds a [`TurnDigest`] from the canonical transcript after a
 //! successful user turn; [`suggest`] turns it into at most
-//! [`MAX_SUGGESTIONS`] next-prompt candidates. Everything here is pure: no
-//! store, no provider, no UI. That keeps the rules table testable and leaves a
-//! later model-backed engine a drop-in behind the same input/output.
+//! [`MAX_SUGGESTIONS`] next-prompt candidates. The model-backed engine uses
+//! [`model_brief`] for a bounded, tool-content-free excerpt of the recent
+//! conversation and [`parse_model_suggestions`] to keep at most one
+//! composer-ready prediction. Everything here is pure: no store, no provider,
+//! no UI.
 //!
 //! The rules are deliberately conservative. A coding turn that only answered
 //! a question has done its work in the transcript itself; inventing "continue"
@@ -18,6 +20,15 @@ use tact_agent_api::{AgentContentBlock, AgentMessage, MessageOrigin, ToolResultS
 
 /// At most this many candidates per turn.
 pub const MAX_SUGGESTIONS: usize = 3;
+/// At most this many model-backed candidates per turn. A single best
+/// prediction avoids filler and matches how the composer consumes ghost text.
+pub const MAX_MODEL_SUGGESTIONS: usize = 1;
+/// Longest suggestion accepted from the model, matching the system prompt.
+pub const MAX_MODEL_SUGGESTION_CHARS: usize = 80;
+/// Character budget for the recent conversation excerpt sent to the model.
+const MAX_MODEL_HISTORY_CHARS: usize = 8_000;
+/// Maximum number of conversation entries in the model brief.
+const MAX_MODEL_HISTORY_ENTRIES: usize = 24;
 /// Only the most recent tool outcomes inform a suggestion.
 const MAX_TOOL_OUTCOMES: usize = 12;
 /// A shell command longer than this is truncated in the chip text.
@@ -50,6 +61,18 @@ pub struct ToolOutcome {
     pub status: ToolResultStatus,
 }
 
+/// One bounded line of conversation history for the model brief.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HistoryLine {
+    User(String),
+    Assistant(String),
+    Tool {
+        name: String,
+        status: ToolResultStatus,
+        label: String,
+    },
+}
+
 /// The facts one user turn left behind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnDigest {
@@ -63,15 +86,18 @@ pub struct TurnDigest {
     /// Suggestions already shown for this session, newest first. The caller
     /// passes what it knows; the rules skip exact repeats.
     pub recent: Vec<String>,
+    /// A bounded excerpt of recent conversation history for the model-backed
+    /// suggester. Tool input bodies are never included.
+    history: Vec<HistoryLine>,
 }
 
 impl TurnDigest {
     /// Build a digest for the **last** user turn.
     ///
-    /// Restricting to the last user message matters: a turn that answered a
-    /// question after an earlier edit must not suggest "review the diff" for
-    /// work three turns old. The slice starts at the last `User` origin and
-    /// keeps every tool pair after it.
+    /// Restricting the rule inputs to the last user message matters: a turn
+    /// that answered a question after an earlier edit must not suggest "review
+    /// the diff" for work three turns old. The model brief still gets a bounded
+    /// excerpt of the preceding conversation so its prediction has context.
     pub fn from_transcript(transcript: &[AgentMessage], recent: &[String]) -> Self {
         let start = transcript
             .iter()
@@ -131,7 +157,89 @@ impl TurnDigest {
             plan_next: None,
             goal_next: None,
             recent: recent.to_vec(),
+            history: build_model_history(transcript),
         }
+    }
+}
+
+/// Collect a bounded, tool-content-free excerpt of the recent conversation.
+///
+/// Tool calls keep only their name, status, and path/command label. The excerpt
+/// is limited to the newest entries within [`MAX_MODEL_HISTORY_CHARS`] so an
+/// old, long transcript cannot crowd out the turn just completed.
+fn build_model_history(transcript: &[AgentMessage]) -> Vec<HistoryLine> {
+    let mut pending: HashMap<String, (String, Value)> = HashMap::new();
+    let mut entries = Vec::new();
+    for message in transcript {
+        match message.origin {
+            MessageOrigin::User => {
+                let text = message.text_content();
+                if !text.trim().is_empty() {
+                    entries.push(HistoryLine::User(truncate_text(&text, 1_500)));
+                }
+            }
+            MessageOrigin::Assistant => {
+                let text = message.text_content();
+                if !text.trim().is_empty() {
+                    entries.push(HistoryLine::Assistant(truncate_text(&text, 2_500)));
+                }
+            }
+            MessageOrigin::ToolResult
+            | MessageOrigin::InjectedContext { .. }
+            | MessageOrigin::CompactionSummary
+            | MessageOrigin::GoalContext
+            | MessageOrigin::SubagentResult
+            | MessageOrigin::Continuation => {}
+        }
+        for block in &message.content {
+            match block {
+                AgentContentBlock::ToolUse { id, name, input } => {
+                    pending.insert(id.clone(), (name.clone(), input.clone()));
+                }
+                AgentContentBlock::ToolResult {
+                    tool_use_id,
+                    status,
+                    ..
+                } => {
+                    if let Some((name, input)) = pending.remove(tool_use_id) {
+                        let outcome = ToolOutcome {
+                            name: name.clone(),
+                            input,
+                            status: *status,
+                        };
+                        entries.push(HistoryLine::Tool {
+                            name,
+                            status: *status,
+                            label: tool_label(&outcome),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if entries.len() > MAX_MODEL_HISTORY_ENTRIES {
+        entries.drain(..entries.len() - MAX_MODEL_HISTORY_ENTRIES);
+    }
+    let mut total = 0usize;
+    let mut keep_from = entries.len();
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let length = history_line_len(entry) + 1;
+        if total + length > MAX_MODEL_HISTORY_CHARS && keep_from < entries.len() {
+            break;
+        }
+        total += length;
+        keep_from = index;
+    }
+    entries.drain(..keep_from);
+    entries
+}
+
+fn history_line_len(entry: &HistoryLine) -> usize {
+    match entry {
+        HistoryLine::User(text) | HistoryLine::Assistant(text) => text.chars().count() + 7,
+        HistoryLine::Tool { name, label, .. } => name.chars().count() + label.chars().count() + 16,
     }
 }
 
@@ -219,24 +327,57 @@ fn is_edit_tool(name: &str) -> bool {
 
 /// A compact, tool-content-free brief for the model-backed suggester.
 ///
-/// It carries the last user/assistant text and each tool's name, status, and
-/// path/command — never the tool input itself, because a `write_file` input
-/// carries the whole file. The caller caps it further with `max_tokens`.
+/// It carries a bounded excerpt of the recent user/assistant conversation and
+/// each tool's name, status, and path/command — never the tool input or result
+/// body, because a `write_file` input carries the whole file. The caller caps
+/// the output further with `max_tokens`.
 pub fn model_brief(turn: &TurnDigest) -> String {
-    let mut brief = String::from("<turn>\nuser:\n");
-    brief.push_str(&truncate_text(&turn.user_text, 1_500));
-    brief.push_str("\nassistant:\n");
-    brief.push_str(&truncate_text(&turn.final_text, 2_500));
-    if !turn.tools.is_empty() {
-        brief.push_str("\ntools:\n");
+    let mut brief = String::from("<conversation>\n");
+    if turn.history.is_empty() {
+        // Fallback for a digest built without a transcript (for example in
+        // tests): keep the last turn's text and tool labels.
+        if !turn.user_text.trim().is_empty() {
+            brief.push_str("user:\n");
+            brief.push_str(&truncate_text(&turn.user_text, 1_500));
+            brief.push('\n');
+        }
+        if !turn.final_text.trim().is_empty() {
+            brief.push_str("assistant:\n");
+            brief.push_str(&truncate_text(&turn.final_text, 2_500));
+            brief.push('\n');
+        }
         for tool in turn.tools.iter().rev().take(8).rev() {
-            let status = match tool.status {
-                ToolResultStatus::Success => "ok",
-                ToolResultStatus::Failed => "failed",
-                ToolResultStatus::Cancelled => "cancelled",
-                ToolResultStatus::Unknown => "unknown",
-            };
-            brief.push_str(&format!("- {} {status} {}\n", tool.name, tool_label(tool)));
+            brief.push_str(&format!(
+                "- tool {} {} {}\n",
+                tool.name,
+                tool_status_label(tool.status),
+                tool_label(tool)
+            ));
+        }
+    } else {
+        for entry in &turn.history {
+            match entry {
+                HistoryLine::User(text) => {
+                    brief.push_str("user:\n");
+                    brief.push_str(text);
+                    brief.push('\n');
+                }
+                HistoryLine::Assistant(text) => {
+                    brief.push_str("assistant:\n");
+                    brief.push_str(text);
+                    brief.push('\n');
+                }
+                HistoryLine::Tool {
+                    name,
+                    status,
+                    label,
+                } => {
+                    brief.push_str(&format!(
+                        "- tool {name} {} {label}\n",
+                        tool_status_label(*status)
+                    ));
+                }
+            }
         }
     }
     if let Some(plan) = turn.plan_next.as_deref() {
@@ -245,15 +386,26 @@ pub fn model_brief(turn: &TurnDigest) -> String {
     if let Some(goal) = turn.goal_next.as_deref() {
         brief.push_str(&format!("goal next: {}\n", truncate_text(goal, 200)));
     }
-    brief.push_str("</turn>");
+    brief.push_str("</conversation>");
     brief
+}
+
+fn tool_status_label(status: ToolResultStatus) -> &'static str {
+    match status {
+        ToolResultStatus::Success => "ok",
+        ToolResultStatus::Failed => "failed",
+        ToolResultStatus::Cancelled => "cancelled",
+        ToolResultStatus::Unknown => "unknown",
+    }
 }
 
 /// Parse the model's JSON array.
 ///
 /// `None` means the reply was unusable and the caller should fall back to the
 /// rules; `Some(vec![])` is a valid "nothing is clearly useful" answer and must
-/// withdraw the previous list rather than resurrect it.
+/// withdraw the previous list rather than resurrect it. At most
+/// [`MAX_MODEL_SUGGESTIONS`] candidate is kept; the model is asked for the
+/// single most likely next user prompt.
 pub fn parse_model_suggestions(text: &str) -> Option<Vec<Suggestion>> {
     let start = text.find('[')?;
     let end = text.rfind(']')?;
@@ -263,18 +415,129 @@ pub fn parse_model_suggestions(text: &str) -> Option<Vec<Suggestion>> {
     let values: Vec<String> = serde_json::from_str(&text[start..=end]).ok()?;
     let mut out = Vec::new();
     for value in values {
-        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-        if value.is_empty() || value.chars().count() > 200 || is_unsafe_suggestion(&value) {
+        let Some(value) = clean_model_suggestion(&value) else {
             continue;
-        }
+        };
         out.push(Suggestion {
             text: value,
             kind: SuggestionKind::Custom,
         });
     }
     dedupe(&mut out, &[]);
-    out.truncate(MAX_SUGGESTIONS);
+    out.truncate(MAX_MODEL_SUGGESTIONS);
     Some(out)
+}
+
+/// Keep only concise, user-voiced, single-line predictions.
+///
+/// The model is allowed to stay silent. Questions, evaluative replies,
+/// assistant-voice phrasing, markdown, meta labels, and sentence-like outputs
+/// are rejected so the composer only shows text the user could plausibly type
+/// verbatim.
+fn clean_model_suggestion(value: &str) -> Option<String> {
+    if value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\t')) {
+        return None;
+    }
+    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty()
+        || text.chars().count() > MAX_MODEL_SUGGESTION_CHARS
+        || is_unsafe_suggestion(&text)
+    {
+        return None;
+    }
+    if text.chars().any(|ch| matches!(ch, '?' | '!' | '？' | '！'))
+        || text.ends_with('.')
+        || text.ends_with('。')
+        || text.chars().any(|ch| matches!(ch, '`' | '*'))
+        || text.starts_with("- ")
+        || text.starts_with("* ")
+        || text.starts_with('•')
+        || is_wrapped_meta(&text)
+        || is_wrapped_quote(&text)
+    {
+        return None;
+    }
+
+    let lower = text.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "done" | "no suggestion" | "stay silent" | "silence" | "none" | "n/a" | "无" | "没有建议"
+    ) || lower.starts_with("suggestion:")
+        || lower.starts_with("suggestion：")
+        || lower.starts_with("next prompt:")
+        || lower.starts_with("next prompt：")
+        || lower.starts_with("建议:")
+        || lower.starts_with("建议：")
+        || lower.starts_with("下一句:")
+        || lower.starts_with("下一句：")
+        || starts_with_any(
+            &lower,
+            &[
+                "looks good",
+                "thanks",
+                "thank you",
+                "sounds good",
+                "lgtm",
+                "好的",
+                "谢谢",
+                "太棒",
+            ],
+        )
+        || starts_with_any(
+            &lower,
+            &[
+                "let me",
+                "i'll",
+                "i will",
+                "i've",
+                "i can",
+                "i'm going to",
+                "here's",
+                "here is",
+                "让我",
+                "我来",
+                "我会",
+                "这是",
+            ],
+        )
+    {
+        return None;
+    }
+
+    let has_cjk = text
+        .chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+    if has_cjk {
+        if text.chars().count() < 2 {
+            return None;
+        }
+    } else {
+        let word_count = text.split_whitespace().count();
+        if word_count > 12
+            || (word_count < 2
+                && !matches!(
+                    lower.as_str(),
+                    "yes" | "commit" | "push" | "continue" | "retry"
+                ))
+        {
+            return None;
+        }
+    }
+    Some(text)
+}
+
+fn is_wrapped_meta(suggestion: &str) -> bool {
+    (suggestion.starts_with('(') && suggestion.ends_with(')'))
+        || (suggestion.starts_with('[') && suggestion.ends_with(']'))
+}
+
+fn is_wrapped_quote(suggestion: &str) -> bool {
+    (suggestion.starts_with('"') && suggestion.ends_with('"'))
+        || (suggestion.starts_with('\'') && suggestion.ends_with('\''))
+}
+
+fn starts_with_any(value: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| value.starts_with(prefix))
 }
 
 fn is_unsafe_suggestion(text: &str) -> bool {
@@ -613,8 +876,10 @@ mod tests {
     }
 
     #[test]
-    fn model_brief_omits_tool_input_content() {
+    fn model_brief_keeps_recent_turns_and_omits_tool_input_content() {
         let transcript = vec![
+            user("add a cache to the parser"),
+            assistant("Added an LRU cache around parse()."),
             user("write a file"),
             tool_use(
                 "w1",
@@ -626,6 +891,11 @@ mod tests {
         ];
         let digest = TurnDigest::from_transcript(&transcript, &[]);
         let brief = model_brief(&digest);
+        assert!(brief.contains("add a cache to the parser"), "{brief}");
+        assert!(
+            brief.contains("Added an LRU cache around parse()."),
+            "{brief}"
+        );
         assert!(brief.contains("note.txt"), "{brief}");
         assert!(
             !brief.contains("SECRET BODY"),
@@ -634,27 +904,111 @@ mod tests {
     }
 
     #[test]
-    fn model_suggestions_parse_a_fenced_array() {
+    fn model_brief_drops_old_history_to_stay_bounded() {
+        let mut transcript = Vec::new();
+        for index in 0..20 {
+            transcript.push(user(&format!(
+                "old user request {index} {}",
+                "x".repeat(800)
+            )));
+            transcript.push(assistant(&format!(
+                "old assistant answer {index} {}",
+                "y".repeat(800)
+            )));
+        }
+        transcript.push(user("latest request"));
+        transcript.push(assistant("latest answer"));
+        let digest = TurnDigest::from_transcript(&transcript, &[]);
+        let brief = model_brief(&digest);
+        assert!(brief.contains("latest request"), "{brief}");
+        assert!(brief.contains("latest answer"), "{brief}");
+        assert!(
+            !brief.contains("old user request 0 "),
+            "old history must be dropped: {brief}"
+        );
+        assert!(
+            brief.chars().count() <= MAX_MODEL_HISTORY_CHARS + 2_000,
+            "brief is too large: {} chars",
+            brief.chars().count()
+        );
+    }
+
+    #[test]
+    fn model_suggestions_parse_a_fenced_array_and_keep_the_best_candidate() {
         let suggestions =
             parse_model_suggestions("```json\n[\"Review the diff\", \"Run the tests\"]\n```")
                 .expect("a JSON array is parseable");
-        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].kind, SuggestionKind::Custom);
         assert_eq!(suggestions[0].text, "Review the diff");
     }
 
     #[test]
     fn model_suggestions_drop_blank_and_unsafe_items() {
-        let suggestions = parse_model_suggestions(
-            r#"["Review the diff", "   ", "Run rm -rf /", "Deploy the fix", "  "]"#,
-        )
-        .expect("a JSON array is parseable");
+        let suggestions =
+            parse_model_suggestions(r#"["   ", "Run rm -rf /", "Deploy the fix", "  "]"#)
+                .expect("a JSON array is parseable");
         assert_eq!(
             suggestions
                 .iter()
                 .map(|suggestion| suggestion.text.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Review the diff", "Deploy the fix"]
+            vec!["Deploy the fix"]
+        );
+    }
+
+    #[test]
+    fn model_suggestions_reject_low_quality_outputs() {
+        for candidate in [
+            "What about tests?",
+            "Run tests.",
+            "Run tests!",
+            "Let me run the tests",
+            "I'll add a test",
+            "Here's the next step",
+            "Looks good",
+            "Thanks",
+            "Suggestion: run tests",
+            "\"run the tests\"",
+            "(stay silent)",
+            "`cargo test`",
+            "- run the tests",
+            "run\ntests",
+            "run the tests and then explain every detail about this project now please",
+        ] {
+            let reply = serde_json::json!([candidate]).to_string();
+            assert_eq!(
+                parse_model_suggestions(&reply),
+                Some(Vec::new()),
+                "expected {candidate:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn model_suggestions_accept_a_chinese_prediction_and_short_commands() {
+        let suggestions =
+            parse_model_suggestions(r#"["继续修复解析器"]"#).expect("a JSON array is parseable");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].text, "继续修复解析器");
+
+        let suggestions =
+            parse_model_suggestions(r#"["commit"]"#).expect("a JSON array is parseable");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].text, "commit");
+    }
+
+    #[test]
+    fn model_suggestions_drop_overlong_items() {
+        let long = "x".repeat(MAX_MODEL_SUGGESTION_CHARS + 1);
+        let text = serde_json::json!([long, "Ship it"]).to_string();
+        let suggestions = parse_model_suggestions(&text).expect("a JSON array is parseable");
+        assert_eq!(
+            suggestions
+                .iter()
+                .map(|suggestion| suggestion.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Ship it"]
         );
     }
 

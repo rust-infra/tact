@@ -217,17 +217,19 @@ pub struct AgentTomlConfig {
     /// Publish the agent's predicted next prompts after a successful turn
     /// (default: true).
     ///
-    /// The suggestion rules are local and cheap; they only fire on an
-    /// actionable artifact (an edit, a failed command, an open task, or the
-    /// active Goal). A frontend that did not advertise the ACP capability
-    /// ignores the update, so this switch is for a reader who wants the hint
-    /// gone everywhere.
+    /// This is the master switch. The default mode (`model`) adds one bounded
+    /// model call per successful turn; `rules` is local and free but fires
+    /// only on an actionable artifact (an edit, a failed command, an open
+    /// task, or the active Goal). A session with no consumer (headless or an
+    /// ACP client that did not advertise the capability) skips generation
+    /// entirely, and this switch turns the hint off everywhere.
     pub prompt_suggestions: Option<bool>,
 
-    /// How suggestions are produced (default: `rules`).
+    /// How suggestions are produced (default: `model`).
     ///
-    /// `model` adds one extra model call per successful turn and falls back to
-    /// the rules on error/timeout. `off` is equivalent to
+    /// `model` asks the active provider with a compact brief (one bounded
+    /// extra call per successful turn) and falls back to the rules on
+    /// error/timeout. `rules` is local and free. `off` is equivalent to
     /// `prompt_suggestions = false`.
     pub prompt_suggestions_mode: Option<PromptSuggestionMode>,
 

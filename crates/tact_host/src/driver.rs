@@ -364,8 +364,10 @@ impl CommandScheduler {
                 .map(AgentMessage::text_content)
                 .collect::<Vec<_>>()
                 .join("\n\n");
+            // Leftover steers were meant for the turn that just ended; run
+            // them before any newer follow-ups already queued during it.
             self.pending_exclusive
-                .push_back(UserCommand::SubmitTask(text));
+                .push_front(UserCommand::SubmitTask(text));
         }
 
         self.drain_ready_exclusive().await;
@@ -4024,6 +4026,49 @@ mod tests {
             })
             .expect("a model-mode turn publishes suggestions");
         assert_eq!(suggestions, vec!["Add a test for the parser".to_string()]);
+    }
+
+    /// A session with no suggestion consumer skips the model call entirely.
+    #[tokio::test]
+    async fn model_mode_without_a_consumer_does_not_call_the_model() {
+        install_test_config();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_mock = calls.clone();
+        let mock = MockClient::with_responder(move |_request, _idx| {
+            calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((vec![text_block("done")], Some(StopReason::EndTurn), None))
+        });
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = crate::test_support::default_test_config();
+        config.agent.prompt_suggestions_mode = tact::config::PromptSuggestionMode::Model;
+        let (agent, work_dir) = crate::test_support::build_test_agent_with_config(
+            mock,
+            Some(agent_tx),
+            PermissionMode::Auto,
+            &config,
+        );
+        let mut agent = agent.with_prompt_suggestions_consumer(false);
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "what next?", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "no consumer means no extra suggestion call"
+        );
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a disabled session still publishes the withdrawal");
+        assert!(suggestions.is_empty());
     }
 
     /// An unparseable model reply falls back to the rules instead of hiding

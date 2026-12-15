@@ -13,14 +13,14 @@ use crate::{
 };
 
 pub async fn run_headless(
-    args: CliArgs,
+    _args: CliArgs,
     prompt: String,
     tact_path: TactPath,
     session_store: DynSessionStore,
     lock_registry: Arc<SessionLockRegistry>,
 ) -> anyhow::Result<()> {
     run_headless_selected(
-        args,
+        _args,
         SessionSelection::New,
         prompt,
         tact_path,
@@ -36,7 +36,7 @@ pub async fn run_headless(
 /// passes [`SessionSelection::Resume`] so multi-turn callers can continue the
 /// session a previous process wrote.
 pub async fn run_headless_selected(
-    args: CliArgs,
+    _args: CliArgs,
     selection: SessionSelection,
     prompt: String,
     tact_path: TactPath,
@@ -44,8 +44,15 @@ pub async fn run_headless_selected(
     lock_registry: Arc<SessionLockRegistry>,
 ) -> anyhow::Result<()> {
     if prompt.trim().is_empty() {
-        eprintln!("Usage: tact-ui headless <PROMPT>");
-        eprintln!("Try 'tact-ui headless --help' for more information.");
+        match &selection {
+            SessionSelection::New => {
+                eprintln!("Usage: tact-ui headless <PROMPT>");
+            }
+            _ => {
+                eprintln!("Usage: tact-ui resume [SESSION_ID] [--last] --headless <PROMPT>");
+            }
+        }
+        eprintln!("Try 'tact-ui --help' for more information.");
         std::process::exit(1);
     }
 
@@ -59,7 +66,7 @@ pub async fn run_headless_selected(
 
     eprintln!("[session: {session_id}]");
 
-    let run_result = run_headless_locked(args, prompt, tact_path, session_store, session_id).await;
+    let run_result = run_headless_locked(_args, prompt, tact_path, session_store, session_id).await;
 
     session_lock.release().await?;
     run_result
@@ -163,6 +170,9 @@ async fn run_headless_locked(
             frontend: Frontend::Observing(observer_tx),
             notices: Notices::Stderr,
             extra_mcp_servers: Vec::new(),
+            // Headless observes events but draws no composer; nobody can show
+            // next-prompt suggestions, so skip generating them.
+            prompt_suggestions: false,
         },
     )
     .await?;

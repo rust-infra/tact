@@ -33,6 +33,7 @@ async fn run_frontend(
             }),
             notices: Notices::Ui(updates),
             extra_mcp_servers: Vec::new(),
+            prompt_suggestions: true,
         },
     )
     .await?;
