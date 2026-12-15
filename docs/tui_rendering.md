@@ -133,9 +133,9 @@ The log panel is the most complex rendering component. Its core flow is:
 ### 6.3.1 Pinned Prompt Row
 
 A long turn pushes the reader's own prompt off the top, leaving nothing on
-screen that says what the turn was about. While the log is scrolled away from
-the tail and the prompt has left the viewport, the panel's **first content
-row** is reserved for it.
+screen that says what the turn was about. Once the prompt has left the viewport
+— whether the reader is following the tail or scrolled back into history — the
+panel's **first content row** is reserved for it.
 
 The reservation is expressed as height, not as an overlay. `log_scroll.height`
 is the one value the renderer and the pointer path both read, so pinning
