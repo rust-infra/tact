@@ -405,6 +405,120 @@ async fn a_steer_is_appended_before_the_next_request() {
 }
 
 #[tokio::test]
+async fn a_steer_runs_user_prompt_hooks() {
+    let services = services();
+    services
+        .pending_steer_inputs
+        .lock()
+        .unwrap()
+        .push_back(AgentMessage::text(
+            AgentRole::User,
+            MessageOrigin::User,
+            "change direction",
+        ));
+    let hook_runs = Arc::new(AtomicUsize::new(0));
+    let hook_runs_for_hook = hook_runs.clone();
+    let hooks = vec![Hook::UserPromptSubmit(Arc::new(
+        move |_view: &crate::LoopState<'_>, prompt: &mut String| {
+            let hook_runs = hook_runs_for_hook.clone();
+            prompt.push_str("\nsteer hook context");
+            Box::pin(async move {
+                hook_runs.fetch_add(1, AtomicOrdering::AcqRel);
+                Ok(HookControl::Continue)
+            })
+        },
+    ))];
+    let policy = policy(services.clone(), &hooks, false);
+
+    let session = SessionRef::new("session");
+    let transcript = vec![AgentMessage::text(
+        AgentRole::User,
+        MessageOrigin::User,
+        "question",
+    )];
+    let model = model();
+    let capabilities = model.capabilities();
+    let state = ContextView {
+        session: &session,
+        transcript: &transcript,
+        cursor: None,
+        total_turns: 1,
+        max_total_turns: None,
+        last_token_total: None,
+        pending_inputs: &[],
+        capabilities: &capabilities,
+        remaining_turns: None,
+    };
+    let decision = policy
+        .prepare_request(&state, &model, CancelToken::new())
+        .await
+        .unwrap();
+    let PreparationDecision::Continue(plan) = decision else {
+        panic!("expected continue");
+    };
+    assert_eq!(plan.appended_messages.len(), 1);
+    assert_eq!(
+        plan.appended_messages[0].text_content(),
+        "change direction\nsteer hook context"
+    );
+    assert_eq!(hook_runs.load(AtomicOrdering::Acquire), 1);
+    assert!(services.pending_steer_inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_user_prompt_hook_can_block_a_steer() {
+    let services = services();
+    services
+        .pending_steer_inputs
+        .lock()
+        .unwrap()
+        .push_back(AgentMessage::text(
+            AgentRole::User,
+            MessageOrigin::User,
+            "blocked steer",
+        ));
+    let hooks = vec![Hook::UserPromptSubmit(Arc::new(
+        |_view: &crate::LoopState<'_>, _prompt: &mut String| {
+            Box::pin(async move { Ok(HookControl::Block("steering blocked".into())) })
+        },
+    ))];
+    let policy = policy(services.clone(), &hooks, false);
+
+    let session = SessionRef::new("session");
+    let transcript = vec![AgentMessage::text(
+        AgentRole::User,
+        MessageOrigin::User,
+        "question",
+    )];
+    let model = model();
+    let capabilities = model.capabilities();
+    let state = ContextView {
+        session: &session,
+        transcript: &transcript,
+        cursor: None,
+        total_turns: 1,
+        max_total_turns: None,
+        last_token_total: None,
+        pending_inputs: &[],
+        capabilities: &capabilities,
+        remaining_turns: None,
+    };
+    let decision = policy
+        .prepare_request(&state, &model, CancelToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            decision,
+            PreparationDecision::Block(RunStop::Blocked { reason, .. })
+                if reason == "steering blocked"
+        ),
+        "a blocking hook must stop the request"
+    );
+    assert!(services.pending_steer_inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn skipped_prepare_run_compaction_does_not_replay_stale_inputs() {
     let services = services();
     let hook_runs = Arc::new(AtomicUsize::new(0));

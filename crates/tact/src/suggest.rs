@@ -378,6 +378,14 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Drop candidates already shown for this session.
+///
+/// Model mode does not go through [`suggest`], so the host applies the same
+/// recent filter to both engines before publishing.
+pub fn filter_recent(suggestions: &mut Vec<Suggestion>, recent: &[String]) {
+    dedupe(suggestions, recent);
+}
+
 fn dedupe(suggestions: &mut Vec<Suggestion>, recent: &[String]) {
     let recent: HashSet<String> = recent.iter().map(|text| normalize(text)).collect();
     let mut seen = HashSet::new();

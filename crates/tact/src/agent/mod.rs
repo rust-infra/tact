@@ -180,6 +180,9 @@ pub struct Agent {
     model_provider_info: Option<ProviderInfo>,
     stable_provider_enabled: bool,
     cached_tool_specs: Vec<ToolSpec>,
+    /// Next-prompt suggestions already published for this session, newest
+    /// first. Ephemeral: never persisted and never replayed on resume.
+    recent_prompt_suggestions: Vec<String>,
 }
 
 impl Agent {
@@ -289,6 +292,7 @@ impl Agent {
             model_provider_info: None,
             stable_provider_enabled: false,
             cached_tool_specs: Vec::new(),
+            recent_prompt_suggestions: Vec::new(),
         };
         agent.rebuild_cached_tool_specs();
         agent
@@ -423,6 +427,26 @@ impl Agent {
     /// How this session should produce next-prompt suggestions.
     pub fn prompt_suggestion_mode(&self) -> crate::config::PromptSuggestionMode {
         self.agent_settings.prompt_suggestions_mode
+    }
+
+    /// Next-prompt suggestions already published for this session, newest
+    /// first.
+    pub fn recent_prompt_suggestions(&self) -> &[String] {
+        &self.recent_prompt_suggestions
+    }
+
+    /// Remember the suggestions just published so the next turn can skip
+    /// exact repeats. Keeps a bounded recent window; ephemeral and never
+    /// persisted.
+    pub fn remember_prompt_suggestions(&mut self, suggestions: Vec<String>) {
+        const MAX_RECENT_SUGGESTIONS: usize = 12;
+        for suggestion in suggestions.into_iter().rev() {
+            self.recent_prompt_suggestions
+                .retain(|existing| existing != &suggestion);
+            self.recent_prompt_suggestions.insert(0, suggestion);
+        }
+        self.recent_prompt_suggestions
+            .truncate(MAX_RECENT_SUGGESTIONS);
     }
 
     /// Cap the number of LLM turns the agent loop will run (subagent runaway

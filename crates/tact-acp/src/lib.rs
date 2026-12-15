@@ -2320,15 +2320,18 @@ impl SessionActor {
                 self.finish_turn(schema::StopReason::EndTurn, Some(summary));
             }
             AgentUpdate::TaskCancelled => {
+                self.withdraw_prompt_suggestions();
                 self.finish_turn(schema::StopReason::Cancelled, None);
             }
             AgentUpdate::TaskIdle => {
+                self.withdraw_prompt_suggestions();
                 self.finish_turn(schema::StopReason::EndTurn, None);
             }
             AgentUpdate::PromptSuggestions { suggestions } => {
                 self.publish_prompt_suggestions(&suggestions);
             }
             AgentUpdate::Error(kind) => {
+                self.withdraw_prompt_suggestions();
                 let text = kind.to_string();
                 self.notice(
                     schema::NoticeSeverity::Error,
@@ -2360,12 +2363,14 @@ impl SessionActor {
                 }
             }
             AgentUpdate::RunStarted { .. } => {
+                self.withdraw_prompt_suggestions();
                 if !self.turn.phase.is_running() {
                     self.turn.phase = TurnPhase::Running(TurnOwner::Host);
                     self.send(running());
                 }
             }
             AgentUpdate::RunFailed { .. } => {
+                self.withdraw_prompt_suggestions();
                 self.notice(schema::NoticeSeverity::Error, "Tact run failed", None);
             }
             AgentUpdate::RequestSelect {
@@ -2441,15 +2446,22 @@ impl SessionActor {
     /// never replayed by `session/resume` — so this deliberately does not go
     /// through the transcript.
     fn publish_prompt_suggestions(&self, suggestions: &[String]) {
-        if !self.support.prompt_suggestions {
+        if !self.support.prompt_suggestions || !prompt_suggestions_are_current_for(self.turn.phase)
+        {
             return;
         }
         self.send(prompt_suggestions_update(suggestions));
     }
 
     /// Withdraw the previous suggestions before a new prompt starts.
+    ///
+    /// Withdrawal must go out in every phase: starting a turn is what makes
+    /// the previous list stale in the first place.
     fn withdraw_prompt_suggestions(&self) {
-        self.publish_prompt_suggestions(&[]);
+        if !self.support.prompt_suggestions {
+            return;
+        }
+        self.send(prompt_suggestions_update(&[]));
     }
 
     /// Publish Tact's persistent task list as an ACP plan.
@@ -4069,6 +4081,16 @@ fn prompt_text(
     Ok(parts.join("\n\n"))
 }
 
+/// Whether a host-published suggestion list still belongs to the turn the
+/// client is showing.
+///
+/// The host computes suggestions after `TaskComplete`; a fast client can
+/// submit the next prompt in that window. While a turn is running the list is
+/// stale and must not overwrite the withdrawal sent when the turn started.
+fn prompt_suggestions_are_current_for(phase: TurnPhase) -> bool {
+    !phase.is_running()
+}
+
 /// Build the ACP update for a session's next-prompt list.
 ///
 /// ACP carries prompts, not plain strings: each suggestion is a content-block
@@ -5036,6 +5058,17 @@ mod tests {
             schema.properties[ELICITATION_FIELD],
             schema::ElicitationPropertySchema::Array(_)
         ));
+    }
+
+    #[test]
+    fn prompt_suggestions_are_not_published_while_a_turn_is_running() {
+        assert!(prompt_suggestions_are_current_for(TurnPhase::Idle));
+        assert!(!prompt_suggestions_are_current_for(TurnPhase::Running(
+            TurnOwner::Host
+        )));
+        assert!(!prompt_suggestions_are_current_for(TurnPhase::Running(
+            TurnOwner::Command
+        )));
     }
 
     #[test]

@@ -145,8 +145,9 @@ pub async fn run_user_turn(
                 } else {
                     tact::config::PromptSuggestionMode::Off
                 };
+                let recent = agent.recent_prompt_suggestions().to_vec();
                 let mut digest =
-                    tact::suggest::TurnDigest::from_transcript(agent.transcript(), &[]);
+                    tact::suggest::TurnDigest::from_transcript(agent.transcript(), &recent);
                 let mut suggestions = if mode == tact::config::PromptSuggestionMode::Rules {
                     tact::suggest::suggest(&digest)
                 } else {
@@ -179,10 +180,12 @@ pub async fn run_user_turn(
                         .await
                         .unwrap_or_else(|| tact::suggest::suggest(&digest));
                 }
+                tact::suggest::filter_recent(&mut suggestions, &recent);
                 let suggestions = suggestions
                     .into_iter()
                     .map(|suggestion| suggestion.text)
-                    .collect();
+                    .collect::<Vec<_>>();
+                agent.remember_prompt_suggestions(suggestions.clone());
                 agent.emit_update(AgentUpdate::PromptSuggestions { suggestions });
                 return TurnOutcome::Completed(final_text);
             }

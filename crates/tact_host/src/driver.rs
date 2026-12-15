@@ -8,7 +8,7 @@ use std::{
 };
 
 use tact::{
-    Agent, AgentMessage, AgentRole, MessageOrigin,
+    Agent, AgentMessage,
     background::SharedBackgroundManager,
     goal::SharedGoalManager,
     stats::SessionStats,
@@ -41,6 +41,7 @@ use crate::{
     goal_runner::GoalLimits,
     surface::query_surface,
     turn_runner::run_user_turn,
+    user_message::build_user_message,
 };
 
 /// Shared, thread-safe authorities cloned out of `Agent` so immediate commands
@@ -105,6 +106,11 @@ impl SharedHostHandles {
             }
             UserCommand::SteerTask(text) => {
                 const MAX_PENDING_STEERS: usize = 16;
+                // Match a normal user turn: `@path` / image references become
+                // the same blocks `run_user_turn` builds before the kernel
+                // sees the prompt.
+                let message = build_user_message(&text, Path::new("")).await;
+                let message = tact_llm::neutral::agent_message(&message);
                 let mut queue = self
                     .steer_inputs
                     .lock()
@@ -112,11 +118,7 @@ impl SharedHostHandles {
                 if queue.len() >= MAX_PENDING_STEERS {
                     return Err(UserCommand::SteerTask(text));
                 }
-                queue.push_back(AgentMessage::text(
-                    AgentRole::User,
-                    MessageOrigin::User,
-                    text,
-                ));
+                queue.push_back(message);
                 Ok(())
             }
             UserCommand::SetPermissionMode(mode) => {
@@ -662,6 +664,17 @@ pub async fn handle_user_command(agent: &mut Agent, cmd: UserCommand, image_work
     handle_user_command_with_account(agent, cmd, image_work_dir, None, true).await;
 }
 
+/// There is no active turn on this direct path, so a steer is just the next
+/// user turn. Sending it through `try_handle_immediate` would leave it in the
+/// agent's steer inbox and return `Ok(())`, stranding the message until some
+/// later turn (or process exit).
+fn steer_as_turn_command(cmd: UserCommand) -> UserCommand {
+    match cmd {
+        UserCommand::SteerTask(text) => UserCommand::SubmitTask(text),
+        other => other,
+    }
+}
+
 async fn handle_user_command_with_account(
     agent: &mut Agent,
     cmd: UserCommand,
@@ -669,6 +682,7 @@ async fn handle_user_command_with_account(
     account_tx: Option<&UnboundedSender<AccountUpdate>>,
     begin_turn: bool,
 ) {
+    let cmd = steer_as_turn_command(cmd);
     let handles = SharedHostHandles::from_agent(agent);
     let cmd = match handles.try_handle_immediate(cmd, None).await {
         Ok(()) => return,
@@ -2719,6 +2733,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steer_task_runs_a_turn_on_the_direct_command_path() {
+        install_test_config();
+        let mock = MockClient::new(vec![(
+            vec![text_block("steered")],
+            Some(StopReason::EndTurn),
+        )]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+
+        handle_user_command(
+            &mut agent,
+            UserCommand::SteerTask("change direction".to_string()),
+            &work_dir,
+        )
+        .await;
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, AgentUpdate::TaskComplete(_))),
+            "the direct path must run the steer instead of stranding it: {updates:?}"
+        );
+        assert!(agent.pending_steer_inputs().lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn submit_clears_cancel_flag_on_new_task() {
         install_test_config();
         let mock = MockClient::new(vec![(vec![text_block("done")], Some(StopReason::EndTurn))]);
@@ -3810,6 +3851,70 @@ mod tests {
         assert_eq!(
             suggestions,
             vec!["Run the tests".to_string(), "Review the diff".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_suggestion_is_not_published_twice() {
+        install_test_config();
+        let edit = |id: &str| {
+            (
+                vec![ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({"path": "note.txt", "content": "hello"}),
+                }],
+                Some(StopReason::ToolUse),
+            )
+        };
+        let mock = MockClient::new(vec![
+            edit("write-1"),
+            (vec![text_block("wrote it")], Some(StopReason::EndTurn)),
+            edit("write-2"),
+            (
+                vec![text_block("wrote it again")],
+                Some(StopReason::EndTurn),
+            ),
+        ]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+
+        let first =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            first,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let first_suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("the first turn publishes suggestions");
+        assert_eq!(
+            first_suggestions,
+            vec!["Run the tests".to_string(), "Review the diff".to_string()]
+        );
+
+        let second =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            second,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let second_suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("the second turn still publishes a list");
+        assert!(
+            second_suggestions.is_empty(),
+            "suggestions already shown must not repeat: {second_suggestions:?}"
         );
     }
 
