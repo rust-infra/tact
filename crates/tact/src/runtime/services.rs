@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use tact_agent_api::AgentMessage;
 use tact_protocol::{AgentUpdate, UpdateSender, UpdateSink};
 
 use super::{hook_adapter::HookMcpHandle, permission_authority::PermissionAuthority};
@@ -26,6 +27,9 @@ pub(crate) struct TactSharedServices {
     pub(crate) permissions: PermissionAuthority,
     pub(crate) pending_subagent_results: Arc<Mutex<VecDeque<SubagentResult>>>,
     pub(crate) pending_hook_context: Arc<Mutex<VecDeque<HookContextChunk>>>,
+    /// User messages accepted as steers for the active turn. They are
+    /// injected before the next model request, not persisted as a new turn.
+    pub(crate) pending_steer_inputs: Arc<Mutex<VecDeque<AgentMessage>>>,
     hook_status_seq: Arc<AtomicU64>,
     hook_mcp: HookMcpHandle,
     mcp_catalog: McpCatalogHandle,
@@ -48,6 +52,7 @@ impl TactSharedServices {
             permissions,
             pending_subagent_results,
             pending_hook_context,
+            pending_steer_inputs: Arc::new(Mutex::new(VecDeque::new())),
             hook_status_seq,
             hook_mcp: HookMcpHandle::new(mcp_catalog.clone()),
             mcp_catalog,

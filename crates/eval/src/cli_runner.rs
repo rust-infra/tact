@@ -153,9 +153,15 @@ impl Runner for CliRunner {
             // wrote, which is what makes a multi-turn case a conversation
             // rather than N unrelated runs sharing a directory.
             if let Some(session) = &sessions {
-                command.arg("--session").arg(session);
+                command
+                    .arg("resume")
+                    .arg(session)
+                    .arg("--headless")
+                    .arg(prompt);
+            } else {
+                command.arg("headless").arg(prompt);
             }
-            command.arg("headless").arg(prompt).current_dir(&work_dir);
+            command.current_dir(&work_dir);
 
             let outcome = match crate::process::run_child(command, remaining).await {
                 Ok(outcome) => outcome,

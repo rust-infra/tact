@@ -1887,6 +1887,57 @@ fn a_scrolled_away_prompt_is_pinned_to_the_top() {
     );
 }
 
+/// Following the tail is the normal way to watch a long turn: once the prompt
+/// scrolls above the bottom-anchored viewport it must still be pinned.
+#[test]
+fn a_followed_long_turn_pins_the_prompt_too() {
+    let mut app = make_app();
+    app.add_user_message("install mind-elixir please".into());
+    for i in 0..40 {
+        app.add_system_message(format!("noise line {i}"));
+    }
+    app.task_start_time = Some(chrono::Local::now());
+    assert!(app.log_scroll.follow, "the default view follows the tail");
+
+    // First frame builds the caches; the second sees the prompt above the
+    // bottom viewport and reserves the header row.
+    let _ = render_log_panel_text(&mut app, 60, 14);
+    let text = render_log_panel_text(&mut app, 60, 14);
+
+    let first = text.lines().nth(1).unwrap_or_default();
+    assert!(
+        first.contains("> install mind-elixir please"),
+        "the pinned row must lead the panel while following: {text:?}"
+    );
+    assert_eq!(app.log_scroll.pinned_top_inset, 1);
+    assert!(
+        text.contains("noise line 39"),
+        "pinning must not hide the tail row: {text:?}"
+    );
+}
+
+/// A prompt still inside the bottom viewport must not get a duplicate header.
+#[test]
+fn a_visible_prompt_is_not_pinned_while_following() {
+    let mut app = make_app();
+    app.add_user_message("short prompt".into());
+    app.add_system_message("one line".into());
+    app.task_start_time = Some(chrono::Local::now());
+
+    let _ = render_log_panel_text(&mut app, 60, 14);
+    let text = render_log_panel_text(&mut app, 60, 14);
+
+    assert!(
+        !text
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .contains("> short prompt"),
+        "a visible prompt must not duplicate a header: {text:?}"
+    );
+    assert_eq!(app.log_scroll.pinned_top_inset, 0);
+}
+
 /// A header costs a body row, on top of whatever the live stats row already
 /// took. A panel that can still afford both keeps the header; one that cannot
 /// keeps its body instead.

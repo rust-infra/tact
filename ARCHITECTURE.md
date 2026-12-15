@@ -95,14 +95,15 @@ Binaries:
 
 | Binary | Source | Mode |
 |---|---|---|
-| `tact-ui` | `crates/tact-ui/` | Interactive TUI by default; `headless` subcommand for CI / non-interactive |
+| `tact-ui` | `crates/tact-ui/` | Interactive TUI by default; `headless` subcommand for CI / non-interactive; `resume [SESSION_ID] [--last]` to continue a persisted session |
 | `tact-acp` | `crates/tact-acp/` | ACP v2 agent over stdio; T3 Code launches it as a `Local command` provider |
 | `tact-desktop` | `crates/desktop/` | Native GPUI desktop app; packaged for macOS, Windows, and Linux |
 
-`tact-ui` crate layout: `main.rs` (dispatch), `interactive.rs`, `headless.rs`, and
-the terminal-specific `headless_session.rs` test harness and `sessions.rs`
-printer. Shared session, driver, Goal, account, permission, and input logic
-lives in `crates/tact_host`.
+`tact-ui` crate layout: `main.rs` (dispatch), `interactive.rs`, `resume.rs`,
+`headless.rs`, and the terminal-specific `headless_session.rs` test harness and
+`sessions.rs` printer; the pre-TUI session chooser lives in
+`crates/tui/src/session_picker.rs`. Shared session, driver, Goal, account,
+permission, and input logic lives in `crates/tact_host`.
 
 ### The desktop's ACP transport
 
@@ -194,6 +195,16 @@ v2 has no per-method flags for `session/list`/`resume`/`close`, so a client
 only has them when that object is non-null. T3 reads it that way and gates both
 its native-session list and resume-after-restart on it.
 
+A prompt that arrives while a turn is running is routed as
+`UserCommand::SteerTask` when the client declared `_meta.tact.steering` in
+`initialize` (or identified itself as T3). The host places it in the active
+turn's steer inbox, and the context policy injects it before the next model
+request instead of opening another turn. Clients that did not declare steering
+keep the queued-follow-up behavior. `initialize` advertises the same capability
+in `agentCapabilities._meta.tact.steering`; the desktop's ACP host uses it to
+enable the explicit Steer action, while unsupported agents fall back to the
+Desktop queue.
+
 The command surface includes Goal control (`/goal create|list|show|steer|pause|resume|cancel|accept|archive|unarchive`).
 ACP has no Goal update, so Goal snapshots are projected as deduplicated notices
 and a Goal activation owns the turn until the runner emits `TaskIdle`.
@@ -212,6 +223,30 @@ listed there too; compaction progress is a typed `compaction_update`; and
 into a new session. The task list owns the plan surface (`plan_update`), and an
 emptied list sends `plan_removed` rather than an empty checklist, because a plan
 update is a wholesale replacement.
+
+Next-prompt suggestions use ACP's `prompt_suggestions_update`: after a
+successful turn the host publishes a session-scoped list, and an empty list
+withdraws it. The adapter forwards the update only to a client that advertised
+`session.promptSuggestions` in `initialize`; a client that did not opt in never
+sees it, while the in-process TUI receives it directly. Generation follows the
+consumer too: a session with no consumer (headless observer, or an ACP client
+that did not advertise the capability) skips producing suggestions entirely,
+including the extra model call, while `prompt_suggestions_mode` controls the
+cost for sessions that do have one. The list is not
+transcript content — it is not persisted and `session/resume` does not replay
+it — and a new prompt withdraws it before the turn starts. The desktop renders
+chips above the composer, the TUI renders one dim line and accepts the first
+with `Tab`, and `[agent].prompt_suggestions = false` turns the hint off for
+both. The default `[agent].prompt_suggestions_mode = "model"` asks the same
+provider/model to predict the user's likely next message from a bounded,
+tool-content-free excerpt of recent conversation history, adding one bounded
+call per successful turn; the reply is normalized and filtered to at most one
+concise, user-voiced suggestion. A timeout, error, unparseable reply, or an
+explicit NONE withdraws the list; the pure rules (`tact::suggest`) are used
+only when `prompt_suggestions_mode = "rules"`, which skips the extra call but
+fires only on an actionable artifact (a successful edit, a failed command, an
+open task, or the active Goal's next unmet criterion), so a question-only turn
+publishes an empty list rather than a generic "continue".
 
 Two surfaces are withheld from clients that cannot render them, since a client
 is free to show an unknown update as an error row rather than ignore it. T3

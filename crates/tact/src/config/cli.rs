@@ -43,14 +43,6 @@ pub struct CliArgs {
     #[arg(short = 'm', long)]
     pub permission_mode: Option<PermissionMode>,
 
-    /// Resume a specific session by ID
-    #[arg(long = "session")]
-    pub session: Option<String>,
-
-    /// Resume the most recent session
-    #[arg(long = "resume-last")]
-    pub resume_last: bool,
-
     /// List recent sessions and exit
     #[arg(long = "list-sessions")]
     pub list_sessions: bool,
@@ -103,6 +95,22 @@ pub enum CliCommand {
     Headless {
         /// The task prompt to execute
         prompt: String,
+    },
+    /// Resume a previous session
+    ///
+    /// Without an ID, opens an interactive picker over this project's
+    /// sessions. `--last` resumes the most recent one without the picker;
+    /// `--headless PROMPT` runs one non-interactive turn instead of the TUI.
+    Resume {
+        /// Session ID to resume directly
+        #[arg(value_name = "SESSION_ID")]
+        session_id: Option<String>,
+        /// Resume the most recent session without opening the picker
+        #[arg(long, conflicts_with = "session_id")]
+        last: bool,
+        /// Run one headless turn on the resumed session instead of the TUI
+        #[arg(long, value_name = "PROMPT")]
+        headless: Option<String>,
     },
     /// Upgrade tact-ui to the latest GitHub release
     Upgrade {
@@ -341,20 +349,87 @@ mod tests {
         );
     }
 
-    /// `--session` and `--resume-last` are alternatives, and `--list-sessions`
-    /// is a third thing that short-circuits before either is read.
+    /// `--list-sessions` short-circuits before any session is opened.
     #[test]
-    fn the_session_flags_parse_where_the_dispatcher_reads_them() {
-        let named = CliArgs::parse_from(["tact-ui", "--session", "abc", "headless", "p"]);
-        assert_eq!(named.session.as_deref(), Some("abc"));
-        assert!(!named.resume_last);
-        assert!(!named.list_sessions);
-
-        let resumed = CliArgs::parse_from(["tact-ui", "--resume-last", "headless", "p"]);
-        assert_eq!(resumed.session, None);
-        assert!(resumed.resume_last);
-
+    fn list_sessions_parses_where_the_dispatcher_reads_it() {
         let listed = CliArgs::parse_from(["tact-ui", "--list-sessions"]);
         assert!(listed.list_sessions);
+    }
+
+    /// Session resume moved to the `resume` subcommand: a specific session is
+    /// resumed with `tact-ui resume ID`, and `--session` / `--resume-last` as
+    /// top-level flags no longer exist.
+    #[test]
+    fn resume_flags_no_longer_exist_as_top_level_flags() {
+        assert!(
+            CliArgs::try_parse_from(["tact-ui", "--session", "abc"]).is_err(),
+            "the top-level --session flag was removed; use `tact-ui resume ID`"
+        );
+        assert!(
+            CliArgs::try_parse_from(["tact-ui", "--resume-last"]).is_err(),
+            "the top-level --resume-last flag was removed; use `tact-ui resume --last`"
+        );
+    }
+
+    /// `tact-ui resume` accepts a session id or `--last`, never both, and the
+    /// bare form is the interactive picker.
+    #[test]
+    fn resume_subcommand_parses_picker_id_and_last() {
+        let picker = CliArgs::parse_from(["tact-ui", "resume"]);
+        assert!(matches!(
+            picker.command,
+            Some(CliCommand::Resume {
+                session_id: None,
+                last: false,
+                headless: None
+            })
+        ));
+
+        let named = CliArgs::parse_from(["tact-ui", "resume", "abc-123"]);
+        assert!(matches!(
+            named.command,
+            Some(CliCommand::Resume {
+                session_id: Some(ref id),
+                last: false,
+                headless: None
+            }) if id == "abc-123"
+        ));
+
+        let last = CliArgs::parse_from(["tact-ui", "resume", "--last"]);
+        assert!(matches!(
+            last.command,
+            Some(CliCommand::Resume {
+                session_id: None,
+                last: true,
+                headless: None
+            })
+        ));
+
+        let headless =
+            CliArgs::parse_from(["tact-ui", "resume", "abc-123", "--headless", "continue"]);
+        assert!(matches!(
+            headless.command,
+            Some(CliCommand::Resume {
+                session_id: Some(ref id),
+                last: false,
+                headless: Some(ref prompt)
+            }) if id == "abc-123" && prompt == "continue"
+        ));
+
+        let last_headless =
+            CliArgs::parse_from(["tact-ui", "resume", "--last", "--headless", "continue"]);
+        assert!(matches!(
+            last_headless.command,
+            Some(CliCommand::Resume {
+                session_id: None,
+                last: true,
+                headless: Some(ref prompt)
+            }) if prompt == "continue"
+        ));
+
+        assert!(
+            CliArgs::try_parse_from(["tact-ui", "resume", "abc", "--last"]).is_err(),
+            "a session id and --last are alternatives"
+        );
     }
 }

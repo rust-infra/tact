@@ -4,18 +4,19 @@ use std::sync::Arc;
 
 use tact_host::{
     AgentUpdate, CliArgs, DynSessionStore, Frontend, Notices, Result, SessionBuild,
-    SessionLockRegistry, TactPath, UiResponder, UiWiring, UserCommand, bootstrap_session,
-    command_channel, init_config, open_session, run_command_loop_with_account,
-    shared_skill_registry, update_channel,
+    SessionLockRegistry, SessionSelection, TactPath, UiResponder, UiWiring, UserCommand,
+    bootstrap_session, command_channel, init_config, open_session,
+    run_command_loop_with_account, shared_skill_registry, update_channel,
 };
 
 async fn run_frontend(
-    args: &CliArgs,
+    _args: &CliArgs,
     tact_path: TactPath,
     store: DynSessionStore,
     locks: Arc<SessionLockRegistry>,
 ) -> Result<()> {
-    let (session_id, lock) = open_session(args, &tact_path, &store, &locks).await?;
+    let (session_id, lock) =
+        open_session(SessionSelection::New, &tact_path, &store, &locks).await?;
     let (updates, mut update_rx) = update_channel(256);
     let (commands, command_rx) = command_channel();
 
@@ -32,6 +33,7 @@ async fn run_frontend(
             }),
             notices: Notices::Ui(updates),
             extra_mcp_servers: Vec::new(),
+            prompt_suggestions: true,
         },
     )
     .await?;

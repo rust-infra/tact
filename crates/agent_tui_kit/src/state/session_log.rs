@@ -478,7 +478,8 @@ impl TuiSessionLog {
             | AgentUpdate::TaskCancelled
             | AgentUpdate::TaskIdle
             | AgentUpdate::BackgroundTasksChanged { .. }
-            | AgentUpdate::SurfaceSnapshot { .. } => {}
+            | AgentUpdate::SurfaceSnapshot { .. }
+            | AgentUpdate::PromptSuggestions { .. } => {}
         }
         effects
     }

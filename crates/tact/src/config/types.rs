@@ -5,6 +5,23 @@ use tact_llm::{OpenAiProtocol, OpenAiReasoningEffort, ProviderInfo, ProviderKind
 
 use crate::permission::{CapabilityRisk, PermissionMode};
 
+/// How the host produces next-prompt suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSuggestionMode {
+    /// Local rules only; no extra model call. Cheap, but silent unless the
+    /// turn left an actionable artifact.
+    Rules,
+    /// Ask the model with a compact post-turn brief; withdraw the list on
+    /// error, timeout, or an unparseable reply instead of showing rule
+    /// templates. The default: one bounded extra call per successful turn, so
+    /// every turn can suggest something.
+    #[default]
+    Model,
+    /// Never publish suggestions.
+    Off,
+}
+
 /// Top-level TOML config (`.tact/config.toml` or `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -197,6 +214,25 @@ pub struct AgentTomlConfig {
     /// is registered. Files under `~/.tact/projects/<slug>/memory` are never
     /// deleted by this switch.
     pub memory_enabled: Option<bool>,
+
+    /// Publish the agent's predicted next prompts after a successful turn
+    /// (default: true).
+    ///
+    /// This is the master switch. The default mode (`model`) adds one bounded
+    /// model call per successful turn; `rules` is local and free but fires
+    /// only on an actionable artifact (an edit, a failed command, an open
+    /// task, or the active Goal). A session with no consumer (headless or an
+    /// ACP client that did not advertise the capability) skips generation
+    /// entirely, and this switch turns the hint off everywhere.
+    pub prompt_suggestions: Option<bool>,
+
+    /// How suggestions are produced (default: `model`).
+    ///
+    /// `model` asks the active provider with a compact brief (one bounded
+    /// extra call per successful turn) and withdraws the list on
+    /// error/timeout/unparseable reply. `rules` is local and free. `off` is
+    /// equivalent to `prompt_suggestions = false`.
+    pub prompt_suggestions_mode: Option<PromptSuggestionMode>,
 
     /// How many ordinary LLM-call request bodies `token_usages` keeps per
     /// session (default: 1).
@@ -511,6 +547,10 @@ pub struct AgentSettings {
     pub micro_compact_enabled: bool,
     /// Whether Tact's persistent memory is active (prompt + `save_memory`).
     pub memory_enabled: bool,
+    /// Whether the host publishes next-prompt suggestions after a turn.
+    pub prompt_suggestions: bool,
+    /// How those suggestions are produced.
+    pub prompt_suggestions_mode: PromptSuggestionMode,
     /// Request bodies kept per session in `token_usages` (see
     /// [`AgentTomlConfig::max_token_usage_bodies`]).
     pub max_token_usage_bodies: usize,
@@ -543,6 +583,8 @@ impl AgentSettings {
     /// field to `true` while this resolver defaulted it to `false`, so a fresh
     /// install offered a switch that read "on" and did nothing.
     pub const DEFAULT_MICRO_COMPACT_ENABLED: bool = false;
+    /// Built-in default for next-prompt suggestions.
+    pub const DEFAULT_PROMPT_SUGGESTIONS: bool = true;
 }
 
 #[derive(Debug, Clone)]

@@ -684,6 +684,12 @@ impl AgentKernel {
                 | StopReason::StopSequence
                 | StopReason::PauseTurn
                 | StopReason::ToolUse => {
+                    // A steer that arrived after the last request must not be
+                    // silently left behind when this turn completes. The next
+                    // loop iteration drains it through `prepare_request`.
+                    if self.deps.context.has_pending_steers() {
+                        continue;
+                    }
                     // A turn that produced nothing is not a completion. The
                     // provider can answer with an empty content array and no
                     // stop reason, which the transport normalises to

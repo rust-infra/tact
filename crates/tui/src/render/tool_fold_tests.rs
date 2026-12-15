@@ -128,6 +128,129 @@ fn a_failed_member_folds_and_the_summary_says_so() {
 }
 
 #[test]
+fn a_folded_run_groups_mcp_tools_by_server() {
+    let mut app = make_app();
+    app.handle_agent_update(AgentUpdate::StreamChunk("Checking memory.\n".into()));
+    seed(
+        &mut app,
+        0,
+        "m1",
+        "mcp__auto-memory-rs__search_notes",
+        r#"{"query":"folded summary"}"#,
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        1,
+        "m2",
+        "mcp__auto-memory-rs__read_note",
+        r#"{"identifier":"release-notes"}"#,
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        2,
+        "m3",
+        "mcp__auto-memory-rs__write_note",
+        r#"{"title":"summary"}"#,
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        3,
+        "r1",
+        "read_file",
+        "src/main.rs",
+        StepStatus::Success,
+    );
+    app.handle_agent_update(AgentUpdate::StreamChunk("Done.\n".into()));
+
+    let text = render_log_panel_text(&mut app, 100, 24);
+    // The buffer holds one cell per column, so a wide character's second cell
+    // is blank: compare the glyphs, not the contiguous string.
+    let glyphs: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        glyphs.contains("4tools") && glyphs.contains("MCPauto-memory-rs×3"),
+        "the run must show one counted label for the MCP server: {text}"
+    );
+    assert!(
+        glyphs.contains("📖Read"),
+        "non-MCP tools keep their own label: {text}"
+    );
+    for hidden in ["search_notes", "read_note", "write_note"] {
+        assert!(
+            !glyphs.contains(hidden),
+            "the folded row must not list each MCP tool ({hidden}): {text}"
+        );
+    }
+}
+
+#[test]
+fn a_folded_run_groups_task_and_background_tools_as_families() {
+    let mut app = make_app();
+    app.handle_agent_update(AgentUpdate::StreamChunk("Tracking work.\n".into()));
+    seed(
+        &mut app,
+        0,
+        "t1",
+        "task_create",
+        "# Task.1 · create * subject: ship it",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        1,
+        "t2",
+        "task_update",
+        "# Task.1 · execute * subject: ship it",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        2,
+        "b1",
+        "background_run",
+        "cargo test",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        3,
+        "b2",
+        "check_background",
+        "bg-1",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        4,
+        "b3",
+        "wait_background",
+        "bg-1",
+        StepStatus::Success,
+    );
+    app.handle_agent_update(AgentUpdate::StreamChunk("Done.\n".into()));
+
+    let text = render_log_panel_text(&mut app, 100, 24);
+    let glyphs: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        glyphs.contains("5tools") && glyphs.contains("#Task×2") && glyphs.contains("Background×3"),
+        "task and background calls must each count as one family entry: {text}"
+    );
+    for hidden in [
+        "#Task.1",
+        "BackgroundRun",
+        "BackgroundCheck",
+        "WaitBackground",
+    ] {
+        assert!(
+            !glyphs.contains(hidden),
+            "the folded row must not list each family member ({hidden}): {text}"
+        );
+    }
+}
+
+#[test]
 fn a_running_tool_keeps_its_own_rows() {
     let mut app = make_app();
     app.handle_agent_update(AgentUpdate::StreamChunk("Checking.\n".into()));
@@ -1082,5 +1205,143 @@ fn a_folded_region_reporting_time_includes_the_thought() {
     assert!(
         total >= thought,
         "the total must cover the thought's own span: total={total:?} thought={thought:?}"
+    );
+}
+
+/// A reader opens a region to read a failure. When the turn ends the fold has
+/// to come back: the reason it was opened is gone, and leaving the whole turn
+/// expanded buries the next turn's tail.
+#[test]
+fn a_turn_end_folds_the_region_the_reader_opened() {
+    let mut app = make_app();
+    app.add_user_message("Check the tree.".into());
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Started,
+    ));
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Delta("Try it.\n".into()),
+    ));
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Finished,
+    ));
+    seed(&mut app, 0, "ok", "read_file", "a.rs", StepStatus::Success);
+    seed(&mut app, 1, "bad", "bash", "false", StepStatus::Failed);
+
+    let folded = render_log_panel_text(&mut app, 100, 24);
+    assert!(
+        folded.contains("1 thought") && folded.contains("2 tools"),
+        "the region starts folded: {folded}"
+    );
+
+    // The reader opens it to read the failure.
+    let regions =
+        agent_tui_kit::state::activity_region::regions(&app.thinking().blocks, &app.tools().blocks);
+    let region = regions
+        .into_iter()
+        .find(|region| region.mixes_thinking_and_tools())
+        .expect("one mixed region");
+    assert!(app.toggle_region(region), "the region must open");
+    let open = render_log_panel_text(&mut app, 100, 24);
+    assert!(
+        open.contains("a.rs") && open.contains("false"),
+        "opening reveals every member: {open}"
+    );
+
+    // The turn ends; the fold comes back on its own.
+    app.handle_agent_update(AgentUpdate::TaskComplete("done".into()));
+    let after = render_log_panel_text(&mut app, 100, 24);
+    assert!(
+        after.contains("1 thought") && after.contains("1 failed"),
+        "the turn end folds the opened region: {after}"
+    );
+    assert!(
+        !after.contains("a.rs"),
+        "the members are hidden again: {after}"
+    );
+}
+
+/// A region from an earlier turn that the reader opened afterwards is not
+/// "this turn's": the turn end must leave it open.
+#[test]
+fn a_turn_end_leaves_an_earlier_open_region_alone() {
+    let mut app = make_app();
+
+    // Turn one, which folds when it ends.
+    app.add_user_message("First.".into());
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Started,
+    ));
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Delta("one\n".into()),
+    ));
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Finished,
+    ));
+    seed(
+        &mut app,
+        0,
+        "old",
+        "read_file",
+        "old.rs",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        1,
+        "old2",
+        "read_file",
+        "old2.rs",
+        StepStatus::Success,
+    );
+    app.handle_agent_update(AgentUpdate::TaskComplete("first turn done".into()));
+
+    // The reader goes back and opens turn one's region.
+    let _ = render_log_panel_text(&mut app, 100, 40);
+    let regions =
+        agent_tui_kit::state::activity_region::regions(&app.thinking().blocks, &app.tools().blocks);
+    let earlier = regions
+        .into_iter()
+        .filter(|region| region.mixes_thinking_and_tools())
+        .min_by_key(|region| region.phys_idx)
+        .expect("turn one has a mixed region");
+    assert!(app.toggle_region(earlier), "the earlier region must open");
+
+    // Turn two, with its own thought and calls.
+    app.add_user_message("Second.".into());
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Started,
+    ));
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Delta("two\n".into()),
+    ));
+    app.handle_agent_update(AgentUpdate::ThinkingChunk(
+        tact_protocol::ThinkingChunk::Finished,
+    ));
+    seed(
+        &mut app,
+        0,
+        "new",
+        "read_file",
+        "new.rs",
+        StepStatus::Success,
+    );
+    seed(
+        &mut app,
+        1,
+        "new2",
+        "read_file",
+        "new2.rs",
+        StepStatus::Success,
+    );
+    app.handle_agent_update(AgentUpdate::TaskComplete("second turn done".into()));
+
+    let text = render_log_panel_text(&mut app, 100, 40);
+    assert!(
+        text.contains("old.rs"),
+        "the earlier turn's open region is left alone: {text}"
+    );
+    assert!(
+        !text.contains("new.rs"),
+        "this turn's region folds at the turn end: {text}"
     );
 }

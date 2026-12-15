@@ -88,6 +88,9 @@ fn execute_selected_slash_command(app: &mut App) -> bool {
     if outcome.clear_input {
         app.input.clear();
         app.input_cursor = 0;
+        // The reader is sending the next prompt, so the previous turn's
+        // prediction is stale before the host acknowledges the submit.
+        app.prompt_suggestions.clear();
     }
     true
 }
@@ -163,6 +166,12 @@ pub(crate) fn handle_insert_mode(
         }
         KeyCode::Tab if app.slash_command.active => {
             apply_selected_slash_command(app);
+        }
+        // The agent's predicted next prompt: Tab fills the draft, never sends.
+        // It only applies while the input is empty and the run is settled, so
+        // it cannot steal Tab from a slash popup or an editing action.
+        KeyCode::Tab if app.prompt_suggestion_visible() => {
+            app.accept_first_prompt_suggestion();
         }
         KeyCode::Enter if app.slash_command.active => {
             // Enter runs the highlighted slash command; Tab only autocompletes.
@@ -1053,6 +1062,28 @@ mod tests {
         assert!(
             user_cmd_rx.try_recv().is_err(),
             "Tab must only autocomplete, not SubmitTask"
+        );
+    }
+
+    #[test]
+    fn tab_accepts_the_first_next_prompt() {
+        let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
+        app.status = Status::Done;
+        app.input_mode = InputMode::Insert;
+        app.prompt_suggestions = vec!["Review the diff".into(), "Run the tests".into()];
+
+        press(&mut app, KeyCode::Tab);
+
+        assert_eq!(app.input, "Review the diff");
+        assert_eq!(app.input_cursor, app.input.len());
+        assert!(app.prompt_suggestions.is_empty());
+        assert!(
+            user_cmd_rx.try_recv().is_err(),
+            "Tab must fill the draft, not submit it"
+        );
+        assert!(
+            matches!(app.input_mode, InputMode::Insert),
+            "accepting a suggestion keeps the composer active"
         );
     }
 

@@ -2675,6 +2675,13 @@ impl DesktopRoot {
         );
         let footer_status: Option<SharedString> =
             running.then(|| SharedString::from(self.text(TextKey::RunningEscInterrupts)));
+        let follow_ups = self
+            .snapshot
+            .composer
+            .suggestions
+            .iter()
+            .map(|text| SharedString::from(text.to_string()))
+            .collect::<Vec<_>>();
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_models(models, cx);
             if !current_model.is_empty() {
@@ -2692,6 +2699,7 @@ impl DesktopRoot {
             prompt.set_footer_status(footer_status, cx);
             prompt.set_submit(PromptSubmit::Plane, cx);
             prompt.set_mentions(mentions, cx);
+            prompt.set_follow_ups(follow_ups, cx);
         });
         self.sync_prompt_commands(cx);
     }
@@ -2750,6 +2758,11 @@ impl DesktopRoot {
     ) {
         match event {
             PromptBarEvent::Submit { submission, .. } => {
+                // The reader is sending the next prompt, so the previous
+                // turn's chips are stale before the host even acknowledges
+                // the submit. Clearing here avoids a frame where they sit
+                // above an empty composer.
+                prompt.update(cx, |prompt, cx| prompt.set_follow_ups(Vec::new(), cx));
                 let text = submission.text().trim().to_string();
                 if text.starts_with('/') {
                     self.execute_slash_text(&text, window, cx);
@@ -2853,6 +2866,30 @@ impl DesktopRoot {
         }
         self.prompt
             .update(cx, |prompt, cx| prompt.set_draft("", window, cx));
+        self.slash_overlay = None;
+        self.slash_dismissed_for = None;
+    }
+
+    fn steer_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.prompt.read(cx).draft(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if text.starts_with('/') {
+            self.execute_slash_text(&text, window, cx);
+        } else {
+            self.history_cursor = None;
+            self.dispatch(DesktopIntent::Steer(Submission {
+                text,
+                attachments: self.attachments(),
+                model: None,
+                permission_mode: None,
+            }));
+        }
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_draft("", window, cx));
+        self.attachments.clear();
+        self.sync_prompt_attachments(cx);
         self.slash_overlay = None;
         self.slash_dismissed_for = None;
     }
@@ -3370,6 +3407,9 @@ impl DesktopRoot {
                         self.prompt
                             .update(cx, |prompt, cx| prompt.set_draft("", window, cx));
                     }
+                }
+                tact_catalog::ComposerAction::Steer => {
+                    self.steer_composer_draft(window, cx);
                 }
                 tact_catalog::ComposerAction::Stop => self.dispatch(DesktopIntent::CancelRun),
                 tact_catalog::ComposerAction::Compact => {
@@ -12405,6 +12445,12 @@ impl Render for DesktopRoot {
                 }
                 this.submit_composer_draft(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &keymap::SteerComposer, window, cx| {
+                if this.overlay.is_some() {
+                    return;
+                }
+                this.steer_composer_draft(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &keymap::SlashNext, _, cx| {
                 this.move_slash_selection(1, cx);
             }))
@@ -12977,6 +13023,7 @@ fn prompt_bar_labels(locale: tact_catalog::CatalogLocale) -> PromptBarLabels {
             failed_prefix: "Failed: ".into(),
             attachments: "Prompt attachments".into(),
             suggestions: "Prompt suggestions".into(),
+            follow_ups: "Next prompts".into(),
             attach: "Attach".into(),
             enhance: "Enhance".into(),
             cancel: "Cancel".into(),
@@ -12995,6 +13042,7 @@ fn prompt_bar_labels(locale: tact_catalog::CatalogLocale) -> PromptBarLabels {
             failed_prefix: "失败：".into(),
             attachments: "提示词附件".into(),
             suggestions: "提示词建议".into(),
+            follow_ups: "下一步".into(),
             attach: "附加".into(),
             enhance: "增强".into(),
             cancel: "取消".into(),
@@ -13031,11 +13079,32 @@ fn tool_group_title(
         });
     }
     if !tools.is_empty() {
-        let summary = tools
-            .iter()
-            .take(2)
-            .map(|tool| {
-                if tool.arg_summary.is_empty() {
+        // One preview entry per call, except grouped tool families: every tool
+        // of one MCP server shares an entry, all task tools share `# Task`, and
+        // all background tools share `⚙️ Background`. Listing
+        // `mcp__server__search · mcp__server__read` or every `# Task.<id>`
+        // spends the header on names that only differ after the family or id;
+        // `MCP server ×2` and `# Task ×3` say what the reader needs before
+        // deciding to expand.
+        let mut entries: Vec<(String, usize)> = Vec::new();
+        for tool in &tools {
+            let grouped_label = tact_desktop_core::folded_tool_family_label(&tool.name)
+                .map(str::to_owned)
+                .or_else(|| {
+                    tact_desktop_core::mcp_server_name(&tool.name)
+                        .map(|server| format!("MCP {server}"))
+                });
+            if let Some(label) = grouped_label {
+                if let Some((_, count)) = entries
+                    .iter_mut()
+                    .find(|(known, _)| known.as_str() == label.as_str())
+                {
+                    *count += 1;
+                } else {
+                    entries.push((label, 1));
+                }
+            } else {
+                let label = if tool.arg_summary.is_empty() {
                     tool.name.to_string()
                 } else {
                     // The header is one compact row: a summary that kept its
@@ -13046,12 +13115,25 @@ fn tool_group_title(
                         tool.name,
                         tact_desktop_core::one_line_summary(&tool.arg_summary)
                     )
+                };
+                entries.push((label, 1));
+            }
+        }
+        let summary = entries
+            .iter()
+            .take(2)
+            .map(|(label, count)| {
+                if *count > 1 {
+                    format!("{label} ×{count}")
+                } else {
+                    label.clone()
                 }
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        parts.push(if tools.len() > 2 {
-            format!("{summary} +{}", tools.len() - 2)
+        let hidden_calls: usize = entries.iter().skip(2).map(|(_, count)| *count).sum();
+        parts.push(if hidden_calls > 0 {
+            format!("{summary} +{hidden_calls}")
         } else {
             summary
         });

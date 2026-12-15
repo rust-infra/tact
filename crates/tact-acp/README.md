@@ -34,7 +34,7 @@ small wrapper script. Without `--config`, the normal config search paths apply.
 sessions of that workspace. Import resumes one as a T3 thread and Delete
 removes it. A session's lock is what keeps two hosts from writing it at once,
 so importing a session a live host still holds (a running T3 thread, `tact-ui`,
-`--session`) fails `session/resume`; T3 then falls back to a fresh
+`tact-ui resume`) fails `session/resume`; T3 then falls back to a fresh
 `session/new`, and the imported thread starts with no history.
 
 ## Protocol scope
@@ -91,7 +91,17 @@ so importing a session a live host still holds (a running T3 thread, `tact-ui`,
   runtime confirms the change.
 - `session/prompt` returns as soon as the prompt is inserted; turn completion
   is reported by an idle `state_update` with a stop reason. A prompt accepted
-  during a running turn is forwarded to Tact's queue without a second idle.
+  during a running turn is forwarded to Tact's queue without a second idle,
+  unless the client declared steering.
+- A prompt accepted during a running turn becomes a steer when the client
+  advertises `_meta.tact.steering` in `initialize` (or identifies itself as
+  T3). It is forwarded as `UserCommand::SteerTask` and injected before the next
+  model request instead of starting another turn. Other ACP clients keep the
+  queued-follow-up behavior. `initialize` advertises the same capability in
+  `agentCapabilities._meta.tact.steering`, which the desktop ACP host uses to
+  enable its explicit Steer action; the T3 generic ACP driver still needs its
+  `steersWithPrompt` flavor to send the second prompt rather than cancelling
+  the run first.
 - Text, `resource_link`, and image prompt blocks. An image is written into the
   workspace (`.tact-acp-images/`) and referenced by relative path, which is how
   Tact already treats an attached image: the model reads the pixels with

@@ -112,7 +112,8 @@ impl TryFrom<UserCommand> for Command {
             UserCommand::UiResponse(_)
             | UserCommand::QuerySurface { .. }
             | UserCommand::SyncBackgroundTasks
-            | UserCommand::CancelBackgroundTask { .. } => Err(()),
+            | UserCommand::CancelBackgroundTask { .. }
+            | UserCommand::SteerTask(_) => Err(()),
         }
     }
 }

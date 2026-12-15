@@ -74,12 +74,6 @@ fn current_prompt_rows(app: &App) -> Option<std::ops::RangeInclusive<usize>> {
 }
 
 fn prompt_needs_pinning(app: &App, reserve: u16, area: Rect) -> bool {
-    if app.log_scroll.follow {
-        // At the tail the prompt is either on screen or the turn is old enough
-        // to have scrolled away inside the same view; a header would only
-        // duplicate the row directly above it.
-        return false;
-    }
     let Some(rows) = current_prompt_rows(app) else {
         return false;
     };
@@ -93,15 +87,20 @@ fn prompt_needs_pinning(app: &App, reserve: u16, area: Rect) -> bool {
     if content < PINNED_MIN_BODY_ROWS {
         return false;
     }
-    // Only when that row has actually scrolled above the viewport. If it is
+    // Only when that row has actually scrolled above the viewport — whether the
+    // reader is following the tail or has scrolled back into history. If it is
     // still visible, the header would repeat a row the reader can already see.
+    //
+    // The index cache can be one frame behind (a just-added prompt is not in
+    // last frame's visible_indices yet); return false until the cache catches
+    // up rather than pinning a row that is still on screen.
     let Some(logical) = app
         .log_scroll
         .visible_indices()
         .iter()
         .position(|&p| p == phys)
     else {
-        return true;
+        return false;
     };
     let Some(visual_start) = app.log_scroll.visual_start_at(logical) else {
         return false;
@@ -162,6 +161,13 @@ pub(crate) fn render_log_panel_with_borders(
     } else {
         PinnedRow::None
     };
+    // Pinning takes a row out of the viewport. When the reader is following
+    // the tail, re-arm the bottom sentinel so the newest row stays visible;
+    // without this the one-row height change leaves the viewport above the
+    // tail until the next append.
+    if pinned == PinnedRow::Prompt && app.log_scroll.follow {
+        app.log_scroll.visual_top = usize::MAX;
+    }
     // Fold decisions are captured in one pass: turn boundaries, card spans,
     // narration runs, then the fold table. They used to be computed in two
     // different frames (`FoldLayout::capture` read the set that

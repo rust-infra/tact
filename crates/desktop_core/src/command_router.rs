@@ -318,8 +318,6 @@ pub fn cli_catalog_parity_errors() -> Vec<String> {
         ("max-tokens", "max-tokens"),
         ("thinking-budget", "thinking-budget"),
         ("permission-mode", "permission-mode"),
-        ("session", "navigation"),
-        ("resume-last", "navigation"),
         ("list-sessions", "cli"),
         ("notifications", "notifications"),
         ("no-notifications", "notifications"),

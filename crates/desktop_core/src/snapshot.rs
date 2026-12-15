@@ -192,6 +192,11 @@ pub struct ComposerView {
     pub thinking_budget: Option<u32>,
     /// Recent submitted prompts for this session, newest first.
     pub history: Arc<[Arc<str>]>,
+    /// The agent's predicted next prompts for this session.
+    ///
+    /// Session-scoped and ephemeral: every update replaces the list, an empty
+    /// list withdraws it, and nothing is persisted or replayed on resume.
+    pub suggestions: Arc<[Arc<str>]>,
     pub slash_catalog: Arc<CommandCatalogView>,
 }
 
@@ -207,6 +212,7 @@ impl Default for ComposerView {
             permission_mode: crate::PermissionModeView::Default,
             thinking_budget: None,
             history: Arc::from([]),
+            suggestions: Arc::from([]),
             slash_catalog: Arc::new(CommandCatalogView::default()),
         }
     }

@@ -124,8 +124,8 @@ async fn a_grandchild_holding_the_pipe_does_not_hang_the_timeout() {
 /// A multi-turn case must resume one session, not start N unrelated ones.
 ///
 /// The stand-in binary records its argv and prints a session id, so the test can
-/// see both: that the first call had no `--session`, and that every later call
-/// named the id the first one printed.
+/// see both: that the first call started a new headless session, and that every
+/// later call resumed the id the first one printed through `resume ... --headless`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_multi_turn_case_resumes_the_session_its_first_turn_wrote() {
@@ -134,7 +134,7 @@ async fn a_multi_turn_case_resumes_the_session_its_first_turn_wrote() {
     let script = format!(
         "#!/bin/sh\n\
          echo \"$@\" >> {log}\n\
-         case \"$*\" in *--session*) ;; *) echo '[session id: sess-abc]' >&2 ;; esac\n\
+         case \"$*\" in *resume*) ;; *) echo '[session id: sess-abc]' >&2 ;; esac\n\
          echo '[turn] 1/500' >&2
          echo answered\n",
         log = log.display()
@@ -164,13 +164,13 @@ async fn a_multi_turn_case_resumes_the_session_its_first_turn_wrote() {
         .collect();
     assert_eq!(calls.len(), 3, "one process per turn: {calls:?}");
     assert!(
-        !calls[0].contains("--session"),
-        "the first turn opens the session: {}",
+        calls[0].contains("headless first") && !calls[0].contains("resume"),
+        "the first turn opens a new headless session: {}",
         calls[0]
     );
     for call in &calls[1..] {
         assert!(
-            call.contains("--session sess-abc"),
+            call.contains("resume sess-abc --headless"),
             "a later turn must resume the first turn's session: {call}"
         );
     }

@@ -224,6 +224,32 @@ mode = "default"
 # disk are never deleted.
 # memory_enabled = true
 
+# Publish the agent's predicted next prompts after a successful turn
+# (default: true).
+#
+# Suggestions are session-scoped, never written to the transcript, and never
+# replayed on resume. Only a session with a consumer generates them: the
+# in-process TUI/desktop, or an ACP client that advertises the
+# `session.promptSuggestions` capability. Headless and other ACP clients skip
+# generation (and the extra model call). This switch turns the hint off
+# everywhere, including the TUI's next-prompt line.
+# prompt_suggestions = true
+
+# How suggestions are produced (default: "model").
+#
+# "model" asks the same provider/model to predict the user's likely next
+# message from a bounded, tool-content-free excerpt of recent conversation
+# history after each successful turn: one bounded extra call (capped output,
+# 8s timeout). The reply is normalized and filtered to at most one concise
+# user-voiced suggestion. A failed or unparseable reply withdraws the list;
+# NONE also withdraws it. The call is not part of the session transcript and
+# its tokens are not counted in session usage.
+# "rules" is local, instant, and free, but only fires on an actionable
+# artifact (an edit, a failure, an open task, or the active Goal's next
+# criterion). It is the only mode that uses the rule engine.
+# "off" is equivalent to prompt_suggestions = false.
+# prompt_suggestions_mode = "model"
+
 # Where to keep persistent memory (optional).
 #
 # Default: derived per repository as `~/.tact/projects/<slug>/memory/`, so

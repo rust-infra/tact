@@ -43,6 +43,7 @@ pub mod skill;
 pub mod stats;
 pub mod store;
 pub mod subagent;
+pub mod suggest;
 pub mod task;
 pub mod team;
 pub mod thought;

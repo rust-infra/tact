@@ -191,6 +191,30 @@ pub fn to_agent_updates(
         }
         schema::SessionUpdate::Notice(notice) => notice_update(notice),
         schema::SessionUpdate::CompactionUpdate(compaction) => compaction_updates(compaction),
+        schema::SessionUpdate::PromptSuggestionsUpdate(update) => {
+            // ACP scopes suggestions to the session, not to one assistant
+            // message. The list replaces the previous one; an empty list is a
+            // withdrawal, so it is forwarded rather than dropped.
+            if context.is_child {
+                // A child session has its own composer-less transcript; its
+                // suggestions must not land on the parent's prompt bar.
+                return Vec::new();
+            }
+            let suggestions = update
+                .suggestions
+                .iter()
+                .filter_map(|suggestion| {
+                    let text = suggestion
+                        .prompt
+                        .iter()
+                        .filter_map(text_of)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (!text.trim().is_empty()).then_some(text)
+                })
+                .collect();
+            vec![AgentUpdate::PromptSuggestions { suggestions }]
+        }
         schema::SessionUpdate::AvailableCommandsUpdate(_)
         | schema::SessionUpdate::ConfigOptionUpdate(_)
         | schema::SessionUpdate::SessionInfoUpdate(_)
@@ -590,6 +614,39 @@ mod tests {
                 &mapped[..],
                 [AgentUpdate::ThinkingChunk(tact_protocol::ThinkingChunk::Delta(text))]
                     if text == "hmm"
+            ),
+            "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_suggestions_are_a_session_list() {
+        let update = schema::SessionUpdate::PromptSuggestionsUpdate(
+            schema::PromptSuggestionsUpdate::new(vec![schema::PromptSuggestion::new(vec![
+                schema::ContentBlock::Text(schema::TextContent::new("Review the diff")),
+            ])]),
+        );
+        let mapped = to_agent_updates(&update, &parent());
+        assert!(
+            matches!(
+                &mapped[..],
+                [AgentUpdate::PromptSuggestions { suggestions }]
+                    if suggestions == &vec!["Review the diff".to_string()]
+            ),
+            "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_prompt_suggestion_list_withdraws_the_previous_one() {
+        let update = schema::SessionUpdate::PromptSuggestionsUpdate(
+            schema::PromptSuggestionsUpdate::new(Vec::new()),
+        );
+        let mapped = to_agent_updates(&update, &parent());
+        assert!(
+            matches!(
+                &mapped[..],
+                [AgentUpdate::PromptSuggestions { suggestions }] if suggestions.is_empty()
             ),
             "{mapped:?}"
         );

@@ -1,7 +1,7 @@
 # The fact exists only in the conversation. It is never written to a file, a
 # memory, or a background job, and the second turn forbids every tool that
 # could carry it. A fresh session per turn cannot answer, so this case fails
-# when history or `--session` resume breaks.
+# when history or `tact-ui resume --headless` breaks.
 prompts = [
   """
 Remember this number for my next message: 314159265.

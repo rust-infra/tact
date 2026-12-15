@@ -101,6 +101,15 @@ pub async fn serve(
                         .is_some_and(|elicitation| elicitation.supports_form());
                     manager.set_elicitation_form(form);
                     manager.set_child_sessions(client_renders_child_sessions(&request.info));
+                    let steer_prompts = client_can_steer(&request.info, &request.capabilities);
+                    manager.set_steer_prompts(steer_prompts);
+                    let prompt_suggestions = request
+                        .capabilities
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.prompt_suggestions.as_ref())
+                        .is_some();
+                    manager.set_prompt_suggestions(prompt_suggestions);
                     responder.respond(
                         schema::InitializeResponse::new(
                             request.protocol_version,
@@ -114,23 +123,26 @@ pub async fn serve(
                             // `canList`/`canResume`/`canResumeAfterRestart`
                             // from exactly that reading (`normalizeInitializeResponse`),
                             // which is what turns on resume after a restart.
-                            schema::AgentCapabilities::new().session(
-                                schema::SessionCapabilities::new()
-                                    .mcp(
-                                        schema::McpCapabilities::new()
-                                            .stdio(schema::McpStdioCapabilities::new())
-                                            .http(schema::McpHttpCapabilities::new()),
-                                    )
-                                    .delete(schema::SessionDeleteCapabilities::new())
-                                    .fork(schema::SessionForkCapabilities::new())
-                                    .prompt(
-                                        schema::PromptCapabilities::new()
-                                            .image(schema::PromptImageCapabilities::new())
-                                            .embedded_context(
-                                                schema::PromptEmbeddedContextCapabilities::new(),
-                                            ),
-                                    ),
-                            ),
+                            schema::AgentCapabilities::new()
+                                .session(
+                                    schema::SessionCapabilities::new()
+                                        .mcp(
+                                            schema::McpCapabilities::new()
+                                                .stdio(schema::McpStdioCapabilities::new())
+                                                .http(schema::McpHttpCapabilities::new()),
+                                        )
+                                        .delete(schema::SessionDeleteCapabilities::new())
+                                        .fork(schema::SessionForkCapabilities::new())
+                                        .prompt(
+                                            schema::PromptCapabilities::new()
+                                                .image(schema::PromptImageCapabilities::new())
+                                                .embedded_context(
+                                                    schema::PromptEmbeddedContextCapabilities::new(
+                                                    ),
+                                                ),
+                                        ),
+                                )
+                                .meta(steering_capability_meta()),
                         ),
                     )
                 }
@@ -357,8 +369,16 @@ pub async fn serve(
                         Ok(text) => text,
                         Err(error) => return responder.respond_with_error(error),
                     };
+                    let steer = manager.support().steer_prompts
+                        || request
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("tact"))
+                            .and_then(|tact| tact.get("steer"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
                     let echoed = match manager
-                        .submit_prompt(&session_id, text, message_id.clone(), key)
+                        .submit_prompt(&session_id, text, message_id.clone(), key, steer)
                         .await
                     {
                         Ok(echoed) => echoed,
@@ -451,6 +471,11 @@ struct ManagerInner {
     /// Connection-scoped, captured once in `initialize`. ACP has one
     /// connection per process, so this is not per session.
     elicitation_form: AtomicBool,
+    /// Whether the client advertised `session.promptSuggestions`. Suggestions
+    /// must not be sent to a client that did not opt in.
+    prompt_suggestions: AtomicBool,
+    /// Whether the client can steer a running turn with a second prompt.
+    steer_prompts: AtomicBool,
     /// Whether the client renders child sessions, also from `initialize`. A
     /// `OnceLock` rather than an atomic because there is no meaningful "unset"
     /// value to publish: before `initialize` no session exists.
@@ -476,6 +501,10 @@ struct SessionHandle {
 struct ClientSupport {
     /// The client advertised form elicitation.
     elicitation_form: bool,
+    /// The client advertised `session.promptSuggestions`.
+    prompt_suggestions: bool,
+    /// The client can steer a running turn with a second `session/prompt`.
+    steer_prompts: bool,
     /// The client renders ACP v2 child sessions.
     child_sessions: bool,
 }
@@ -500,6 +529,26 @@ fn client_renders_child_sessions(client: &schema::Implementation) -> bool {
     client.name != T3_CLIENT_NAME
 }
 
+fn client_can_steer(
+    client: &schema::Implementation,
+    capabilities: &schema::ClientCapabilities,
+) -> bool {
+    capabilities
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("tact"))
+        .and_then(|tact| tact.get("steering"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || client.name == T3_CLIENT_NAME
+}
+
+fn steering_capability_meta() -> schema::Meta {
+    let mut meta = schema::Meta::new();
+    meta.insert("tact".to_string(), serde_json::json!({ "steering": true }));
+    meta
+}
+
 /// The `name` T3 puts in `initialize.info`.
 const T3_CLIENT_NAME: &str = "t3-code";
 
@@ -507,6 +556,8 @@ impl ManagerInner {
     fn support(&self) -> ClientSupport {
         ClientSupport {
             elicitation_form: self.elicitation_form.load(Ordering::Acquire),
+            prompt_suggestions: self.prompt_suggestions.load(Ordering::Acquire),
+            steer_prompts: self.steer_prompts.load(Ordering::Acquire),
             // `initialize` runs once per connection, so the first answer is the
             // one every session gets. A client that never identified itself
             // keeps the full protocol behaviour.
@@ -527,6 +578,8 @@ impl SessionManager {
                 next_message: Arc::new(AtomicU64::new(1)),
                 config_error,
                 elicitation_form: AtomicBool::new(false),
+                prompt_suggestions: AtomicBool::new(false),
+                steer_prompts: AtomicBool::new(false),
                 child_sessions: OnceLock::new(),
             }),
         }
@@ -534,6 +587,16 @@ impl SessionManager {
 
     fn set_elicitation_form(&self, form: bool) {
         self.inner.elicitation_form.store(form, Ordering::Release);
+    }
+
+    fn set_prompt_suggestions(&self, supported: bool) {
+        self.inner
+            .prompt_suggestions
+            .store(supported, Ordering::Release);
+    }
+
+    fn set_steer_prompts(&self, supported: bool) {
+        self.inner.steer_prompts.store(supported, Ordering::Release);
     }
 
     fn set_child_sessions(&self, child_sessions: bool) {
@@ -816,9 +879,7 @@ impl SessionManager {
             tact_path,
             work_dir: cwd.clone(),
             session: selection,
-            // The host ignores `args`; configuration is read from the process
-            // globals installed by `init_from_args`.
-            args: CliArgs::default(),
+            prompt_suggestions: support.prompt_suggestions,
             session_store: store,
             lock_registry: self.inner.lock_registry.clone(),
             progress_capacity: PROGRESS_CAPACITY,
@@ -875,6 +936,7 @@ impl SessionManager {
         text: String,
         message_id: schema::MessageId,
         key: Option<String>,
+        steer: bool,
     ) -> Result<Option<schema::MessageId>, Error> {
         let (reply, reply_rx) = oneshot::channel();
         self.handle(session_id)?
@@ -883,6 +945,7 @@ impl SessionManager {
                 text,
                 message_id,
                 key,
+                steer,
                 reply,
             })
             .map_err(|_| internal("session driver is closed"))?;
@@ -1565,6 +1628,35 @@ fn command_answer(
     }
 }
 
+/// Whether an `Info` line is compaction *progress* instead of a read-out.
+///
+/// The ACP adapter already publishes the compaction lifecycle as a typed card
+/// (`SessionUpdate::CompactionUpdate`), so the runtime's diagnostic lines would
+/// be a second, text-only rendering of the same event. One `/compact` emits a
+/// start line per layer (`[compacting]` from the host, `[compact]` from the
+/// kernel), a transcript path, and a `[compact summary n/m]` pair per
+/// summarizer call — all of it useful in the TUI log, all of it noise in a
+/// client that draws the card.
+///
+/// Terminal lines are deliberately *not* matched: `Compaction complete`,
+/// `Nothing to compact`, `Compaction cancelled`, and the post-commit warning
+/// are the only text a client gets when it ignores the card, and the failure
+/// must stay visible even when the compaction itself committed.
+fn is_compaction_progress(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("[compact]")
+        || text.starts_with("[compact summary ")
+        || text.starts_with("[compact continue ")
+        || text.starts_with("[compact fallback]")
+        || text.starts_with("[compact retry ")
+        || text.starts_with("[transcript saved: ")
+        || text.starts_with("[compacting]")
+        || text.starts_with("[auto compact]")
+        || text.starts_with("[manual compact]")
+        || text.starts_with("[micro compact]")
+        || text.starts_with("[native compact]")
+}
+
 enum SessionCommand {
     /// A prompt or slash command from `session/prompt`. The actor decides
     /// whether it becomes a model turn or a session action, and answers with
@@ -1574,6 +1666,8 @@ enum SessionCommand {
         text: String,
         message_id: schema::MessageId,
         key: Option<String>,
+        /// The client is steering the running turn with this prompt.
+        steer: bool,
         reply: oneshot::Sender<Result<Option<schema::MessageId>, String>>,
     },
     /// Read-only lookup of a prompt key, so a retry can be answered before its
@@ -1700,9 +1794,10 @@ fn spawn_actor(
                             text,
                             message_id,
                             key,
+                            steer,
                             reply,
                         }) => {
-                            let result = actor.insert_prompt(text, message_id, key);
+                            let result = actor.insert_prompt(text, message_id, key, steer);
                             let _ = reply.send(result);
                         }
                         Some(SessionCommand::SetConfig {
@@ -2223,12 +2318,18 @@ impl SessionActor {
                 self.finish_turn(schema::StopReason::EndTurn, Some(summary));
             }
             AgentUpdate::TaskCancelled => {
+                self.withdraw_prompt_suggestions();
                 self.finish_turn(schema::StopReason::Cancelled, None);
             }
             AgentUpdate::TaskIdle => {
+                self.withdraw_prompt_suggestions();
                 self.finish_turn(schema::StopReason::EndTurn, None);
             }
+            AgentUpdate::PromptSuggestions { suggestions } => {
+                self.publish_prompt_suggestions(&suggestions);
+            }
             AgentUpdate::Error(kind) => {
+                self.withdraw_prompt_suggestions();
                 let text = kind.to_string();
                 self.notice(
                     schema::NoticeSeverity::Error,
@@ -2260,12 +2361,14 @@ impl SessionActor {
                 }
             }
             AgentUpdate::RunStarted { .. } => {
+                self.withdraw_prompt_suggestions();
                 if !self.turn.phase.is_running() {
                     self.turn.phase = TurnPhase::Running(TurnOwner::Host);
                     self.send(running());
                 }
             }
             AgentUpdate::RunFailed { .. } => {
+                self.withdraw_prompt_suggestions();
                 self.notice(schema::NoticeSeverity::Error, "Tact run failed", None);
             }
             AgentUpdate::RequestSelect {
@@ -2298,7 +2401,15 @@ impl SessionActor {
                 self.handle_compaction(&event);
             }
             AgentUpdate::Info(text) | AgentUpdate::MdInfo(text) => {
-                self.notice(schema::NoticeSeverity::Info, "Tact", Some(text));
+                // A live compaction already has a typed card. Its progress
+                // lines are diagnostics for the TUI's own log, not chat
+                // entries: forwarding them here painted one `/compact` as a
+                // burst of `Tact [...]` notices in T3. Terminal text still
+                // goes through, because a client without the card has no
+                // other way to see how the compaction ended.
+                if !is_compaction_progress(&text) {
+                    self.notice(schema::NoticeSeverity::Info, "Tact", Some(text));
+                }
             }
             // Commands the host answers as a read-out rather than a turn:
             // `/stats`, `/background`, `/mcp list`, and a Goal's own report.
@@ -2324,6 +2435,31 @@ impl SessionActor {
             | AgentUpdate::StepAdded(_) => {}
             other => debug!(%self.session_id, ?other, "unmapped Tact update"),
         }
+    }
+
+    /// Publish the next-prompt suggestions for this session.
+    ///
+    /// ACP gives the list session scope: each update replaces the previous one,
+    /// and an empty list withdraws it. Suggestions are not history — they are
+    /// never replayed by `session/resume` — so this deliberately does not go
+    /// through the transcript.
+    fn publish_prompt_suggestions(&self, suggestions: &[String]) {
+        if !self.support.prompt_suggestions || !prompt_suggestions_are_current_for(self.turn.phase)
+        {
+            return;
+        }
+        self.send(prompt_suggestions_update(suggestions));
+    }
+
+    /// Withdraw the previous suggestions before a new prompt starts.
+    ///
+    /// Withdrawal must go out in every phase: starting a turn is what makes
+    /// the previous list stale in the first place.
+    fn withdraw_prompt_suggestions(&self) {
+        if !self.support.prompt_suggestions {
+            return;
+        }
+        self.send(prompt_suggestions_update(&[]));
     }
 
     /// Publish Tact's persistent task list as an ACP plan.
@@ -2790,6 +2926,7 @@ impl SessionActor {
         text: String,
         message_id: schema::MessageId,
         key: Option<String>,
+        steer: bool,
     ) -> Result<Option<schema::MessageId>, String> {
         if let Some(key) = key.as_deref()
             && let Some(existing) = self.prompt_keys.get(key)
@@ -2797,7 +2934,11 @@ impl SessionActor {
             debug!(%self.session_id, %key, "duplicate idempotency key; nothing inserted");
             return Ok(Some(existing.clone()));
         }
-        self.handle_prompt(text);
+        // The reader is writing the next prompt, so the previous turn's
+        // suggestions are already stale. Withdrawing here also covers clients
+        // that do not clear the list themselves on submit.
+        self.withdraw_prompt_suggestions();
+        self.handle_prompt(text, steer);
         if let Some(key) = key {
             // ACP bounds the key at 255 characters and clients use one per
             // submission, so an unbounded map would grow with the session. The
@@ -2816,7 +2957,7 @@ impl SessionActor {
         Ok(None)
     }
 
-    fn handle_prompt(&mut self, text: String) {
+    fn handle_prompt(&mut self, text: String, steer: bool) {
         self.maybe_send_session_info(&text);
         let command = match t3_user_request(&text) {
             // T3 only skips its instruction wrapper for prompts starting with
@@ -2830,6 +2971,10 @@ impl SessionActor {
             },
             None => slash_command(&text),
         };
+        if steer && self.turn.phase.is_running() && matches!(&command, SlashCommand::Forward(_)) {
+            self.forward_user(UserCommand::SteerTask(text));
+            return;
+        }
         let forwarded = self.handle_prompt_command(command);
         if !forwarded {
             // Everything the adapter answers itself — an unknown skill, a
@@ -3934,6 +4079,37 @@ fn prompt_text(
     Ok(parts.join("\n\n"))
 }
 
+/// Whether a host-published suggestion list still belongs to the turn the
+/// client is showing.
+///
+/// The host computes suggestions after `TaskComplete`; a fast client can
+/// submit the next prompt in that window. While a turn is running the list is
+/// stale and must not overwrite the withdrawal sent when the turn started.
+fn prompt_suggestions_are_current_for(phase: TurnPhase) -> bool {
+    !phase.is_running()
+}
+
+/// Build the ACP update for a session's next-prompt list.
+///
+/// ACP carries prompts, not plain strings: each suggestion is a content-block
+/// list that the client can send back through `session/prompt` unchanged. This
+/// adapter only produces text blocks, and drops a blank suggestion rather than
+/// sending an invalid prompt.
+fn prompt_suggestions_update(suggestions: &[String]) -> schema::SessionUpdate {
+    let suggestions = suggestions
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| {
+            schema::PromptSuggestion::new(vec![schema::ContentBlock::Text(
+                schema::TextContent::new(text.clone()),
+            )])
+        })
+        .collect::<Vec<_>>();
+    schema::SessionUpdate::PromptSuggestionsUpdate(schema::PromptSuggestionsUpdate::new(
+        suggestions,
+    ))
+}
+
 /// Write one prompt image under the workspace and return its markdown
 /// reference.
 ///
@@ -4738,6 +4914,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_client_can_steer_by_capability_or_t3_name() {
+        let desktop = schema::Implementation::new("tact-desktop", "1");
+        assert!(!client_can_steer(
+            &desktop,
+            &schema::ClientCapabilities::new()
+        ));
+
+        let mut meta = schema::Meta::new();
+        meta.insert("tact".into(), serde_json::json!({ "steering": true }));
+        assert!(client_can_steer(
+            &desktop,
+            &schema::ClientCapabilities::new().meta(meta)
+        ));
+
+        assert!(client_can_steer(
+            &schema::Implementation::new(T3_CLIENT_NAME, "1"),
+            &schema::ClientCapabilities::new()
+        ));
+    }
+
+    #[test]
+    fn initialize_advertises_the_steering_capability() {
+        assert_eq!(
+            steering_capability_meta().get("tact"),
+            Some(&serde_json::json!({ "steering": true }))
+        );
+    }
+
     fn current_value(option: &SelectOption) -> String {
         let acp = option.to_acp();
         let schema::SessionConfigKind::Select(select) = &acp.kind else {
@@ -4851,6 +5056,37 @@ mod tests {
             schema.properties[ELICITATION_FIELD],
             schema::ElicitationPropertySchema::Array(_)
         ));
+    }
+
+    #[test]
+    fn prompt_suggestions_are_not_published_while_a_turn_is_running() {
+        assert!(prompt_suggestions_are_current_for(TurnPhase::Idle));
+        assert!(!prompt_suggestions_are_current_for(TurnPhase::Running(
+            TurnOwner::Host
+        )));
+        assert!(!prompt_suggestions_are_current_for(TurnPhase::Running(
+            TurnOwner::Command
+        )));
+    }
+
+    #[test]
+    fn prompt_suggestions_are_text_blocks_and_blanks_are_dropped() {
+        let schema::SessionUpdate::PromptSuggestionsUpdate(update) =
+            prompt_suggestions_update(&["Review the diff".to_string(), "   ".to_string()])
+        else {
+            panic!("expected a prompt-suggestions update");
+        };
+        assert_eq!(update.suggestions.len(), 1);
+        let schema::ContentBlock::Text(text) = &update.suggestions[0].prompt[0] else {
+            panic!("expected a text block");
+        };
+        assert_eq!(text.text, "Review the diff");
+
+        let schema::SessionUpdate::PromptSuggestionsUpdate(empty) = prompt_suggestions_update(&[])
+        else {
+            panic!("expected a prompt-suggestions update");
+        };
+        assert!(empty.suggestions.is_empty());
     }
 
     #[test]
@@ -5864,6 +6100,61 @@ mod tests {
             Some(CommandAnswer::Settled),
             "a plain read-out is the answer"
         );
+    }
+
+    /// Compaction progress is a diagnostic, not a chat line.
+    ///
+    /// Every string below is copied from its producer: `[compacting]` from the
+    /// host's `/compact` entry, `[compact]`/`[auto compact]`/... from the
+    /// kernel's `CompactionStarted`, and the rest from the summarizer. They
+    /// must not become `Tact [...]` notices beside the typed card.
+    #[test]
+    fn compaction_progress_lines_are_not_notices() {
+        for line in [
+            "[compacting]",
+            "[compact]",
+            "[compact] started",
+            "[auto compact]",
+            "[manual compact]",
+            "[micro compact]",
+            "[native compact]",
+            "[transcript saved: /tmp/transcript_1.jsonl]",
+            "[compact summary 1/6] request model=m max_tokens=10000",
+            "[compact summary 1/6] response stop=end_turn, no usage reported",
+            "[compact continue 1/5] summary truncated (continue), next attempt max_tokens=20000",
+            "[compact fallback] summary still truncated at stage 1/2; using the best-effort partial summary",
+            "[compact retry 1/3] retrying in 1.0s — overloaded",
+            "  [compact]",
+        ] {
+            assert!(
+                is_compaction_progress(line),
+                "{line:?} is progress and must not become a Notice"
+            );
+        }
+    }
+
+    /// The lines that tell the user what happened still reach the client.
+    ///
+    /// A client that does not render `CompactionUpdate` has only this text, so
+    /// filtering the whole family would trade one noise bug for a silent one.
+    #[test]
+    fn compaction_terminal_and_warning_lines_stay_notices() {
+        for line in [
+            "Compaction complete (Command).",
+            "Compaction complete.",
+            "Nothing to compact: transcript is empty",
+            "Compaction cancelled.",
+            "[compact post-commit step failed] PostCompact: no such hook",
+            "[PreCompact hook vetoed compaction] keep my context",
+            "[PostCompact hook blocked] stay out",
+            "[max turns] stopped after 3 turn(s)",
+            "Cancelled by user",
+        ] {
+            assert!(
+                !is_compaction_progress(line),
+                "{line:?} is a read-out or warning and must stay visible"
+            );
+        }
     }
 
     /// Micro compaction's `None` summary is a card with no body, not a failure.

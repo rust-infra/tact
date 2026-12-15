@@ -8,7 +8,7 @@ use std::{
 };
 
 use tact::{
-    Agent,
+    Agent, AgentMessage,
     background::SharedBackgroundManager,
     goal::SharedGoalManager,
     stats::SessionStats,
@@ -41,6 +41,7 @@ use crate::{
     goal_runner::GoalLimits,
     surface::query_surface,
     turn_runner::run_user_turn,
+    user_message::build_user_message,
 };
 
 /// Shared, thread-safe authorities cloned out of `Agent` so immediate commands
@@ -51,6 +52,7 @@ struct SharedHostHandles {
     cancel_flag: Arc<tact::CancelController>,
     events: UpdateSink,
     stats: Arc<RwLock<SessionStats>>,
+    steer_inputs: Arc<std::sync::Mutex<VecDeque<AgentMessage>>>,
     ui_responder: UiResponder,
     subagent_manager: SharedSubagentManager,
     background_manager: SharedBackgroundManager,
@@ -67,6 +69,7 @@ impl SharedHostHandles {
             cancel_flag: agent.cancel_handle(),
             events: agent.events().clone(),
             stats: agent.stats(),
+            steer_inputs: agent.pending_steer_inputs(),
             ui_responder: agent.tool_context.ui_responder.clone(),
             subagent_manager: agent.tool_context.subagent_manager.clone(),
             background_manager: agent.tool_context.background_manager.clone(),
@@ -99,6 +102,23 @@ impl SharedHostHandles {
             UserCommand::Cancel => {
                 self.cancel_flag.cancel();
                 self.events.send(AgentUpdate::Info("Cancelling...".into()));
+                Ok(())
+            }
+            UserCommand::SteerTask(text) => {
+                const MAX_PENDING_STEERS: usize = 16;
+                // Match a normal user turn: `@path` / image references become
+                // the same blocks `run_user_turn` builds before the kernel
+                // sees the prompt.
+                let message = build_user_message(&text, Path::new("")).await;
+                let message = tact_llm::neutral::agent_message(&message);
+                let mut queue = self
+                    .steer_inputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queue.len() >= MAX_PENDING_STEERS {
+                    return Err(UserCommand::SteerTask(text));
+                }
+                queue.push_back(message);
                 Ok(())
             }
             UserCommand::SetPermissionMode(mode) => {
@@ -294,6 +314,15 @@ impl CommandScheduler {
     }
 
     async fn accept(&mut self, cmd: UserCommand) {
+        let cmd = match cmd {
+            UserCommand::SteerTask(text) if self.active.is_none() => {
+                self.pending_exclusive
+                    .push_back(UserCommand::SubmitTask(text));
+                self.drain_ready_exclusive().await;
+                return;
+            }
+            other => other,
+        };
         let cmd = match self
             .handles
             .try_handle_immediate(cmd, self.local_active_goal())
@@ -317,10 +346,29 @@ impl CommandScheduler {
     }
 
     async fn on_active_finished(&mut self, finished_agent: Agent) {
+        let leftover_steers = {
+            let queue = finished_agent.pending_steer_inputs();
+            let mut queue = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.drain(..).collect::<Vec<_>>()
+        };
         self.agent = Some(finished_agent);
         self.active = None;
         self.active_goal_run = false;
         self.active_goal_id = None;
+
+        if !leftover_steers.is_empty() {
+            let text = leftover_steers
+                .iter()
+                .map(AgentMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            // Leftover steers were meant for the turn that just ended; run
+            // them before any newer follow-ups already queued during it.
+            self.pending_exclusive
+                .push_front(UserCommand::SubmitTask(text));
+        }
 
         self.drain_ready_exclusive().await;
 
@@ -341,7 +389,7 @@ impl CommandScheduler {
 
     async fn dispatch_exclusive(&mut self, cmd: UserCommand) {
         match cmd {
-            UserCommand::SubmitTask(task) => {
+            UserCommand::SubmitTask(task) | UserCommand::SteerTask(task) => {
                 let answer_for = if task.contains('@') || task.contains("![") {
                     None
                 } else {
@@ -618,6 +666,17 @@ pub async fn handle_user_command(agent: &mut Agent, cmd: UserCommand, image_work
     handle_user_command_with_account(agent, cmd, image_work_dir, None, true).await;
 }
 
+/// There is no active turn on this direct path, so a steer is just the next
+/// user turn. Sending it through `try_handle_immediate` would leave it in the
+/// agent's steer inbox and return `Ok(())`, stranding the message until some
+/// later turn (or process exit).
+fn steer_as_turn_command(cmd: UserCommand) -> UserCommand {
+    match cmd {
+        UserCommand::SteerTask(text) => UserCommand::SubmitTask(text),
+        other => other,
+    }
+}
+
 async fn handle_user_command_with_account(
     agent: &mut Agent,
     cmd: UserCommand,
@@ -625,6 +684,7 @@ async fn handle_user_command_with_account(
     account_tx: Option<&UnboundedSender<AccountUpdate>>,
     begin_turn: bool,
 ) {
+    let cmd = steer_as_turn_command(cmd);
     let handles = SharedHostHandles::from_agent(agent);
     let cmd = match handles.try_handle_immediate(cmd, None).await {
         Ok(()) => return,
@@ -643,7 +703,7 @@ async fn handle_user_command_with_account(
         }
         UserCommand::ResumeGoal { goal_id } => resume_goal(agent, &goal_id).await,
         UserCommand::AcceptGoal { goal_id, text } => accept_goal(agent, &goal_id, &text).await,
-        UserCommand::SubmitTask(task) => {
+        UserCommand::SubmitTask(task) | UserCommand::SteerTask(task) => {
             let _ = run_user_turn(agent, &task, image_work_dir, begin_turn).await;
         }
         UserCommand::Compact => run_compact_command(agent).await,
@@ -2657,6 +2717,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steer_task_enters_the_active_turn_queue() {
+        install_test_config();
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (agent, _) = build_test_agent(MockClient::new(vec![]), Some(agent_tx));
+        let handles = super::SharedHostHandles::from_agent(&agent);
+
+        handles
+            .try_handle_immediate(UserCommand::SteerTask("change direction".to_string()), None)
+            .await
+            .expect("a steer is an immediate command");
+
+        let queue = agent.pending_steer_inputs();
+        let queue = queue.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text_content(), "change direction");
+    }
+
+    #[tokio::test]
+    async fn steer_task_runs_a_turn_on_the_direct_command_path() {
+        install_test_config();
+        let mock = MockClient::new(vec![(
+            vec![text_block("steered")],
+            Some(StopReason::EndTurn),
+        )]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+
+        handle_user_command(
+            &mut agent,
+            UserCommand::SteerTask("change direction".to_string()),
+            &work_dir,
+        )
+        .await;
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, AgentUpdate::TaskComplete(_))),
+            "the direct path must run the steer instead of stranding it: {updates:?}"
+        );
+        assert!(agent.pending_steer_inputs().lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn submit_clears_cancel_flag_on_new_task() {
         install_test_config();
         let mock = MockClient::new(vec![(vec![text_block("done")], Some(StopReason::EndTurn))]);
@@ -3711,6 +3816,353 @@ mod tests {
             "the reader has to be told the reply was cut: {updates:?}"
         );
     }
+    /// A completed edit publishes the next-prompt chips the composer shows.
+    /// The rules are pure; this pins the host wiring (turn end → update).
+    #[tokio::test]
+    async fn a_completed_edit_publishes_next_prompt_suggestions() {
+        install_test_config();
+        let mock = MockClient::new(vec![
+            (
+                vec![ContentBlock::ToolUse {
+                    id: "write-1".into(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({"path": "note.txt", "content": "hello"}),
+                }],
+                Some(StopReason::ToolUse),
+            ),
+            (vec![text_block("wrote it")], Some(StopReason::EndTurn)),
+        ]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a completed turn publishes prompt suggestions");
+        assert_eq!(
+            suggestions,
+            vec!["Run the tests".to_string(), "Review the diff".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_suggestion_is_not_published_twice() {
+        install_test_config();
+        let edit = |id: &str| {
+            (
+                vec![ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({"path": "note.txt", "content": "hello"}),
+                }],
+                Some(StopReason::ToolUse),
+            )
+        };
+        let mock = MockClient::new(vec![
+            edit("write-1"),
+            (vec![text_block("wrote it")], Some(StopReason::EndTurn)),
+            edit("write-2"),
+            (
+                vec![text_block("wrote it again")],
+                Some(StopReason::EndTurn),
+            ),
+        ]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+
+        let first =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            first,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let first_suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("the first turn publishes suggestions");
+        assert_eq!(
+            first_suggestions,
+            vec!["Run the tests".to_string(), "Review the diff".to_string()]
+        );
+
+        let second =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            second,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let second_suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("the second turn still publishes a list");
+        assert!(
+            second_suggestions.is_empty(),
+            "suggestions already shown must not repeat: {second_suggestions:?}"
+        );
+    }
+
+    /// A turn that only answered a question withdraws the previous list
+    /// instead of inventing a generic "continue".
+    #[tokio::test]
+    async fn a_question_only_turn_withdraws_prompt_suggestions() {
+        install_test_config();
+        let mock = MockClient::new(vec![(
+            vec![text_block("it parses the input")],
+            Some(StopReason::EndTurn),
+        )]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "what does it do?", &work_dir, true)
+                .await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        assert!(
+            updates.iter().any(
+                |update| matches!(update, AgentUpdate::PromptSuggestions { suggestions } if suggestions.is_empty())
+            ),
+            "a question-only turn must withdraw suggestions: {updates:?}"
+        );
+    }
+
+    /// A question-only turn with an open task gets the plan step instead of an
+    /// empty list, proving the host queries the session's own task store.
+    #[tokio::test]
+    async fn an_open_task_becomes_the_next_prompt() {
+        install_test_config();
+        let mock = MockClient::new(vec![(
+            vec![text_block("the answer")],
+            Some(StopReason::EndTurn),
+        )]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut agent, work_dir) = build_test_agent(mock, Some(agent_tx));
+        agent.tool_context.session_id = Some("suggest-plan".into());
+        agent
+            .tool_context
+            .task_manager
+            .create("wire the composer".into(), None, "suggest-plan".into())
+            .await
+            .expect("create task");
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "what is next?", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a completed turn publishes prompt suggestions");
+        assert_eq!(
+            suggestions,
+            vec!["Continue with “wire the composer”".to_string()]
+        );
+    }
+
+    /// Model mode asks the active provider for candidates from a compact brief.
+    #[tokio::test]
+    async fn model_mode_publishes_the_models_candidates() {
+        install_test_config();
+        let mock = MockClient::new(vec![
+            (vec![text_block("done")], Some(StopReason::EndTurn)),
+            (
+                vec![text_block("Add a test for the parser.")],
+                Some(StopReason::EndTurn),
+            ),
+        ]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = crate::test_support::default_test_config();
+        config.agent.prompt_suggestions_mode = tact::config::PromptSuggestionMode::Model;
+        let (mut agent, work_dir) = crate::test_support::build_test_agent_with_config(
+            mock,
+            Some(agent_tx),
+            PermissionMode::Auto,
+            &config,
+        );
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "what next?", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a model-mode turn publishes suggestions");
+        assert_eq!(suggestions, vec!["Add a test for the parser".to_string()]);
+    }
+
+    /// A session with no suggestion consumer skips the model call entirely.
+    #[tokio::test]
+    async fn model_mode_without_a_consumer_does_not_call_the_model() {
+        install_test_config();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_mock = calls.clone();
+        let mock = MockClient::with_responder(move |_request, _idx| {
+            calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((vec![text_block("done")], Some(StopReason::EndTurn), None))
+        });
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = crate::test_support::default_test_config();
+        config.agent.prompt_suggestions_mode = tact::config::PromptSuggestionMode::Model;
+        let (agent, work_dir) = crate::test_support::build_test_agent_with_config(
+            mock,
+            Some(agent_tx),
+            PermissionMode::Auto,
+            &config,
+        );
+        let mut agent = agent.with_prompt_suggestions_consumer(false);
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "what next?", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "no consumer means no extra suggestion call"
+        );
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a disabled session still publishes the withdrawal");
+        assert!(suggestions.is_empty());
+    }
+
+    /// An unparseable model reply withdraws instead of showing unrelated rules.
+    #[tokio::test]
+    async fn model_mode_withdraws_on_a_bad_reply() {
+        install_test_config();
+        let mock = MockClient::new(vec![
+            (
+                vec![ContentBlock::ToolUse {
+                    id: "write-1".into(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({"path": "note.txt", "content": "hello"}),
+                }],
+                Some(StopReason::ToolUse),
+            ),
+            (vec![text_block("wrote it")], Some(StopReason::EndTurn)),
+            (vec![text_block("[not json]")], Some(StopReason::EndTurn)),
+        ]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = crate::test_support::default_test_config();
+        config.agent.prompt_suggestions_mode = tact::config::PromptSuggestionMode::Model;
+        let (mut agent, work_dir) = crate::test_support::build_test_agent_with_config(
+            mock,
+            Some(agent_tx),
+            PermissionMode::Auto,
+            &config,
+        );
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a model-mode turn publishes the withdrawal");
+        assert!(suggestions.is_empty(), "{suggestions:?}");
+    }
+
+    /// The master switch wins over the mode: no rules, no model call.
+    #[tokio::test]
+    async fn disabled_suggestions_publish_an_empty_list() {
+        install_test_config();
+        let mock = MockClient::new(vec![
+            (
+                vec![ContentBlock::ToolUse {
+                    id: "write-1".into(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({"path": "note.txt", "content": "hello"}),
+                }],
+                Some(StopReason::ToolUse),
+            ),
+            (vec![text_block("wrote it")], Some(StopReason::EndTurn)),
+            (
+                vec![text_block("[\"A suggestion that must not appear\"]")],
+                Some(StopReason::EndTurn),
+            ),
+        ]);
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = crate::test_support::default_test_config();
+        config.agent.prompt_suggestions = false;
+        config.agent.prompt_suggestions_mode = tact::config::PromptSuggestionMode::Model;
+        let (mut agent, work_dir) = crate::test_support::build_test_agent_with_config(
+            mock,
+            Some(agent_tx),
+            PermissionMode::Auto,
+            &config,
+        );
+
+        let outcome =
+            crate::turn_runner::run_user_turn(&mut agent, "create note.txt", &work_dir, true).await;
+        assert!(matches!(
+            outcome,
+            crate::turn_runner::TurnOutcome::Completed(_)
+        ));
+
+        let updates: Vec<AgentUpdate> = std::iter::from_fn(|| agent_rx.try_recv().ok()).collect();
+        let suggestions = updates
+            .iter()
+            .find_map(|update| match update {
+                AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
+                _ => None,
+            })
+            .expect("a completed turn publishes suggestions");
+        assert!(suggestions.is_empty(), "{suggestions:?}");
+    }
+
     /// A permission-mode change must reach the gate of the turn that is already
     /// running, not wait for it to finish.
     ///

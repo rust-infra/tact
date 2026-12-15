@@ -590,6 +590,119 @@ fn a_long_tool_group_title_keeps_the_header_one_row(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
+fn tool_group_tool(id: u64, name: &str, arg: &str) -> ToolGroupItem {
+    ToolGroupItem::Tool(ToolRow {
+        id: RowId::new(id),
+        tool_id: Arc::from(format!("tool-{id}")),
+        name: Arc::from(name),
+        arg_summary: Arc::from(arg),
+        arg_full: None,
+        status: RowStatus::Success,
+        body: tact_desktop_core::ToolBody::None,
+        output: tact_desktop_core::ToolOutputView::default(),
+        meta: tact_desktop_core::ToolMetaView::default(),
+        subagent: None,
+        expanded: false,
+        keep_live: false,
+        destructive: false,
+        duration_ms: None,
+    })
+}
+
+fn demo_loop_id() -> tact_desktop_core::LoopId {
+    tact_desktop_core::fixtures::demo_transcript()
+        .iter()
+        .find_map(|row| match &row.body {
+            RowBody::ToolGroup(group) => Some(group.loop_id),
+            _ => None,
+        })
+        .expect("demo tool group")
+}
+
+#[test]
+fn an_mcp_server_counts_as_one_entry_in_a_tool_group_title() {
+    let loop_id = demo_loop_id();
+
+    let mixed = tact_desktop_core::ToolGroupRow {
+        loop_id,
+        items: Arc::from([
+            tool_group_tool(
+                1,
+                "mcp__auto-memory-rs__search_notes",
+                r#"{"query":"folded summary"}"#,
+            ),
+            tool_group_tool(2, "read_file", "src/main.rs"),
+            tool_group_tool(
+                3,
+                "mcp__auto-memory-rs__read_note",
+                r#"{"identifier":"release-notes"}"#,
+            ),
+            tool_group_tool(4, "mcp__figma__get_file", r#"{"node_id":"1:2"}"#),
+        ]),
+        summary: Arc::from("4 items"),
+        collapsed: true,
+        collapse_override: None,
+    };
+    let title = tool_group_title(&mixed, tact_catalog::CatalogLocale::En);
+    assert_eq!(
+        title, "4 tools · Loop 2 · MCP auto-memory-rs ×2 · read_file src/main.rs +1",
+        "same-server MCP calls share one entry; hidden calls are still counted"
+    );
+    for hidden in ["mcp__", "search_notes", "read_note", "get_file"] {
+        assert!(!title.contains(hidden), "{hidden} must not leak: {title}");
+    }
+
+    let all_mcp = tact_desktop_core::ToolGroupRow {
+        loop_id,
+        items: Arc::from([
+            tool_group_tool(5, "mcp__auto-memory-rs__search_notes", "{}"),
+            tool_group_tool(6, "mcp__auto-memory-rs__read_note", "{}"),
+            tool_group_tool(7, "mcp__auto-memory-rs__write_note", "{}"),
+        ]),
+        summary: Arc::from("3 items"),
+        collapsed: true,
+        collapse_override: None,
+    };
+    assert_eq!(
+        tool_group_title(&all_mcp, tact_catalog::CatalogLocale::En),
+        "3 tools · Loop 2 · MCP auto-memory-rs ×3",
+        "one server fits without a hidden-count suffix"
+    );
+}
+
+#[test]
+fn task_and_background_families_count_once_in_a_tool_group_title() {
+    let group = tact_desktop_core::ToolGroupRow {
+        loop_id: demo_loop_id(),
+        items: Arc::from([
+            tool_group_tool(8, "task_create", r#"{"subject":"ship it"}"#),
+            tool_group_tool(9, "background_run", "cargo test"),
+            tool_group_tool(10, "task_update", r#"{"task_id":1}"#),
+            tool_group_tool(11, "check_background", "bg-1"),
+            tool_group_tool(12, "wait_background", "bg-1"),
+        ]),
+        summary: Arc::from("5 items"),
+        collapsed: true,
+        collapse_override: None,
+    };
+    let title = tool_group_title(&group, tact_catalog::CatalogLocale::En);
+    assert_eq!(
+        title, "5 tools · Loop 2 · # Task ×2 · ⚙️ Background ×3",
+        "task and background calls each share one counted family entry"
+    );
+    for hidden in [
+        "task_create",
+        "task_update",
+        "background_run",
+        "check_background",
+        "wait_background",
+        "cargo test",
+        "bg-1",
+    ] {
+        assert!(!title.contains(hidden), "{hidden} must not leak: {title}");
+    }
+}
+
 #[gpui::test]
 fn a_user_message_footer_shows_the_time_and_copies_the_text(cx: &mut TestAppContext) {
     let (root, window, shutdown, data_dir) = probe_root(cx);

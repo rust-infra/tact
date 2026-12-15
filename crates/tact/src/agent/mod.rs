@@ -180,6 +180,12 @@ pub struct Agent {
     model_provider_info: Option<ProviderInfo>,
     stable_provider_enabled: bool,
     cached_tool_specs: Vec<ToolSpec>,
+    /// Next-prompt suggestions already published for this session, newest
+    /// first. Ephemeral: never persisted and never replayed on resume.
+    recent_prompt_suggestions: Vec<String>,
+    /// Whether the attached frontend consumes next-prompt suggestions. When
+    /// false, the host skips generating them (including the model call).
+    prompt_suggestions_consumer: bool,
 }
 
 impl Agent {
@@ -289,6 +295,8 @@ impl Agent {
             model_provider_info: None,
             stable_provider_enabled: false,
             cached_tool_specs: Vec::new(),
+            recent_prompt_suggestions: Vec::new(),
+            prompt_suggestions_consumer: true,
         };
         agent.rebuild_cached_tool_specs();
         agent
@@ -409,6 +417,52 @@ impl Agent {
     pub fn with_agent_settings(mut self, settings: AgentSettings) -> Self {
         self.agent_settings = settings;
         self
+    }
+
+    /// Whether this session should publish next-prompt suggestions.
+    ///
+    /// This is the master switch combined with the frontend consumer flag; the
+    /// mode (`prompt_suggestion_mode`) decides the cost, including the default
+    /// bounded model call per successful turn. A session with no consumer
+    /// (headless or an ACP client that did not advertise the capability) skips
+    /// generation entirely.
+    pub fn prompt_suggestions_enabled(&self) -> bool {
+        self.agent_settings.prompt_suggestions && self.prompt_suggestions_consumer
+    }
+
+    /// Mark whether the attached frontend consumes next-prompt suggestions.
+    ///
+    /// Headless observers and ACP clients that did not advertise
+    /// `session.promptSuggestions` set this false so the host does not spend a
+    /// model call producing a list nobody can show.
+    pub fn with_prompt_suggestions_consumer(mut self, enabled: bool) -> Self {
+        self.prompt_suggestions_consumer = enabled;
+        self
+    }
+
+    /// How this session should produce next-prompt suggestions.
+    pub fn prompt_suggestion_mode(&self) -> crate::config::PromptSuggestionMode {
+        self.agent_settings.prompt_suggestions_mode
+    }
+
+    /// Next-prompt suggestions already published for this session, newest
+    /// first.
+    pub fn recent_prompt_suggestions(&self) -> &[String] {
+        &self.recent_prompt_suggestions
+    }
+
+    /// Remember the suggestions just published so the next turn can skip
+    /// exact repeats. Keeps a bounded recent window; ephemeral and never
+    /// persisted.
+    pub fn remember_prompt_suggestions(&mut self, suggestions: Vec<String>) {
+        const MAX_RECENT_SUGGESTIONS: usize = 12;
+        for suggestion in suggestions.into_iter().rev() {
+            self.recent_prompt_suggestions
+                .retain(|existing| existing != &suggestion);
+            self.recent_prompt_suggestions.insert(0, suggestion);
+        }
+        self.recent_prompt_suggestions
+            .truncate(MAX_RECENT_SUGGESTIONS);
     }
 
     /// Cap the number of LLM turns the agent loop will run (subagent runaway
@@ -649,6 +703,15 @@ impl Agent {
     /// Shared background-subagent result queue for detached child tasks.
     pub fn pending_subagent_results(&self) -> Arc<Mutex<VecDeque<SubagentResult>>> {
         self.shared_services.pending_subagent_results.clone()
+    }
+
+    /// Messages explicitly delivered as steers for the currently running turn.
+    ///
+    /// The host pushes into this queue; the context policy drains it before the
+    /// next model request. A host that no longer has an active turn should turn
+    /// leftovers into a normal follow-up turn instead of dropping them.
+    pub fn pending_steer_inputs(&self) -> Arc<Mutex<VecDeque<AgentMessage>>> {
+        self.shared_services.pending_steer_inputs.clone()
     }
 
     #[cfg(test)]

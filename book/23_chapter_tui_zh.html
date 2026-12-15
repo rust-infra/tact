@@ -521,10 +521,18 @@ commands）。</p>
 <li><code>tact::config::init()</code> — 设置 + LLM provider（<a
 href="./21_chapter_config_zh.html">Ch 21</a>）。</li>
 <li>打开 SQLite session store，resolve
-<code>session_id</code>（<code>--session</code>、<code>--resume-last</code>
-或新 UUID）。<code>--resume-last</code> 与 <code>--list-sessions</code>
-按当前工作目录的 <code>root_dir</code> 过滤
-session，忽略其他项目行。<code>SessionLockGuard</code> 在争用前重试
+<code>session_id</code>：普通启动总是新 UUID；恢复由
+<code>tact-ui resume [SESSION_ID] [--last] [--headless PROMPT]</code>
+在进入 host 前由 <code>crates/tact-ui/src/resume.rs</code> 确定目标。
+显式 id 必须已存在，<code>--last</code> 取最近活跃会话（无历史时报错而不是新建），
+裸调用用 <code>tui::pick_session</code>
+（<code>crates/tui/src/session_picker.rs</code>）显示按标题/id 模糊筛选的终端选择器
+（↑↓ 选择、Enter 确认、Esc 取消）；<code>--headless PROMPT</code>
+在所选会话上跑一轮非交互任务。旧的 <code>--session</code> /
+<code>--resume-last</code> 顶层 flag 已移除。<code>--list-sessions</code>
+按当前工作目录的 <code>root_dir</code> 过滤 session，忽略其他项目行。
+选定后以 <code>SessionSelection::Resume(id)</code>
+进入 <code>run_interactive_selected</code>。<code>SessionLockGuard</code> 在争用前重试
 <code>try_lock_session</code>。这一步连同建行、抢锁、注册、touch 一起由
 <code>session_bootstrap::open_session</code>
 完成，两个前端共用（它返回<strong>已持有</strong>的锁，何时释放由调用方决定）。</li>
@@ -2239,7 +2247,15 @@ logical-to-physical 映射稳定。Phase 3 用单个 direct cell 替换 thinking
 见下面的活动区。</p>
 <p><strong>两级折叠单位。</strong> 相邻且已结束的 tool 调用合成一个
 <em>tool run</em>（<code>tool_group::runs</code>），摘要按工具名计数量：
-<code>3 tools · 📖 Read ×2 · $ Bash · 1.2s</code>。相邻的 <em>thinking 卡 +
+<code>3 tools · 📖 Read ×2 · $ Bash · 1.2s</code>。需要合并的工具家族按一个标签计数：
+MCP 同一个 server 的所有 tool 合并成
+<code>MCP &lt;server&gt;</code>（<code>4 tools · MCP auto-memory-rs ×3 · 📖 Read</code>），
+不再逐个列出 <code>Mcp__&lt;server&gt;__&lt;tool&gt;</code>；Task 的
+create/update/get/list 以及带任务 id 的标题统一成 <code># Task</code>，
+<code>background_run</code> / <code>check_background</code> /
+<code>wait_background</code> 统一成 <code>⚙️ Background</code>（如
+<code>5 tools · # Task ×2 · ⚙️ Background ×3</code>）。展开后每个成员仍显示自己的
+tool 名。相邻的 <em>thinking 卡 +
 tool 块</em>合成一个更大的 <em>活动区</em>
 （<code>activity_region::regions</code>），摘要同时计两半：
 <code>1 thought · 2 tools · 1 failed · Read ×2 · 0.9s</code>。</p>
@@ -2761,8 +2777,16 @@ href="./17_chapter_notify_zh.html">Ch 17</a>）。</p>
 <tbody>
 <tr>
 <td><code>crates/tact-ui/src/main.rs</code></td>
-<td>CLI 分发（<code>init</code>、<code>--list-sessions</code>、headless
+<td>CLI 分发（<code>init</code>、<code>--list-sessions</code>、<code>resume</code>、headless
 vs interactive）</td>
+</tr>
+<tr>
+<td><code>crates/tact-ui/src/resume.rs</code></td>
+<td><code>tact-ui resume</code> 解析目标（显式 id / <code>--last</code> / 选择器）</td>
+</tr>
+<tr>
+<td><code>crates/tui/src/session_picker.rs</code></td>
+<td>进入 TUI 前的会话选择器（标题/id 搜索、键盘导航、主题/语言）</td>
 </tr>
 <tr>
 <td><code>crates/tact-ui/src/interactive.rs</code></td>

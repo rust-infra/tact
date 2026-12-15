@@ -161,6 +161,40 @@ fn snapshot_refreshes_workspace_mentions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn follow_up_chips_fill_the_composer_without_submitting(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.composer.suggestions =
+                Arc::from([Arc::from("Review the diff"), Arc::from("Run the tests")]);
+            this.snapshot = Arc::new(snapshot);
+            this.sync_prompt_state(cx);
+            this.prompt
+                .update(cx, |prompt, cx| prompt.set_draft("", window, cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    let chip = window
+        .debug_bounds("composer-follow-up-0")
+        .expect("the first next-prompt chip is visible");
+    window.simulate_click(chip.center(), gpui::Modifiers::default());
+    window.update(|window, cx| {
+        assert_eq!(
+            root.read(cx).prompt.read(cx).draft(cx).as_ref(),
+            "Review the diff"
+        );
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        window.debug_bounds("composer-follow-up-0").is_none(),
+        "the chips hide once the draft is non-empty"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[gpui::test]
 fn effort_picker_opens_and_takes_a_choice(cx: &mut TestAppContext) {
     struct EffortHarness {
         root: Entity<DesktopRoot>,

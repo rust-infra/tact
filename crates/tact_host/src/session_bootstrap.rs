@@ -20,7 +20,6 @@ use std::sync::Arc;
 use tact::{
     Agent, AgentSystemPrompt,
     background::{BackgroundManager, SharedBackgroundManager},
-    config::CliArgs,
     consts::TactPath,
     goal::{GoalManager, SharedGoalManager},
     mcp::load_mcp_router_with_report_for,
@@ -126,6 +125,9 @@ pub struct SessionBuild {
     pub frontend: Frontend,
     pub notices: Notices,
     pub extra_mcp_servers: ExtraMcpServers,
+    /// Whether the frontend consumes next-prompt suggestions. When false, the
+    /// host skips generating them, including the model call.
+    pub prompt_suggestions: bool,
 }
 
 /// What a frontend can do with the events a session emits.
@@ -144,9 +146,11 @@ pub enum Frontend {
 
 /// Explicit session choice for a host launch.
 ///
-/// Process flags do not participate in this decision. In particular, a
-/// `--session` flag belongs to the current process invocation and must not pin
-/// every project opened later by a desktop process to that session id.
+/// Session selection is always explicit: `tact-ui resume` resolves a picker,
+/// `--last`, or an id before opening a host, the desktop resolves a session
+/// rail entry, and ACP resolves a protocol request. No process flag overrides
+/// this value, and a host never re-reads the CLI to decide which session to
+/// continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSelection {
     New,
@@ -156,34 +160,28 @@ pub enum SessionSelection {
 
 /// Resolve (or start) this run's session, and take its lock.
 ///
-/// Both frontends do this as their first act, and the steps are not separable:
-/// the row has to exist before the lock can name it, the lock has to be held
-/// before anything writes, and the touch is what makes `--resume-last` find
-/// this session next time. Returns the id and the *held* lock; releasing it is
-/// the caller's, because when a run is over is the one thing the two frontends
-/// disagree about.
+/// Every frontend passes an explicit selection: plain headless and a fresh TUI
+/// use [`SessionSelection::New`], `tact-ui resume --headless` passes
+/// [`SessionSelection::Resume`], the desktop resolves a session rail entry,
+/// and ACP resolves a protocol request. No process flag overrides this value,
+/// and a host never re-reads the CLI to decide which session to continue. The
+/// steps are not separable: the row has to exist before the lock can name it,
+/// the lock has to be held before anything writes, and the touch is what makes
+/// a `ResumeLast` selection find the run next time. Returns the id and the
+/// *held* lock; releasing it is the caller's, because when a run is over is
+/// the one thing the two frontends disagree about.
 pub async fn open_session(
-    args: &CliArgs,
+    selection: SessionSelection,
     tact_path: &TactPath,
     session_store: &DynSessionStore,
     lock_registry: &SessionLockRegistry,
 ) -> anyhow::Result<(String, Arc<SessionLockGuard>)> {
-    let selection = if let Some(id) = &args.session {
-        SessionSelection::Resume(id.clone())
-    } else if args.resume_last {
-        SessionSelection::ResumeLast
-    } else {
-        SessionSelection::New
-    };
-    open_session_selected(selection, args, tact_path, session_store, lock_registry).await
+    open_session_selected(selection, tact_path, session_store, lock_registry).await
 }
 
-/// Resolve a session from an explicit selection rather than re-reading process
-/// flags. `args` is retained for the shared launch contract but must not
-/// override `selection`.
+/// Resolve a session from an explicit selection and take its lock.
 pub async fn open_session_selected(
     selection: SessionSelection,
-    _args: &CliArgs,
     tact_path: &TactPath,
     session_store: &DynSessionStore,
     lock_registry: &SessionLockRegistry,
@@ -224,7 +222,9 @@ pub async fn open_session_selected(
     Ok((session_id, session_lock))
 }
 
-fn validate_session_id(value: &str) -> anyhow::Result<String> {
+/// Validate a user-supplied session id before it reaches the database or a
+/// provider header.
+pub fn validate_session_id(value: &str) -> anyhow::Result<String> {
     tact_llm::SessionId::new(value)
         .map(|id| id.as_str().to_string())
         .map_err(|error| anyhow::anyhow!("invalid session id: {error}"))
@@ -275,6 +275,7 @@ pub async fn bootstrap_session(
         frontend,
         notices,
         extra_mcp_servers,
+        prompt_suggestions,
     } = build;
     let client = get_llm_client().await?;
     let mode = permission_mode_from_config();
@@ -392,7 +393,8 @@ pub async fn bootstrap_session(
     )
     .with_stable_provider()
     .with_session(session_id, session_store)
-    .with_provider_kind(provider_kind);
+    .with_provider_kind(provider_kind)
+    .with_prompt_suggestions_consumer(prompt_suggestions);
     agent = match frontend {
         Frontend::Interactive(wiring) => agent.with_ui_channel(wiring.tx),
         // Observation only: the agent keeps its empty responder, so every
@@ -518,15 +520,13 @@ mod tests {
 #[cfg(test)]
 mod session_open_tests {
     use super::*;
-    use clap::Parser;
 
-    /// `--resume-last` had no test coverage before `open_session` existed: no
-    /// test in the workspace built a `CliArgs`, so nothing pinned which session
-    /// a run continues. It is the only decision in here, and getting it wrong
-    /// is silent — a fresh id looks exactly like a resumed one from the outside
-    /// until the user notices their history is gone.
+    /// `open_session` resolves the selection it was given and leaves a row
+    /// behind. A wrong choice here is silent — a fresh id looks exactly like
+    /// a resumed one from the outside until the user notices their history is
+    /// gone.
     #[tokio::test]
-    async fn open_session_resolves_the_id_the_args_ask_for() {
+    async fn open_session_resolves_the_explicit_selection() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let tact_path = TactPath::new(tmp.path());
         let store = tact::store::open_sqlite_session_store(&tact_path.session_db_path())
@@ -536,45 +536,42 @@ mod session_open_tests {
         let root_dir = tact_path.workdir().display().to_string();
 
         // A named id is taken as given.
-        let args = cli_args(&["--session", "fixed"]);
-        let (id, lock) = open_session(&args, &tact_path, &store, &registry)
-            .await
-            .expect("open");
+        let (id, lock) = open_session(
+            SessionSelection::Resume("fixed".into()),
+            &tact_path,
+            &store,
+            &registry,
+        )
+        .await
+        .expect("open");
         assert_eq!(id, "fixed");
         lock.release().await.expect("release");
 
-        for (label, extra) in [
-            ("with nothing to resume", &[][..]),
-            ("resuming with no history", &["--resume-last"][..]),
-        ] {
-            // Nothing to continue from — either explicitly asked or by default:
-            // a fresh id, and a real row behind it.
-            let args = cli_args(extra);
-            let (fresh, lock) = open_session(&args, &tact_path, &store, &registry)
-                .await
-                .expect("open");
-            assert!(
-                uuid::Uuid::parse_str(&fresh).is_ok(),
-                "{label}: expected a new id, got {fresh}"
-            );
-            let listed = store
-                .list_sessions(Some(&root_dir))
-                .await
-                .expect("list sessions");
-            assert!(
-                listed.iter().any(|s| s.id == fresh),
-                "{label}: open_session must leave a row behind, got {listed:?}"
-            );
-            lock.release().await.expect("release");
+        // A new selection mints a fresh id and leaves a real row behind.
+        let (fresh, lock) = open_session(SessionSelection::New, &tact_path, &store, &registry)
+            .await
+            .expect("open");
+        assert!(
+            uuid::Uuid::parse_str(&fresh).is_ok(),
+            "expected a new id, got {fresh}"
+        );
+        let listed = store
+            .list_sessions(Some(&root_dir))
+            .await
+            .expect("list sessions");
+        assert!(
+            listed.iter().any(|s| s.id == fresh),
+            "open_session must leave a row behind, got {listed:?}"
+        );
+        lock.release().await.expect("release");
 
-            // ...and now there is history to resume from.
-            let args = cli_args(&["--resume-last"]);
-            let (resumed, lock) = open_session(&args, &tact_path, &store, &registry)
+        // ...and now ResumeLast finds that touched session.
+        let (resumed, lock) =
+            open_session(SessionSelection::ResumeLast, &tact_path, &store, &registry)
                 .await
                 .expect("open");
-            assert_eq!(resumed, fresh, "{label}: --resume-last must find it");
-            lock.release().await.expect("release");
-        }
+        assert_eq!(resumed, fresh, "ResumeLast must find the touched session");
+        lock.release().await.expect("release");
     }
 
     #[tokio::test]
@@ -585,8 +582,14 @@ mod session_open_tests {
             .await
             .expect("session store");
         let registry = SessionLockRegistry::new();
-        let args = cli_args(&["--session", "bad\nsession"]);
-        let Err(error) = open_session(&args, &tact_path, &store, &registry).await else {
+        let Err(error) = open_session(
+            SessionSelection::Resume("bad\nsession".into()),
+            &tact_path,
+            &store,
+            &registry,
+        )
+        .await
+        else {
             panic!("unsafe session id must fail");
         };
         assert!(error.to_string().contains("invalid session id"));
@@ -612,27 +615,11 @@ mod session_open_tests {
             .await
             .expect("archive latest");
 
-        let args = cli_args(&["--resume-last"]);
-        let (id, lock) = open_session_selected(
-            SessionSelection::ResumeLast,
-            &args,
-            &tact_path,
-            &store,
-            &registry,
-        )
-        .await
-        .expect("resume last");
+        let (id, lock) =
+            open_session_selected(SessionSelection::ResumeLast, &tact_path, &store, &registry)
+                .await
+                .expect("resume last");
         assert_eq!(id, "active-older");
         lock.release().await.expect("release");
-    }
-
-    /// Top-level flags precede the subcommand: they are declared on `CliArgs`
-    /// and not marked `global`. Pinned in `crates/tact` too; repeated here
-    /// because this is the argv the test above constructs.
-    fn cli_args(extra: &[&str]) -> CliArgs {
-        let mut argv = vec!["tact-ui"];
-        argv.extend_from_slice(extra);
-        argv.extend_from_slice(&["headless", "prompt"]);
-        CliArgs::parse_from(argv)
     }
 }
