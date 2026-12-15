@@ -3996,7 +3996,7 @@ mod tests {
         let mock = MockClient::new(vec![
             (vec![text_block("done")], Some(StopReason::EndTurn)),
             (
-                vec![text_block("[\"Add a test for the parser\"]")],
+                vec![text_block("Add a test for the parser.")],
                 Some(StopReason::EndTurn),
             ),
         ]);
@@ -4071,10 +4071,9 @@ mod tests {
         assert!(suggestions.is_empty());
     }
 
-    /// An unparseable model reply falls back to the rules instead of hiding
-    /// the edit's next steps.
+    /// An unparseable model reply withdraws instead of showing unrelated rules.
     #[tokio::test]
-    async fn model_mode_falls_back_to_rules_on_a_bad_reply() {
+    async fn model_mode_withdraws_on_a_bad_reply() {
         install_test_config();
         let mock = MockClient::new(vec![
             (
@@ -4086,7 +4085,7 @@ mod tests {
                 Some(StopReason::ToolUse),
             ),
             (vec![text_block("wrote it")], Some(StopReason::EndTurn)),
-            (vec![text_block("not json")], Some(StopReason::EndTurn)),
+            (vec![text_block("[not json]")], Some(StopReason::EndTurn)),
         ]);
         let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut config = crate::test_support::default_test_config();
@@ -4112,11 +4111,8 @@ mod tests {
                 AgentUpdate::PromptSuggestions { suggestions } => Some(suggestions.clone()),
                 _ => None,
             })
-            .expect("a model-mode turn publishes suggestions");
-        assert_eq!(
-            suggestions,
-            vec!["Run the tests".to_string(), "Review the diff".to_string()]
-        );
+            .expect("a model-mode turn publishes the withdrawal");
+        assert!(suggestions.is_empty(), "{suggestions:?}");
     }
 
     /// The master switch wins over the mode: no rules, no model call.

@@ -240,13 +240,13 @@ with `Tab`, and `[agent].prompt_suggestions = false` turns the hint off for
 both. The default `[agent].prompt_suggestions_mode = "model"` asks the same
 provider/model to predict the user's likely next message from a bounded,
 tool-content-free excerpt of recent conversation history, adding one bounded
-call per successful turn; the reply is filtered to at most one concise,
-user-voiced suggestion. A timeout, error, or unparseable reply falls back to
-the pure rules (`tact::suggest`), and a valid empty array withdraws the list.
-`"rules"` skips the extra call but fires only on an actionable artifact (a
-successful edit, a failed command, an open task, or the active Goal's next
-unmet criterion), so a question-only turn publishes an empty list rather than
-a generic "continue".
+call per successful turn; the reply is normalized and filtered to at most one
+concise, user-voiced suggestion. A timeout, error, unparseable reply, or an
+explicit NONE withdraws the list; the pure rules (`tact::suggest`) are used
+only when `prompt_suggestions_mode = "rules"`, which skips the extra call but
+fires only on an actionable artifact (a successful edit, a failed command, an
+open task, or the active Goal's next unmet criterion), so a question-only turn
+publishes an empty list rather than a generic "continue".
 
 Two surfaces are withheld from clients that cannot render them, since a client
 is free to show an unknown update as an error row rather than ignore it. T3

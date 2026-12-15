@@ -375,6 +375,7 @@
 </div>
 <div class="toc-group">
 <ol class="toc-list">
+<li class="toc-l2"><a href="#2026-12-15--%E4%B8%8B%E4%B8%80%E5%8F%A5%E5%BB%BA%E8%AE%AE%E6%A8%A1%E5%9E%8B%E5%A4%B1%E8%B4%A5%E4%B8%8D%E5%86%8D%E5%9B%9E%E9%80%80%E6%A8%A1%E6%9D%BF%E8%A7%84%E5%88%99" title="2026-12-15 — 下一句建议：模型失败不再回退模板规则"><span class="toc-label">2026-12-15 — 下一句建议：模型失败不再回退模板规则</span></a></li>
 <li class="toc-l2"><a href="#2026-12-13--acp-%E5%85%A8%E9%83%A8%E4%BB%BB%E5%8A%A1%E5%AE%8C%E6%88%90%E5%90%8E%E8%AE%A1%E5%88%92%E5%8D%A1%E7%89%87%E4%BB%8D%E5%81%9C%E7%95%99%E5%9C%A8-3-3" title="2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3"><span class="toc-label">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</span></a></li>
 <li class="toc-l2"><a href="#2026-11-27--windows-%E4%B8%8A%E6%97%A0%E6%B3%95%E8%AF%BB%E5%8F%96%E8%BF%9B%E7%A8%8B%E8%BA%AB%E4%BB%BD" title="2026-11-27 — Windows 上无法读取进程身份"><span class="toc-label">2026-11-27 — Windows 上无法读取进程身份</span></a></li>
 <li class="toc-l2"><a href="#2026-11-21--tui-%E5%9B%BA%E5%AE%9A%E5%9C%A8%E6%97%A5%E5%BF%97%E9%A1%B6%E9%83%A8%E7%9A%84%E7%94%A8%E6%88%B7-prompt" title="2026-11-21 — TUI：把当前回合的 prompt 固定在日志顶部"><span class="toc-label">2026-11-21 — TUI：把当前回合的 prompt 固定在日志顶部</span></a></li>
@@ -853,6 +854,27 @@ bugfix日志</strong>，记录有用户可见或 API
 <a href="../ARCHITECTURE.md"><code>ARCHITECTURE.md</code></a> 和对应章节，
 更早的设计与实施记录保存在 Git 历史中。正文中出现的旧 spec / plan
 文件名只用于标识当时的修订，文件本身已删除。</p>
+<h2 id="2026-12-15--下一句建议模型失败不再回退模板规则">2026-12-15 — 下一句建议：模型失败不再回退模板规则</h2>
+<p><strong>现象：</strong> 默认 <code>prompt_suggestions_mode = "model"</code> 下，文档编辑回合后
+输入框上方出现两条模板建议「运行相关测试 · 查看这次改动的 diff (Tab)」；它们既不是模型对用户
+下一句的预测，也在纯文档改动时建议跑测试。</p>
+<p><strong>根因：</strong> 模型回复过不了过滤/解析（常见是句末句号、外层引号、fenced 代码块或
+<code>建议：</code> 前缀），<code>model_suggestions</code> 返回 <code>None</code> 后宿主回退到
+<code>tact::suggest::suggest</code>；规则引擎见到成功的 <code>write_file</code> /
+<code>edit_file</code> 就固定产出 RunTests + ReviewDiff 两条，且 <code>max_tokens = 128</code>
+对推理模型偏紧。</p>
+<p><strong>决策：</strong> <code>parse_model_suggestions</code> 先归一化常见模型包装
+（围栏块、外层引号/反引号、<code>suggestion:</code> / <code>建议：</code> 前缀、句末
+<code>.</code> / <code>。</code>）再过滤；模型请求 <code>max_tokens</code> 提到 512。
+模型模式的请求失败、超时或不可解析统一发布空列表撤回，只有显式 <code>rules</code> 模式
+才运行规则引擎。</p>
+<p><strong>验证：</strong> <code>cargo test -p tact suggest</code>、
+<code>cargo test -p tact_host model_mode</code>；<code>python3 scripts/book-check.py book</code>。</p>
+<p><strong>代码位置：</strong><code>crates/tact/src/suggest.rs</code>（
+<code>normalize_model_reply</code>、<code>parse_model_suggestions</code>）、
+<code>crates/tact_host/src/turn_runner.rs</code>（<code>model_suggestions</code>、
+<code>run_user_turn</code>）、<code>crates/tact_host/src/driver.rs</code>（
+<code>model_mode_withdraws_on_a_bad_reply</code>）。</p>
 <h2 id="2026-12-13--acp-全部任务完成后计划卡片仍停留在-3-3">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</h2>
 <p><strong>现象：</strong> T3 的待办面板在任务被逐个完成（而不是被删除）之后，
 仍停在最后一份清单上，显示类似「Tasks 3/3」；进入下一轮也不会消失。</p>

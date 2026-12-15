@@ -12,9 +12,10 @@ pub enum PromptSuggestionMode {
     /// Local rules only; no extra model call. Cheap, but silent unless the
     /// turn left an actionable artifact.
     Rules,
-    /// Ask the model with a compact post-turn brief; fall back to the rules on
-    /// error, timeout, or an unparseable reply. The default: one bounded extra
-    /// call per successful turn, so every turn can suggest something.
+    /// Ask the model with a compact post-turn brief; withdraw the list on
+    /// error, timeout, or an unparseable reply instead of showing rule
+    /// templates. The default: one bounded extra call per successful turn, so
+    /// every turn can suggest something.
     #[default]
     Model,
     /// Never publish suggestions.
@@ -228,9 +229,9 @@ pub struct AgentTomlConfig {
     /// How suggestions are produced (default: `model`).
     ///
     /// `model` asks the active provider with a compact brief (one bounded
-    /// extra call per successful turn) and falls back to the rules on
-    /// error/timeout. `rules` is local and free. `off` is equivalent to
-    /// `prompt_suggestions = false`.
+    /// extra call per successful turn) and withdraws the list on
+    /// error/timeout/unparseable reply. `rules` is local and free. `off` is
+    /// equivalent to `prompt_suggestions = false`.
     pub prompt_suggestions_mode: Option<PromptSuggestionMode>,
 
     /// How many ordinary LLM-call request bodies `token_usages` keeps per

@@ -240,13 +240,13 @@ mode = "default"
 # "model" asks the same provider/model to predict the user's likely next
 # message from a bounded, tool-content-free excerpt of recent conversation
 # history after each successful turn: one bounded extra call (capped output,
-# 8s timeout). The reply is filtered to at most one concise user-voiced
-# suggestion. A failed or unparseable reply falls back to the rules; a valid
-# empty array withdraws the list. The call is not part of the session
-# transcript and its tokens are not counted in session usage.
+# 8s timeout). The reply is normalized and filtered to at most one concise
+# user-voiced suggestion. A failed or unparseable reply withdraws the list;
+# NONE also withdraws it. The call is not part of the session transcript and
+# its tokens are not counted in session usage.
 # "rules" is local, instant, and free, but only fires on an actionable
 # artifact (an edit, a failure, an open task, or the active Goal's next
-# criterion).
+# criterion). It is the only mode that uses the rule engine.
 # "off" is equivalent to prompt_suggestions = false.
 # prompt_suggestions_mode = "model"
 

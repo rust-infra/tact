@@ -857,9 +857,9 @@ OpenAI-compatible 代理入口同时提供能读图与不能读图的 id"这种�
 <td><code>prompt_suggestions_mode</code></td>
 <td><code>&quot;model&quot;</code></td>
 <td>—（默认 <code>model</code>：有消费者时每轮成功回合基于最近对话多一次模型调用，
-预测一句简洁的下一句用户输入（本地过滤后最多保留一条），
-超时/失败/解析失败回退规则；<code>rules</code> 本地规则且只在有可操作产物时出声；
-<code>off</code> 等同关闭）</td>
+预测一句简洁的下一句用户输入（本地归一化与过滤后最多保留一条），
+超时/失败/解析失败或明确 <code>NONE</code> 则撤回列表（不回退规则）；
+<code>rules</code> 本地规则且只在有可操作产物时出声；<code>off</code> 等同关闭）</td>
 </tr>
 <tr>
 <td><code>auto_memory_directory</code></td>

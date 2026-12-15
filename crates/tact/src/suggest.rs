@@ -399,46 +399,166 @@ fn tool_status_label(status: ToolResultStatus) -> &'static str {
     }
 }
 
-/// Parse the model's JSON array.
+/// Parse the model's reply into candidates.
 ///
-/// `None` means the reply was unusable and the caller should fall back to the
-/// rules; `Some(vec![])` is a valid "nothing is clearly useful" answer and must
-/// withdraw the previous list rather than resurrect it. At most
-/// [`MAX_MODEL_SUGGESTIONS`] candidate is kept; the model is asked for the
-/// single most likely next user prompt.
+/// A plain reply is the expected shape ("Reply with ONLY the suggestion"), but
+/// a JSON array is still accepted for compatibility with older prompts and
+/// tests. `None` means the reply was unusable; the caller withdraws the
+/// suggestion list rather than showing unrelated rules. `Some(vec![])` is a
+/// valid "nothing is clearly useful" answer and must withdraw the previous
+/// list rather than resurrect it. At most [`MAX_MODEL_SUGGESTIONS`] candidate
+/// is kept.
 pub fn parse_model_suggestions(text: &str) -> Option<Vec<Suggestion>> {
+    if let Some(values) = json_candidate_array(text) {
+        let mut out = Vec::new();
+        for value in values {
+            let Some(value) = clean_model_suggestion(&value) else {
+                continue;
+            };
+            out.push(Suggestion {
+                text: value,
+                kind: SuggestionKind::Custom,
+            });
+        }
+        dedupe(&mut out, &[]);
+        out.truncate(MAX_MODEL_SUGGESTIONS);
+        return Some(out);
+    }
+    if looks_like_json_array(text) {
+        return None;
+    }
+
+    let normalized = normalize_model_reply(text);
+    if normalized.is_empty() || is_silence_reply(&normalized) {
+        return Some(Vec::new());
+    }
+    let value = clean_model_suggestion(&normalized)?;
+    Some(vec![Suggestion {
+        text: value,
+        kind: SuggestionKind::Custom,
+    }])
+}
+
+fn json_candidate_array(text: &str) -> Option<Vec<String>> {
     let start = text.find('[')?;
     let end = text.rfind(']')?;
     if end < start {
         return None;
     }
-    let values: Vec<String> = serde_json::from_str(&text[start..=end]).ok()?;
-    let mut out = Vec::new();
-    for value in values {
-        let Some(value) = clean_model_suggestion(&value) else {
+    serde_json::from_str(&text[start..=end]).ok()
+}
+
+fn looks_like_json_array(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with('[') && trimmed.ends_with(']')
+}
+
+fn is_silence_reply(text: &str) -> bool {
+    let trimmed = text
+        .trim()
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '`'));
+    let lower = trimmed.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "none" | "no suggestion" | "stay silent" | "silence" | "无" | "没有建议"
+    )
+}
+
+/// Normalize formatting the model commonly adds despite the "reply with ONLY
+/// the suggestion" instruction: a fenced code block, outer quotes/backticks,
+/// a `Suggestion:` / `建议：` label, or a trailing sentence period. Rejecting
+/// these instead would silently discard an otherwise good prediction.
+fn normalize_model_reply(value: &str) -> String {
+    let mut text = value.trim().to_string();
+    if let Some(rest) = text.strip_prefix("```")
+        && let Some((_, body)) = rest.split_once('\n')
+        && let Some(body) = body.trim_end().strip_suffix("```")
+    {
+        text = body.trim().to_string();
+    }
+    loop {
+        let before = text.clone();
+        text = strip_outer_wrapping(&text);
+        text = strip_meta_prefix(&text).to_string();
+        text = text.trim_end_matches(['.', '。']).trim().to_string();
+        if text == before {
+            break;
+        }
+    }
+    text
+}
+
+fn strip_outer_wrapping(value: &str) -> String {
+    let mut text = value.trim();
+    loop {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            break;
+        };
+        let Some(last) = chars.next_back() else {
+            break;
+        };
+        let wrapped = matches!(
+            (first, last),
+            ('"', '"')
+                | ('\'', '\'')
+                | ('`', '`')
+                | ('“', '”')
+                | ('‘', '’')
+                | ('「', '」')
+                | ('『', '』')
+        );
+        if !wrapped {
+            break;
+        }
+        let start = first.len_utf8();
+        let end = text.len() - last.len_utf8();
+        if start > end {
+            break;
+        }
+        text = text[start..end].trim();
+    }
+    text.to_string()
+}
+
+fn strip_meta_prefix(value: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "suggestion:",
+        "suggestion：",
+        "next prompt:",
+        "next prompt：",
+        "建议:",
+        "建议：",
+        "下一句:",
+        "下一句：",
+    ];
+    let trimmed = value.trim();
+    for prefix in PREFIXES {
+        let Some(head) = trimmed.get(..prefix.len()) else {
             continue;
         };
-        out.push(Suggestion {
-            text: value,
-            kind: SuggestionKind::Custom,
-        });
+        if head.eq_ignore_ascii_case(prefix) {
+            return trimmed[prefix.len()..].trim();
+        }
     }
-    dedupe(&mut out, &[]);
-    out.truncate(MAX_MODEL_SUGGESTIONS);
-    Some(out)
+    trimmed
 }
 
 /// Keep only concise, user-voiced, single-line predictions.
 ///
 /// The model is allowed to stay silent. Questions, evaluative replies,
-/// assistant-voice phrasing, markdown, meta labels, and sentence-like outputs
-/// are rejected so the composer only shows text the user could plausibly type
-/// verbatim.
+/// assistant-voice phrasing, markdown, wrapped meta labels, and sentence-like
+/// outputs are rejected so the composer only shows text the user could
+/// plausibly type verbatim.
 fn clean_model_suggestion(value: &str) -> Option<String> {
-    if value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\t')) {
+    let normalized = normalize_model_reply(value);
+    if normalized
+        .chars()
+        .any(|ch| matches!(ch, '\n' | '\r' | '\t'))
+    {
         return None;
     }
-    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty()
         || text.chars().count() > MAX_MODEL_SUGGESTION_CHARS
         || is_unsafe_suggestion(&text)
@@ -446,8 +566,6 @@ fn clean_model_suggestion(value: &str) -> Option<String> {
         return None;
     }
     if text.chars().any(|ch| matches!(ch, '?' | '!' | '？' | '！'))
-        || text.ends_with('.')
-        || text.ends_with('。')
         || text.chars().any(|ch| matches!(ch, '`' | '*'))
         || text.starts_with("- ")
         || text.starts_with("* ")
@@ -462,45 +580,36 @@ fn clean_model_suggestion(value: &str) -> Option<String> {
     if matches!(
         lower.as_str(),
         "done" | "no suggestion" | "stay silent" | "silence" | "none" | "n/a" | "无" | "没有建议"
-    ) || lower.starts_with("suggestion:")
-        || lower.starts_with("suggestion：")
-        || lower.starts_with("next prompt:")
-        || lower.starts_with("next prompt：")
-        || lower.starts_with("建议:")
-        || lower.starts_with("建议：")
-        || lower.starts_with("下一句:")
-        || lower.starts_with("下一句：")
-        || starts_with_any(
-            &lower,
-            &[
-                "looks good",
-                "thanks",
-                "thank you",
-                "sounds good",
-                "lgtm",
-                "好的",
-                "谢谢",
-                "太棒",
-            ],
-        )
-        || starts_with_any(
-            &lower,
-            &[
-                "let me",
-                "i'll",
-                "i will",
-                "i've",
-                "i can",
-                "i'm going to",
-                "here's",
-                "here is",
-                "让我",
-                "我来",
-                "我会",
-                "这是",
-            ],
-        )
-    {
+    ) || starts_with_any(
+        &lower,
+        &[
+            "looks good",
+            "thanks",
+            "thank you",
+            "sounds good",
+            "lgtm",
+            "好的",
+            "谢谢",
+            "太棒",
+        ],
+    ) || starts_with_any(
+        &lower,
+        &[
+            "let me",
+            "i'll",
+            "i will",
+            "i would",
+            "i've",
+            "i can",
+            "i'm going to",
+            "here's",
+            "here is",
+            "让我",
+            "我来",
+            "我会",
+            "这是",
+        ],
+    ) {
         return None;
     }
 
@@ -961,17 +1070,13 @@ mod tests {
     fn model_suggestions_reject_low_quality_outputs() {
         for candidate in [
             "What about tests?",
-            "Run tests.",
             "Run tests!",
             "Let me run the tests",
             "I'll add a test",
             "Here's the next step",
             "Looks good",
             "Thanks",
-            "Suggestion: run tests",
-            "\"run the tests\"",
             "(stay silent)",
-            "`cargo test`",
             "- run the tests",
             "run\ntests",
             "run the tests and then explain every detail about this project now please",
@@ -981,6 +1086,52 @@ mod tests {
                 parse_model_suggestions(&reply),
                 Some(Vec::new()),
                 "expected {candidate:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn model_suggestions_normalize_common_model_formatting() {
+        for (reply, expected) in [
+            ("Run tests.", "Run tests"),
+            ("\"run the tests\"", "run the tests"),
+            ("`cargo test`", "cargo test"),
+            ("Suggestion: run tests", "run tests"),
+            ("建议：提交并推送这些改动。", "提交并推送这些改动"),
+            ("\"提交并推送这些改动\"", "提交并推送这些改动"),
+            ("```\n提交并推送这些改动\n```", "提交并推送这些改动"),
+        ] {
+            let suggestions = parse_model_suggestions(reply)
+                .unwrap_or_else(|| panic!("{reply:?} should be parseable"));
+            assert_eq!(
+                suggestions
+                    .iter()
+                    .map(|suggestion| suggestion.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "reply {reply:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_suggestions_accept_a_plain_text_reply() {
+        let suggestions = parse_model_suggestions("帮我写出访问刷新顺序和容量淘汰的具体代码")
+            .expect("a plain suggestion is parseable");
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(
+            suggestions[0].text,
+            "帮我写出访问刷新顺序和容量淘汰的具体代码"
+        );
+    }
+
+    #[test]
+    fn model_suggestions_treat_none_as_silence() {
+        for reply in ["NONE", "NONE.", "\"NONE\"", "   "] {
+            assert_eq!(
+                parse_model_suggestions(reply),
+                Some(Vec::new()),
+                "reply {reply:?}"
             );
         }
     }
