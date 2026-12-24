@@ -9,6 +9,7 @@ pub(crate) mod pending;
 pub(crate) mod popups;
 pub(crate) mod scroll;
 pub(crate) mod session;
+pub(crate) mod suggestions;
 pub(crate) mod surface;
 pub(crate) mod trajectory;
 pub(crate) mod visibility;

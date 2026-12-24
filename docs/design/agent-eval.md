@@ -373,9 +373,9 @@ each turn its own budget would make a conversation's cost grow with its length
 in a way the case file does not say.
 
 Both runners implement it the way their process model allows. The CLI runner
-spawns `tact-ui headless` once per turn, passes `--session` for every turn after
-the first, and sums the per-process turn counters, because each process restarts
-its own. The host runner loops `agent_loop_detailed` on one agent, so the
+spawns `tact-ui headless` for the first turn and
+`tact-ui resume <id> --headless <prompt>` for every turn after, then sums the
+per-process turn counters, because each process restarts its own. The host runner loops `agent_loop_detailed` on one agent, so the
 context is literally the same object; one observer pump serves the whole case
 because the channel belongs to the agent, not to a turn.
 

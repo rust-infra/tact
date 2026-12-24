@@ -23,10 +23,10 @@ pub use cli::{
 pub use instruction_sources::{InstructionSource, InstructionSources};
 pub use types::{
     AgentSettings, AgentTomlConfig, GoalSettings, GoalTomlConfig, LlmSettings, LlmTomlConfig,
-    McpSettings, McpTomlConfig, ModelProfileToml, PermissionTomlConfig, ResolvedConfig,
-    SubagentSettings, SubagentTomlConfig, TactTomlConfig, ToolSettings, ToolsTomlConfig,
-    UiSettings, UiTomlConfig, VisionImageSettings, VisionImageTomlConfig, VoiceProvider,
-    VoiceSettings, VoiceTomlConfig,
+    McpSettings, McpTomlConfig, ModelProfileToml, PermissionTomlConfig, PromptSuggestionMode,
+    ResolvedConfig, SubagentSettings, SubagentTomlConfig, TactTomlConfig, ToolSettings,
+    ToolsTomlConfig, UiSettings, UiTomlConfig, VisionImageSettings, VisionImageTomlConfig,
+    VoiceProvider, VoiceSettings, VoiceTomlConfig,
 };
 
 use crate::utils::RwLockExt;
@@ -594,6 +594,8 @@ pub(crate) mod test_support {
                 max_token_usage_bodies: crate::store::session_store::MAX_TOKEN_USAGE_BODIES,
                 micro_compact_enabled: true,
                 memory_enabled: true,
+                prompt_suggestions: true,
+                prompt_suggestions_mode: Default::default(),
                 skill_body_auto_inject: false,
                 skill_dirs: Vec::new(),
                 skill_description_cap: crate::skill::DEFAULT_SKILL_DESCRIPTION_CAP,

@@ -18,7 +18,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/language-Rust-orange?style=flat-square&logo=rust" alt="Rust" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/version-2.0.9-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/version-2.0.10-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <a href="https://ko-fi.com/00x80">
     <img src="https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" />
@@ -312,9 +312,16 @@ In the interactive TUI, a `/` opens the command palette. The built-in commands:
 | `/cancel`, `/subagent_cancel` | Cancel the running task, or one sub-agent |
 | `/help`, `/quit` | Help panel; exit |
 
-Persisted sessions can be resumed with `--session ID` or `--resume-last`; inspect
-recent sessions with `--list-sessions`. Plugin and marketplace management is also
-available without starting the TUI:
+Persisted sessions can be resumed with `tact-ui resume` (an interactive picker
+over the current project's sessions), `tact-ui resume --last`, or `tact-ui
+resume SESSION_ID`; inspect recent sessions with `--list-sessions`. Plugin and
+marketplace management is also available without starting the TUI:
+
+```bash
+tact-ui resume              # pick a previous session interactively
+tact-ui resume --last       # continue the most recent session
+tact-ui resume <SESSION_ID> # resume a specific session
+```
 
 ```bash
 tact-ui plugin list
@@ -809,7 +816,7 @@ messages, token usage, tasks, Goals, background tasks, and worktree lanes share
 `<project>/.tact/tact.db`. Memories live per repository under
 `~/.tact/projects/<slug>/memory/`. Plugins, hook approvals, MCP declarations
 and OAuth tokens, and user settings persist under `~/.tact/`. Pick up where you
-left off with `--resume-last`.
+left off with `tact-ui resume` (interactive picker) or `tact-ui resume --last`.
 
 ---
 
@@ -975,8 +982,6 @@ an error that names the replacement key.
 | `--max-tokens` | Max tokens per LLM call |
 | `--thinking-budget` | Extended thinking budget |
 | `--permission-mode` / `-m` | Permission mode |
-| `--session ID` | Resume a specific persisted session |
-| `--resume-last` | Resume the most recent session |
 | `--list-sessions` | List recent sessions and exit |
 | `--notifications BOOL` | Enable/disable desktop notifications |
 | `--no-notifications` | Disable desktop notifications |
@@ -986,6 +991,13 @@ an error that names the replacement key.
 | `--no-micro-compact` | Disable micro-compaction |
 | `--skill-body-auto-inject` | Inject full skill bodies into the system prompt |
 | `--tokio-console` | Enable tokio-console debugging |
+
+`tact-ui resume [SESSION_ID] [--last] [--headless PROMPT]` is the session-resume
+subcommand: bare opens the interactive picker, `--last` continues the most
+recent active session, and a positional id opens that session and fails if it
+does not exist. `--headless PROMPT` runs one non-interactive turn on the chosen
+session instead of opening the TUI. The picker filters by title or id with the
+arrow keys and Enter/Esc, and is scoped to the current project's session store.
 
 ---
 

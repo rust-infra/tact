@@ -165,6 +165,61 @@ impl App {
         folded
     }
 
+    /// Fold the activity the turn that just ended left open.
+    ///
+    /// A reader who opens a region to read a failure keeps it open for the rest
+    /// of the turn — that is what `unfolded_regions` pins. Once the turn ends,
+    /// the reason to keep it open is gone, and leaving the whole turn expanded
+    /// buries the next turn's tail. Only the opens recorded **inside this
+    /// turn** are dropped: a region from an earlier turn that the reader is
+    /// still reading is left alone.
+    ///
+    /// Returns how many folds were closed.
+    pub(crate) fn fold_finished_turn(&mut self) -> usize {
+        let floor = self
+            .log_projection()
+            .turn_boundary_rows()
+            .iter()
+            .copied()
+            .max();
+        let is_this_turn = |phys: usize| floor.is_none_or(|row| phys > row);
+
+        let open_regions: Vec<String> = self
+            .activity_regions()
+            .into_iter()
+            .filter(|region| is_this_turn(region.phys_idx))
+            .filter_map(|region| {
+                let agent_tui_kit::state::activity_region::ActivityRegion { key, .. } = region;
+                self.tools().unfolded_regions.contains(&key).then_some(key)
+            })
+            .collect();
+        let open_runs: Vec<String> = agent_tui_kit::state::tool_group::runs(&self.tools().blocks)
+            .into_iter()
+            .filter(|run| is_this_turn(run.phys_idx))
+            .filter_map(|run| {
+                agent_tui_kit::state::tool_group::run_key(&self.tools().blocks, &run)
+                    .map(str::to_string)
+            })
+            .filter(|identity| self.tools().unfolded.contains(identity))
+            .collect();
+
+        let closed = open_regions.len() + open_runs.len();
+        if closed == 0 {
+            return 0;
+        }
+        // Dropping the open marker is enough: the default for a foldable region
+        // is folded, and `Z` records the same thing by inserting into `folded`.
+        for identity in open_regions {
+            self.tools_mut().unfolded_regions.remove(&identity);
+        }
+        for identity in open_runs {
+            self.tools_mut().unfolded.remove(&identity);
+        }
+        self.tools_mut().fold_rev = self.tools().fold_rev.wrapping_add(1);
+        self.dirty = true;
+        closed
+    }
+
     /// Whether a physical log row ends a turn.
     ///
     /// Two things end a turn on screen: the trailing separator `TaskComplete`

@@ -9,25 +9,44 @@ use tact_protocol::{AgentErrorKind, AgentUpdate};
 
 use crate::account;
 
+/// Launch the interactive TUI with a fresh session.
+///
+/// Resuming is explicit through [`run_interactive_selected`]: `tact-ui resume`
+/// resolves the picker, `--last`, or an id first and passes the choice in.
 pub async fn run_interactive(
-    args: CliArgs,
+    _args: CliArgs,
     tact_path: TactPath,
     session_store: DynSessionStore,
     lock_registry: Arc<SessionLockRegistry>,
 ) -> anyhow::Result<()> {
-    let selection = if let Some(id) = &args.session {
-        SessionSelection::Resume(id.clone())
-    } else if args.resume_last {
-        SessionSelection::ResumeLast
-    } else {
-        SessionSelection::New
-    };
+    run_interactive_selected(
+        _args,
+        SessionSelection::New,
+        tact_path,
+        session_store,
+        lock_registry,
+    )
+    .await
+}
+
+/// Launch the interactive TUI with an explicit session choice.
+///
+/// `tact-ui resume` resolves the picker (or `--last`/id) before the host is
+/// built, then comes through here so a new launch and a resumed one share one
+/// host lifecycle.
+pub async fn run_interactive_selected(
+    _args: CliArgs,
+    selection: SessionSelection,
+    tact_path: TactPath,
+    session_store: DynSessionStore,
+    lock_registry: Arc<SessionLockRegistry>,
+) -> anyhow::Result<()> {
     let account_enabled = account::is_supported();
     let host_config = HostSessionConfig {
         tact_path: tact_path.clone(),
         work_dir: tact_path.workdir().to_path_buf(),
         session: selection,
-        args,
+        prompt_suggestions: true,
         session_store: session_store.clone(),
         lock_registry,
         progress_capacity: 256,

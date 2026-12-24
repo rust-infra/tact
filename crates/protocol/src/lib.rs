@@ -23,6 +23,7 @@ pub use agent::{
     SurfaceQuery, SurfaceSnapshot, TaskSnapshot, TaskStatusSnapshot, TasksChangeReason,
     ThinkingChunk, TokenUsageInfo, ToolDetailKind, ToolPopupKind, ToolPresentationInfo,
     ToolVisualKind, UiAgentRef, UiRequestOrigin, UiRequestPurpose, UiResponse, UserCommand,
+    folded_tool_family_label, mcp_server_name,
 };
 pub use biz::{
     AccountError, AccountUpdate, BalanceEntry, BalanceInfo, UsageQuotaInfo, UsageQuotaWindow,

@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use tact_host::{Frontend, Notices, SessionBuild, bootstrap_session};
+use tact_host::{Frontend, Notices, SessionBuild, SessionSelection, bootstrap_session};
 use tact_protocol::{AgentUpdate, StepResult, StepStatus, TokenUsageInfo, update_channel};
 
 use crate::case::EvalCase;
@@ -112,14 +112,20 @@ impl Runner for HostRunner {
             }
         };
         let lock_registry = tact_host::SessionLockRegistry::new();
-        let (session_id, lock) =
-            match tact_host::open_session(&self.args, &tact_path, &store, &lock_registry).await {
-                Ok(opened) => opened,
-                Err(error) => {
-                    artifact.failure = Some(RunFailure::startup(error.to_string()));
-                    return RunOutcome { artifact, work_dir };
-                }
-            };
+        let (session_id, lock) = match tact_host::open_session(
+            SessionSelection::New,
+            &tact_path,
+            &store,
+            &lock_registry,
+        )
+        .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                artifact.failure = Some(RunFailure::startup(error.to_string()));
+                return RunOutcome { artifact, work_dir };
+            }
+        };
         artifact.session_id = Some(session_id.clone());
 
         let skill_registry = match tact::skill::shared_skill_registry(&work_dir) {
@@ -142,6 +148,9 @@ impl Runner for HostRunner {
                 frontend: Frontend::Observing(tx),
                 notices: Notices::Stderr,
                 extra_mcp_servers: Vec::new(),
+                // Eval observes events but has no composer to show
+                // suggestions in; generating them would only add model calls.
+                prompt_suggestions: false,
             },
         )
         .await

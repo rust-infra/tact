@@ -602,3 +602,30 @@ fn activation_view_accepts_read_only_transcript_data() {
     );
     assert!(view.last_assistant_message().is_none());
 }
+
+#[test]
+fn a_path_prompt_accepts_every_path_field_a_builtin_declares() {
+    // `read_image` names its target `file_path`; refusing it here failed the
+    // call before the tool could run.
+    assert!(matches!(
+        prompt_policy(&ToolPermissionPrompt::Path {
+            field: "file_path".into(),
+        })
+        .expect("read_image's field must be accepted"),
+        PermissionPromptPolicy::Path { field: "file_path" }
+    ));
+    assert!(matches!(
+        prompt_policy(&ToolPermissionPrompt::Path {
+            field: "path".into(),
+        })
+        .expect("read_file's field must stay accepted"),
+        PermissionPromptPolicy::Path { field: "path" }
+    ));
+    assert!(
+        prompt_policy(&ToolPermissionPrompt::Path {
+            field: "location".into(),
+        })
+        .is_err(),
+        "an undeclared field is still refused"
+    );
+}

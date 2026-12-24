@@ -93,7 +93,10 @@ pub fn runs(blocks: &[ToolBlock]) -> Vec<ToolRun> {
 /// The titles are per-call (`"3. 📖 Read  src/app.rs"`), so the summary first
 /// drops the step ordinal and the argument, then counts the remaining labels.
 /// Repeating `Read ×3` once is the point of folding — three paths on three rows
-/// say less than "three reads".
+/// say less than "three reads". Tool families that would otherwise name every
+/// operation collapse to one entry: MCP tools share their server
+/// (`MCP <server>`), task tools share `# Task`, and background tools share
+/// `⚙️ Background`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldSummary {
     /// The whole line, failures included: `"5 tools · Read ×3 · Bash"`.
@@ -144,7 +147,7 @@ pub fn tools_summary(
     let mut labels: Vec<String> = Vec::with_capacity(titles.len());
     let mut counts: Vec<usize> = Vec::with_capacity(titles.len());
     for title in &titles {
-        let label = tool_label(title);
+        let label = summary_label(&tool_label(title));
         match labels.iter().position(|known| known == &label) {
             Some(index) => counts[index] += 1,
             None => {
@@ -228,6 +231,23 @@ fn tool_label(title: &str) -> String {
 /// Collapse runs of spaces to one, so `"📖  Read"` and `"$ Bash"` read alike.
 fn normalize_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The label a folded summary groups a call under.
+///
+/// Ordinary tools stay per-tool (`📖 Read ×3`). MCP tools collapse to their
+/// server (`MCP notes ×2`) so the folded row does not print every
+/// `Mcp__<server>__<tool>` name; task calls share `# Task` and background calls
+/// share `⚙️ Background`. The per-call tool name, task id, and arguments are
+/// still on the member's own title row when the run is expanded.
+fn summary_label(label: &str) -> String {
+    if let Some(server) = tact_protocol::mcp_server_name(label) {
+        return format!("MCP {server}");
+    }
+    if let Some(family) = tact_protocol::folded_tool_family_label(label) {
+        return family.to_string();
+    }
+    label.to_string()
 }
 
 /// Whether a run can be folded yet.
@@ -822,6 +842,101 @@ mod tests {
             "2 tools · 📖 Read · $ Bash",
             "a real bash title must fold to `$ Bash`, not to its command"
         );
+    }
+
+    /// MCP servers are the one namespace whose per-tool labels are too long for
+    /// a folded row: every tool of one server shares its `MCP <server>` label
+    /// and count, while another server keeps its own.
+    #[test]
+    fn mcp_calls_collapse_to_one_label_per_server() {
+        use crate::widgets::tool_widget::{ToolPhase as WidgetPhase, ToolWidget};
+
+        fn mcp_widget(tool: &str, arg: &str) -> String {
+            ToolWidget::new()
+                .with_tool(tool)
+                .with_arg_summary(arg)
+                .with_presentation(tact_protocol::ToolPresentationInfo::generic(tool))
+                .with_phase(WidgetPhase::Success)
+                .build()
+                .title_raw
+        }
+
+        let search = mcp_widget(
+            "mcp__auto-memory-rs__search_notes",
+            r#"{"query":"folded summary"}"#,
+        );
+        let read = mcp_widget(
+            "mcp__auto-memory-rs__read_note",
+            r#"{"identifier":"release-notes"}"#,
+        );
+        let write = mcp_widget("mcp__auto-memory-rs__write_note", r#"{"title":"summary"}"#);
+        let figma = mcp_widget("mcp__figma__get_file", r#"{"node_id":"1:2"}"#);
+        let file = ToolWidget::new()
+            .with_tool("read_file")
+            .with_arg_summary("src/main.rs")
+            .with_phase(WidgetPhase::Success)
+            .build()
+            .title_raw;
+
+        let members = [
+            (ToolPhase::Success, search.as_str()),
+            (ToolPhase::Success, read.as_str()),
+            (ToolPhase::Success, write.as_str()),
+            (ToolPhase::Success, figma.as_str()),
+            (ToolPhase::Success, file.as_str()),
+        ];
+        let summary = tools_summary(&members, 0, &msgs());
+        assert_eq!(
+            summary, "5 tools · MCP auto-memory-rs ×3 · MCP figma · 📖 Read",
+            "same-server MCP calls share one counted label, not one per tool"
+        );
+        for hidden in ["search_notes", "read_note", "write_note", "get_file"] {
+            assert!(
+                !summary.contains(hidden),
+                "folded row must not name each MCP tool: {summary}"
+            );
+        }
+    }
+
+    /// Task operations (including their per-task ids) and the three background
+    /// tools each fold to one family entry with a single count.
+    #[test]
+    fn task_and_background_tools_collapse_into_their_families() {
+        let titles = [
+            (
+                ToolPhase::Success,
+                "1. # Task.1 · execute * subject: ship it",
+            ),
+            (
+                ToolPhase::Success,
+                "2. # Task.1 · complete * subject: ship it",
+            ),
+            (
+                ToolPhase::Success,
+                "3. # Task.2 · create * subject: follow up",
+            ),
+            (ToolPhase::Success, "4. # Task · list"),
+            (ToolPhase::Success, "5. ⚙️ Background Run  cargo test"),
+            (ToolPhase::Success, "6. ⚙️ Background Check  bg-1"),
+            (ToolPhase::Success, "7. ⏳ Wait Background"),
+        ];
+        let summary = tools_summary(&titles, 0, &msgs());
+        assert_eq!(
+            summary, "7 tools · # Task ×4 · ⚙️ Background ×3",
+            "task and background families each share one counted label"
+        );
+        for hidden in [
+            "# Task.1",
+            "# Task.2",
+            "Background Run",
+            "Background Check",
+            "Wait Background",
+        ] {
+            assert!(
+                !summary.contains(hidden),
+                "folded row must not name each family member ({hidden}): {summary}"
+            );
+        }
     }
 
     #[test]

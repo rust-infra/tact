@@ -69,7 +69,7 @@ pub use tact_protocol::{
     BackgroundTaskStatusSnapshot, GoalCriterionStatusSnapshot, GoalPhaseSnapshot,
     GoalStatusSnapshot, HookItemSnapshot, HookSnapshot, McpPromptSnapshot, McpServerSnapshot,
     McpServerStatusSnapshot, SubagentStatusSnapshot, SurfaceSnapshot, TRY_AGAIN_PROMPT,
-    TaskStatusSnapshot, UiRequestPurpose,
+    TaskStatusSnapshot, UiRequestPurpose, folded_tool_family_label, mcp_server_name,
 };
 pub use trajectory::{
     TrajectoryKind, TrajectoryLane, TrajectoryRecord, TrajectoryRecordId, TrajectorySpan,

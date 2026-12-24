@@ -485,8 +485,20 @@ impl DesktopState {
             AgentUpdate::TaskComplete(_) => {
                 self.runtime.current_phase = RunPhase::Complete;
             }
+            AgentUpdate::PromptSuggestions { suggestions } => {
+                // Session-scoped and ephemeral: the update replaces the whole
+                // list, and an empty list withdraws it. Nothing is written to
+                // the transcript, so a resumed session starts with none.
+                self.composer.suggestions = suggestions.iter().cloned().map(Arc::from).collect();
+            }
+            AgentUpdate::RunStarted { .. } => {
+                // A new activation invalidates the previous turn's next-prompt
+                // predictions before its first token arrives.
+                self.composer.suggestions = Arc::from([]);
+            }
             AgentUpdate::TaskCancelled => {
                 self.runtime.current_phase = RunPhase::Cancelling;
+                self.composer.suggestions = Arc::from([]);
             }
             AgentUpdate::RunFinished { .. } => {
                 if was_active_run && self.runtime.current_phase != RunPhase::Cancelling {
@@ -497,6 +509,7 @@ impl DesktopState {
                 if was_active_run {
                     self.runtime.current_phase = RunPhase::Failed;
                 }
+                self.composer.suggestions = Arc::from([]);
             }
             AgentUpdate::TasksChanged { tasks, .. } => {
                 self.tasks = tasks.iter().map(task_view).collect();
@@ -967,6 +980,28 @@ mod tests {
             2,
             "a merge never removes a model"
         );
+    }
+
+    #[test]
+    fn prompt_suggestions_replace_and_withdraw_on_a_new_run() {
+        let (mut state, _tmp) = state();
+        state.apply_agent_update(AgentUpdate::PromptSuggestions {
+            suggestions: vec!["Review the diff".into(), "Run the tests".into()],
+        });
+        assert_eq!(state.composer.suggestions.len(), 2);
+
+        // A later update replaces the whole list rather than appending.
+        state.apply_agent_update(AgentUpdate::PromptSuggestions {
+            suggestions: vec!["Fix the failure".into()],
+        });
+        assert_eq!(state.composer.suggestions.len(), 1);
+        assert_eq!(state.composer.suggestions[0].as_ref(), "Fix the failure");
+
+        // A new activation invalidates the previous turn's prediction.
+        state.apply_agent_update(AgentUpdate::RunStarted {
+            run_id: "run-2".into(),
+        });
+        assert!(state.composer.suggestions.is_empty());
     }
 
     #[test]

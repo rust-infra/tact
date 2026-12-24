@@ -34,7 +34,7 @@ small wrapper script. Without `--config`, the normal config search paths apply.
 sessions of that workspace. Import resumes one as a T3 thread and Delete
 removes it. A session's lock is what keeps two hosts from writing it at once,
 so importing a session a live host still holds (a running T3 thread, `tact-ui`,
-`--session`) fails `session/resume`; T3 then falls back to a fresh
+`tact-ui resume`) fails `session/resume`; T3 then falls back to a fresh
 `session/new`, and the imported thread starts with no history.
 
 ## Protocol scope
@@ -76,6 +76,21 @@ so importing a session a live host still holds (a running T3 thread, `tact-ui`,
   happened and what to do next. In the other direction, the desktop's ACP
   bridge reads those two back as failed turns of the matching class rather than
   a clean finish.
+- Before reporting `max_tokens`, the adapter itself tries up to three extra
+  turns after Tact's in-kernel continuation budget is spent. Each is scheduled
+  after a growing pause (2s, 4s, 8s) and announced with a neutral `Reply
+  incomplete` notice (the typed `Truncated` class also covers a context-window
+  cut, so the text does not assert what stopped the reply). Separately, an
+  `Other` failure with no visible answer at all — transport failure, empty
+  turn, or only reasoning — gets up to two delayed continuations announced as
+  `No reply produced`, using a prompt that asks for the missing answer rather
+  than resuming a partial one. A turn with visible text or any tool activity
+  keeps the existing error path. Both budgets stay inside the same ACP turn
+  (no `idle` between segments); a real user prompt or `session/cancel`
+  invalidates a pending continuation, so a cancelled turn settles as `cancelled`
+  instead of letting the timer submit work after the cancel. Only when the
+  relevant bounded budget is exhausted does the turn end with its normal stop
+  reason (`max_tokens` for truncation, `error` otherwise).
 - Three session config options (`type: "select"`) are returned by `session/new`
   and `session/resume`, and updated through `session/set_config_option`:
   - `model` (`category: "model"`) — values from the configured
@@ -91,7 +106,17 @@ so importing a session a live host still holds (a running T3 thread, `tact-ui`,
   runtime confirms the change.
 - `session/prompt` returns as soon as the prompt is inserted; turn completion
   is reported by an idle `state_update` with a stop reason. A prompt accepted
-  during a running turn is forwarded to Tact's queue without a second idle.
+  during a running turn is forwarded to Tact's queue without a second idle,
+  unless the client declared steering.
+- A prompt accepted during a running turn becomes a steer when the client
+  advertises `_meta.tact.steering` in `initialize` (or identifies itself as
+  T3). It is forwarded as `UserCommand::SteerTask` and injected before the next
+  model request instead of starting another turn. Other ACP clients keep the
+  queued-follow-up behavior. `initialize` advertises the same capability in
+  `agentCapabilities._meta.tact.steering`, which the desktop ACP host uses to
+  enable its explicit Steer action; the T3 generic ACP driver still needs its
+  `steersWithPrompt` flavor to send the second prompt rather than cancelling
+  the run first.
 - Text, `resource_link`, and image prompt blocks. An image is written into the
   workspace (`.tact-acp-images/`) and referenced by relative path, which is how
   Tact already treats an attached image: the model reads the pixels with

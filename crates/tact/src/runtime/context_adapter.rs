@@ -277,7 +277,45 @@ impl TactContextPolicy {
         Ok(Ok(()))
     }
 
-    fn queued_messages(&self) -> Vec<AgentMessage> {
+    async fn queued_messages(
+        &self,
+        state: &ContextView<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Result<Vec<AgentMessage>, RunStop>, ContextError> {
+        let mut steers = Vec::new();
+        loop {
+            let steer = {
+                let mut queue = self
+                    .services
+                    .pending_steer_inputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue.pop_front()
+            };
+            let Some(mut steer) = steer else {
+                break;
+            };
+            match self
+                .apply_user_prompt_hooks(state, std::slice::from_mut(&mut steer), cancel)
+                .await
+            {
+                Ok(Ok(())) => steers.push(steer),
+                Ok(Err(stop)) => return Ok(Err(stop)),
+                Err(error) => {
+                    let mut queue = self
+                        .services
+                        .pending_steer_inputs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue.push_front(steer);
+                    for previous in steers.into_iter().rev() {
+                        queue.push_front(previous);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
         let subagents: Vec<SubagentResult> = {
             let mut queue = self
                 .services
@@ -295,7 +333,7 @@ impl TactContextPolicy {
             queue.drain(..).collect()
         };
 
-        subagents
+        Ok(Ok(subagents
             .into_iter()
             .map(|result| {
                 AgentMessage::text(
@@ -312,7 +350,17 @@ impl TactContextPolicy {
                     .into_iter()
                     .map(|chunk| self.hook_message(chunk)),
             )
-            .collect()
+            .chain(steers)
+            .collect()))
+    }
+
+    fn has_pending_steers(&self) -> bool {
+        let queue = self
+            .services
+            .pending_steer_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !queue.is_empty()
     }
 
     fn hook_message(&self, chunk: HookContextChunk) -> AgentMessage {
@@ -424,6 +472,10 @@ impl TactContextPolicy {
 
 #[async_trait]
 impl ContextPolicy for TactContextPolicy {
+    fn has_pending_steers(&self) -> bool {
+        TactContextPolicy::has_pending_steers(self)
+    }
+
     async fn prepare_run(
         &self,
         input: &RunInput,
@@ -513,15 +565,21 @@ impl ContextPolicy for TactContextPolicy {
                 None
             };
             if let Some(request) = request {
-                let appended = pending_appended.unwrap_or_else(|| {
-                    let appended = self.queued_messages();
-                    *self
-                        .pending_appended
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(appended.clone());
-                    appended
-                });
+                let appended = match pending_appended {
+                    Some(appended) => appended,
+                    None => {
+                        let appended = match self.queued_messages(state, &cancel).await? {
+                            Ok(messages) => messages,
+                            Err(stop) => return Ok(PreparationDecision::Block(stop)),
+                        };
+                        *self
+                            .pending_appended
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(appended.clone());
+                        appended
+                    }
+                };
                 let fallback = self.request_plan(state, appended)?;
                 return Ok(PreparationDecision::Compact {
                     request,
@@ -529,12 +587,18 @@ impl ContextPolicy for TactContextPolicy {
                 });
             }
         }
-        let appended = self
+        let pending = self
             .pending_appended
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .unwrap_or_else(|| self.queued_messages());
+            .take();
+        let appended = match pending {
+            Some(appended) => appended,
+            None => match self.queued_messages(state, &cancel).await? {
+                Ok(messages) => messages,
+                Err(stop) => return Ok(PreparationDecision::Block(stop)),
+            },
+        };
         Ok(PreparationDecision::Continue(
             self.request_plan(state, appended)?,
         ))

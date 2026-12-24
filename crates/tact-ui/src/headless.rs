@@ -6,29 +6,67 @@ use tact_protocol::{UpdateReceiver, update_channel};
 
 use crate::{
     headless_log,
-    session_bootstrap::{Frontend, Notices, SessionBuild, bootstrap_session, open_session},
+    session_bootstrap::{
+        Frontend, Notices, SessionBuild, SessionSelection, bootstrap_session, open_session,
+    },
     session_lock::SessionLockRegistry,
 };
 
 pub async fn run_headless(
-    args: CliArgs,
+    _args: CliArgs,
+    prompt: String,
+    tact_path: TactPath,
+    session_store: DynSessionStore,
+    lock_registry: Arc<SessionLockRegistry>,
+) -> anyhow::Result<()> {
+    run_headless_selected(
+        _args,
+        SessionSelection::New,
+        prompt,
+        tact_path,
+        session_store,
+        lock_registry,
+    )
+    .await
+}
+
+/// Run one headless turn in an explicit session.
+///
+/// `tact-ui headless` starts a fresh session; `tact-ui resume ... --headless`
+/// passes [`SessionSelection::Resume`] so multi-turn callers can continue the
+/// session a previous process wrote.
+pub async fn run_headless_selected(
+    _args: CliArgs,
+    selection: SessionSelection,
     prompt: String,
     tact_path: TactPath,
     session_store: DynSessionStore,
     lock_registry: Arc<SessionLockRegistry>,
 ) -> anyhow::Result<()> {
     if prompt.trim().is_empty() {
-        eprintln!("Usage: tact-ui headless <PROMPT>");
-        eprintln!("Try 'tact-ui headless --help' for more information.");
+        match &selection {
+            SessionSelection::New => {
+                eprintln!("Usage: tact-ui headless <PROMPT>");
+            }
+            _ => {
+                eprintln!("Usage: tact-ui resume [SESSION_ID] [--last] --headless <PROMPT>");
+            }
+        }
+        eprintln!("Try 'tact-ui --help' for more information.");
         std::process::exit(1);
     }
 
-    let (session_id, session_lock) =
-        open_session(&args, &tact_path, &session_store, lock_registry.as_ref()).await?;
+    let (session_id, session_lock) = open_session(
+        selection,
+        &tact_path,
+        &session_store,
+        lock_registry.as_ref(),
+    )
+    .await?;
 
     eprintln!("[session: {session_id}]");
 
-    let run_result = run_headless_locked(args, prompt, tact_path, session_store, session_id).await;
+    let run_result = run_headless_locked(_args, prompt, tact_path, session_store, session_id).await;
 
     session_lock.release().await?;
     run_result
@@ -132,6 +170,9 @@ async fn run_headless_locked(
             frontend: Frontend::Observing(observer_tx),
             notices: Notices::Stderr,
             extra_mcp_servers: Vec::new(),
+            // Headless observes events but draws no composer; nobody can show
+            // next-prompt suggestions, so skip generating them.
+            prompt_suggestions: false,
         },
     )
     .await?;

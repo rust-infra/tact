@@ -16,6 +16,9 @@ pub(crate) trait HostBackend: Send {
     async fn next_event(&mut self) -> Option<tact_host::HostEvent>;
     fn try_next_event(&mut self) -> TryHostEvent;
     fn send(&self, command: UserCommand) -> Result<(), HostSendError>;
+    fn supports_steer(&self) -> bool {
+        false
+    }
     fn pending_requests(&self) -> Vec<tact::ui_responder::PendingUiRequest>;
     fn extension_host(&self) -> HostExtensionService;
     async fn close(&mut self) -> Result<HostExit, HostCloseError>;
@@ -37,6 +40,10 @@ impl HostBackend for HostSession {
 
     fn send(&self, command: UserCommand) -> Result<(), HostSendError> {
         HostSession::send(self, command)
+    }
+
+    fn supports_steer(&self) -> bool {
+        true
     }
 
     fn pending_requests(&self) -> Vec<tact::ui_responder::PendingUiRequest> {
@@ -62,6 +69,9 @@ pub(crate) trait HostFactory: Send + Sync {
 }
 
 pub(crate) struct RealHostFactory {
+    /// Used by the ACP backends to configure the agent connection; the direct
+    /// host reads process globals instead.
+    #[cfg_attr(not(feature = "acp-host"), allow(dead_code))]
     config: DesktopConfig,
     lock_registry: Arc<SessionLockRegistry>,
 }
@@ -177,7 +187,7 @@ impl HostFactory for RealHostFactory {
             tact_path: tact::consts::TactPath::new(project.root.clone()),
             work_dir: project.root.clone(),
             session: selection,
-            args: self.config.cli_args(),
+            prompt_suggestions: true,
             session_store: store,
             lock_registry: self.lock_registry.clone(),
             progress_capacity: 256,

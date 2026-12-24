@@ -235,6 +235,17 @@ pub enum ContextError {
 /// Required product context capability.
 #[async_trait]
 pub trait ContextPolicy: Send + Sync {
+    /// Whether a steer accepted during the current turn still has to be
+    /// injected before the turn can finish.
+    ///
+    /// The kernel checks this after a final model response. A policy that
+    /// queues mid-turn input returns `true` until `prepare_request` drains it,
+    /// which keeps the turn alive for one more request instead of losing the
+    /// steer at the turn boundary.
+    fn has_pending_steers(&self) -> bool {
+        false
+    }
+
     async fn prepare_run(
         &self,
         input: &RunInput,

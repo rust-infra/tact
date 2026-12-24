@@ -1153,17 +1153,34 @@ async fn run_scenario(
         .send_prompt("please ACP_TEST_TRUNCATE")
         .block_task()
         .await?;
-    let idle = tokio::time::timeout(Duration::from_secs(30), async {
+    let mut continuation_notices = 0;
+    let idle = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            if let schema::SessionUpdate::StateUpdate(schema::StateUpdate::Idle(idle)) =
-                next_update(&mut updates, &session_id).await
-            {
-                break idle;
+            match next_update(&mut updates, &session_id).await {
+                schema::SessionUpdate::StateUpdate(schema::StateUpdate::Idle(idle)) => {
+                    break idle;
+                }
+                schema::SessionUpdate::Notice(notice)
+                    if notice.title == "Reply incomplete" =>
+                {
+                    continuation_notices += 1;
+                    let description = notice.description.unwrap_or_default();
+                    assert!(
+                        description.contains("Continuing automatically")
+                            && description.contains("ended before it was complete"),
+                        "each adapter continuation must tell the editor it is delayed: {description}"
+                    );
+                }
+                _ => {}
             }
         }
     })
     .await
     .expect("a truncated turn must settle");
+    assert_eq!(
+        continuation_notices, 3,
+        "the adapter must schedule its bounded continuations before giving up"
+    );
     assert_eq!(
         idle.stop_reason,
         Some(schema::StopReason::MaxTokens),
@@ -1171,6 +1188,60 @@ async fn run_scenario(
         idle.stop_reason
     );
     truncated.session.close().block_task().await?;
+
+    // 12b. A turn that ends without any visible answer (only reasoning, an
+    //      empty turn, or a transport failure after the kernel's retries) gets
+    //      a bounded adapter continuation, separate from the truncation
+    //      budget, and settles with `error` once that budget is exhausted.
+    drain(&mut updates);
+    client_state.take_updates();
+    let empty_reply = connection
+        .resume_session_from(schema::ResumeSessionRequest::new(
+            session_id.clone(),
+            cwd.clone(),
+        ))
+        .start_session()
+        .block_task()
+        .await
+        .expect("the session must still open for the empty-reply case");
+    drain(&mut updates);
+    empty_reply
+        .session
+        .send_prompt("please ACP_TEST_EMPTY")
+        .block_task()
+        .await?;
+    let mut empty_notices = 0;
+    let idle = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match next_update(&mut updates, &session_id).await {
+                schema::SessionUpdate::StateUpdate(schema::StateUpdate::Idle(idle)) => {
+                    break idle;
+                }
+                schema::SessionUpdate::Notice(notice) if notice.title == "No reply produced" => {
+                    empty_notices += 1;
+                    let description = notice.description.unwrap_or_default();
+                    assert!(
+                        description.contains("produced no answer")
+                            && description.contains("Continuing automatically"),
+                        "each empty-reply continuation must announce its delay: {description}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("an empty-reply turn must settle");
+    assert_eq!(
+        empty_notices, 2,
+        "the adapter must schedule its bounded empty-reply continuations before giving up"
+    );
+    assert!(
+        matches!(idle.stop_reason, Some(schema::StopReason::Error(_))),
+        "an exhausted empty-reply turn must report an error, got {:?}",
+        idle.stop_reason
+    );
+    empty_reply.session.close().block_task().await?;
 
     // 13. Delete removes the stored session, and resuming it afterwards must
     //     fail instead of quietly creating an empty one. The host open path
@@ -1604,6 +1675,12 @@ fn script_for(request: &Value) -> Script {
     let conversation = messages
         .map(|messages| serde_json::Value::Array(messages.clone()).to_string())
         .unwrap_or_default();
+    if conversation.contains("ACP_TEST_EMPTY") {
+        return Script {
+            body: reasoning_only_sse("thinking without an answer"),
+            gated: false,
+        };
+    }
     if conversation.contains("ACP_TEST_TRUNCATE") {
         return Script {
             body: truncated_sse("half an ans"),
@@ -1675,6 +1752,22 @@ fn truncated_sse(text: &str) -> String {
         json!({"choices": [{"delta": {"content": text}}]}),
         json!({
             "choices": [{"delta": {}, "finish_reason": "length"}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "total_tokens": 1240
+            }
+        })
+    )
+}
+
+/// A reply that only thought and never wrote text or called a tool.
+fn reasoning_only_sse(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"reasoning_content": text}}]}),
+        json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
             "usage": {
                 "prompt_tokens": 1200,
                 "completion_tokens": 40,

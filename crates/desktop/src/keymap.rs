@@ -16,6 +16,7 @@ actions!(
         ShowContext,
         ShowBackground,
         SubmitComposer,
+        SteerComposer,
         QueuePrevious,
         QueueNext,
         QueueSendNow,
@@ -37,6 +38,7 @@ pub const SHORTCUTS: &[&str] = &[
     "secondary-b",
     "secondary-alt-b",
     "secondary-enter",
+    "secondary-shift-enter",
     "secondary-,",
     "escape",
     "secondary-.",
@@ -78,6 +80,7 @@ pub(crate) enum BindingAction {
     ShowContext,
     ShowBackground,
     SubmitComposer,
+    SteerComposer,
     QueuePrevious,
     QueueNext,
     QueueSendNow,
@@ -100,6 +103,7 @@ pub(crate) const GLOBAL_BINDINGS: &[(&str, Option<&str>, BindingAction)] = &[
     ("secondary-n", None, BindingAction::NewSession),
     ("secondary-alt-b", None, BindingAction::ToggleRight),
     ("secondary-enter", None, BindingAction::SubmitComposer),
+    ("secondary-shift-enter", None, BindingAction::SteerComposer),
     ("secondary-,", None, BindingAction::OpenSettings),
     ("escape", None, BindingAction::Dismiss),
     ("secondary-.", None, BindingAction::CancelRun),
@@ -152,6 +156,9 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
             }
             BindingAction::SubmitComposer => {
                 gpui::KeyBinding::new(keystroke, SubmitComposer, context)
+            }
+            BindingAction::SteerComposer => {
+                gpui::KeyBinding::new(keystroke, SteerComposer, context)
             }
             BindingAction::QueuePrevious => {
                 gpui::KeyBinding::new(keystroke, QueuePrevious, context)

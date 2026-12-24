@@ -133,9 +133,9 @@ The log panel is the most complex rendering component. Its core flow is:
 ### 6.3.1 Pinned Prompt Row
 
 A long turn pushes the reader's own prompt off the top, leaving nothing on
-screen that says what the turn was about. While the log is scrolled away from
-the tail and the prompt has left the viewport, the panel's **first content
-row** is reserved for it.
+screen that says what the turn was about. Once the prompt has left the viewport
+— whether the reader is following the tail or scrolled back into history — the
+panel's **first content row** is reserved for it.
 
 The reservation is expressed as height, not as an overlay. `log_scroll.height`
 is the one value the renderer and the pointer path both read, so pinning
@@ -323,6 +323,13 @@ Expanding a region gives every member its rows back. The calls inside it do not
 draw a second summary: one stretch of work gets one summary, the region's, and
 `runs_covered_by_region` suppresses the inner run while the region exists. A
 tool-only span still folds through `tool_group`, whose summary names each call.
+
+A turn end folds the regions the reader opened during it: `TaskComplete` drops
+the explicit opens recorded after the last turn boundary (`fold_finished_turn`),
+so a region opened to read a failure folds back before the next turn starts. A
+region opened in an earlier turn is left alone — it is no longer "this turn's".
+The sweep runs before the turn-end separator is appended, which is what keeps the
+turn that just ended on the current side of the boundary.
 
 Failures survive folding: the summary counts them (`1 failed`) and paints the
 row in the error colour with `⚠`.

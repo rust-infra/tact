@@ -3,6 +3,7 @@
 - Small, focused diffs; no commit/push unless asked. Answers are Markdown lists.
 - Never commit directly to `main`: do the work on a feature branch and merge it through a PR. If a task starts while `main` is checked out, create a branch first; if the current branch is `main`, stop and ask rather than committing.
 - Cargo: one invocation at a time (parallel runs fight the `target/` lock); filter tests, then widen; channel-waiting async tests need timeouts.
+- `tact-acp` is a stdio ACP server, not a CLI: it reads JSON-RPC from stdin and ignores flags, so `tact-acp --version` / `tact-acp --help` starts the server and hangs until cancelled. Start it only as a host-managed subprocess that owns its stdio; check the installed Tact version with `tact-ui --version`.
 - Verification budget: use focused tests while debugging, widen only after they pass, and run the full workspace gate once at the end.
 - Do not manually run `cargo test --workspace` immediately before `scripts/check-rust.sh` unless diagnosing a failure; the script and pre-push hook already run it.
 - Docs-only edits: validate with `python3 scripts/book-check.py book` (after `python3 scripts/book-chapter-html.py --refresh book/*.html` when sidebars changed) instead of rerunning the Rust gate locally.

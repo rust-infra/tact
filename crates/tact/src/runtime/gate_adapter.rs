@@ -833,11 +833,21 @@ fn prompt_policy(prompt: &ToolPermissionPrompt) -> Result<PermissionPromptPolicy
     }
 }
 
+/// Resolve a prompt field to the `&'static str` the policy carries.
+///
+/// The table is not "every field a tool could name": it is the fields the
+/// built-in tools actually declare. `read_image` takes `file_path` while the
+/// other file tools take `path`, and a field missing here fails the *call*
+/// before the tool runs, so a new built-in that names its argument differently
+/// has to add it here.
 fn static_prompt_field(kind: &str, field: &str) -> Result<&'static str, ToolGateError> {
     match (kind, field) {
         ("question", "question") => Ok("question"),
         ("command", "command") => Ok("command"),
         ("path", "path") => Ok("path"),
+        // `read_image` names its target `file_path`; `read_file` and the
+        // writers use `path`.
+        ("path", "file_path") => Ok("file_path"),
         ("patch_target", "patch") => Ok("patch"),
         _ => Err(ToolGateError::Failed(format!(
             "unknown {kind} permission prompt field {field}"

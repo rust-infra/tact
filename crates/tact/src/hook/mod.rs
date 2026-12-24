@@ -131,7 +131,7 @@ pub fn hook_context_body(text: &str) -> &str {
 pub enum SessionStartSource {
     /// A fresh session.
     Startup,
-    /// History was restored from disk (`--resume-last`, `--session`, `/resume`).
+    /// History was restored from disk (`tact-ui resume`, desktop resume, ACP `session/resume`).
     Resume,
     /// A compaction just replaced the history these hooks orient against.
     Compact,

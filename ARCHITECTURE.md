@@ -13,21 +13,21 @@ This project is a Cargo Workspace containing the following crates:
 | Directory                     | Package                | Version             | Responsibility                                                                                                                                                                                                                                          |
 | ----------------------------- | ---------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `crates/protocol`             | `tact_protocol`        | `2.0.0` | Host/TUI wire types: `AgentUpdate`, `UserCommand`, `PlanStep`, `StepResult`, `StepStatus`, `ModelCallParams`, `BalanceInfo`. Its `Agent` module is legacy and is not part of the runtime path.                                                          |
-| `crates/agent_api`            | `tact_agent_api`       | `2.0.9` (workspace) | Provider-neutral contracts for state, model streams, context, tools, gates, transcript/usage persistence, and events. No product or infrastructure implementation lives here.                                                                           |
-| `crates/agent_core`           | `tact_agent_core`      | `2.0.9` (workspace) | Bounded, provider-neutral agent kernel. `AgentKernel::run` owns one activation over injected `KernelDeps`; it has no SQLite, MCP transport, provider SDK, or TUI dependency.                                                                            |
-| `crates/agent_sdk`            | `tact_agent_sdk`       | `2.0.9` (workspace) | Ergonomic SDK facade over the neutral API and kernel: safe defaults, static tool composition, session state ownership, cancellation, and optional tracing telemetry. It has no product, provider HTTP, MCP, storage, or UI dependency.                  |
+| `crates/agent_api`            | `tact_agent_api`       | `2.0.10` (workspace) | Provider-neutral contracts for state, model streams, context, tools, gates, transcript/usage persistence, and events. No product or infrastructure implementation lives here.                                                                           |
+| `crates/agent_core`           | `tact_agent_core`      | `2.0.10` (workspace) | Bounded, provider-neutral agent kernel. `AgentKernel::run` owns one activation over injected `KernelDeps`; it has no SQLite, MCP transport, provider SDK, or TUI dependency.                                                                            |
+| `crates/agent_sdk`            | `tact_agent_sdk`       | `2.0.10` (workspace) | Ergonomic SDK facade over the neutral API and kernel: safe defaults, static tool composition, session state ownership, cancellation, and optional tracing telemetry. It has no product, provider HTTP, MCP, storage, or UI dependency.                  |
 | `crates/tui`                  | `tui`                  | `0.1.0` (local)     | Terminal UI built with `ratatui`.                                                                                                                                                                                                                       |
 | `crates/agent_tui_kit`        | `agent_tui_kit`        | `0.1.0` (local)     | Reusable host-protocol rendering kit for thinking/tool/log/popup widgets.                                                                                                                                                                               |
-| `crates/tact`                 | `tact`                 | `2.0.9` (workspace) | Product composition root and compatibility facade: tool router, MCP client, hooks, permissions, prompt/compaction policy, persistence adapters, and kernel wiring.                                                                                      |
-| `crates/tact_host`            | `tact_host`            | `2.0.9` (workspace) | UI-independent host services: session bootstrap/locking, command loop, Goal runner, account polling, permission mapping, and input normalization.                                                                                                       |
-| `crates/catalog`              | `tact_catalog`         | `2.0.9` (workspace) | Frontend-neutral slash/CLI/setting command catalog, localization, canonical action IDs, and fuzzy matching shared by the TUI and desktop.                                                                                                               |
-| `crates/desktop_core`         | `tact_desktop_core`    | `2.0.9` (workspace) | GPUI-free desktop controller, transcript reducer, typed snapshots, project/session catalog, desktop settings, and host-session orchestration. Also holds the ACP bridge (`acp_bridge`: `session/update` → `AgentUpdate`) and the optional ACP-backed host (`acp_client`, feature `acp-host`), whose subprocess and in-process backends share one transport-parameterized implementation. |
-| `crates/desktop`              | `tact-desktop`         | `2.0.9` (workspace) | Native GPUI desktop shell for macOS, Windows, and Linux. Thin UI over `tact_desktop_core` and `tact_catalog`, with Tact-owned gpui-component surfaces.                                                                                                  |
-| `crates/tact-ui`              | `tact-ui`              | `2.0.9` (workspace) | TUI adapter and CLI: terminal rendering/input plus headless CLI, consuming `tact_host` for shared orchestration.                                                                                                                                        |
-| `crates/tact-acp`             | `tact-acp`             | `2.0.9` (workspace) | ACP v2 stdio frontend: one `HostSession` per ACP session, streaming Transcript/tool updates and forwarding permission requests. Used by T3 Code's `Local command` provider.                                                                             |
-| `crates/tact_llm`             | `tact_llm`             | `2.0.9` (workspace) | Stable provider SDK and `tact_agent_api::ModelPort` implementation. `core` exposes the facade, builder, endpoint/limit/auth types, and a lazy stream; protocol adapters are feature-isolated behind `anthropic`, `openai-chat`, and `openai-responses`. |
-| `crates/tool_refactor_macros` | `tool_refactor_macros` | `2.0.9` (workspace) | Proc-macro `#[tool]` that generates `Tool` trait implementations from async functions.                                                                                                                                                                  |
-| `crates/eval`                 | `tact_eval`            | `2.0.9` (workspace) | Evaluation harness: case suites, one in-process runner and one `tact-ui headless` runner, graders over the run's artifact, and baseline-report comparison that distinguishes regressions from inconclusive results. Depends on the product only through the default `agent-run` feature — `validate` and `compare` build without it; no product crate depends on it. |
+| `crates/tact`                 | `tact`                 | `2.0.10` (workspace) | Product composition root and compatibility facade: tool router, MCP client, hooks, permissions, prompt/compaction policy, persistence adapters, and kernel wiring.                                                                                      |
+| `crates/tact_host`            | `tact_host`            | `2.0.10` (workspace) | UI-independent host services: session bootstrap/locking, command loop, Goal runner, account polling, permission mapping, and input normalization.                                                                                                       |
+| `crates/catalog`              | `tact_catalog`         | `2.0.10` (workspace) | Frontend-neutral slash/CLI/setting command catalog, localization, canonical action IDs, and fuzzy matching shared by the TUI and desktop.                                                                                                               |
+| `crates/desktop_core`         | `tact_desktop_core`    | `2.0.10` (workspace) | GPUI-free desktop controller, transcript reducer, typed snapshots, project/session catalog, desktop settings, and host-session orchestration. Also holds the ACP bridge (`acp_bridge`: `session/update` → `AgentUpdate`) and the optional ACP-backed host (`acp_client`, feature `acp-host`), whose subprocess and in-process backends share one transport-parameterized implementation. |
+| `crates/desktop`              | `tact-desktop`         | `2.0.10` (workspace) | Native GPUI desktop shell for macOS, Windows, and Linux. Thin UI over `tact_desktop_core` and `tact_catalog`, with Tact-owned gpui-component surfaces.                                                                                                  |
+| `crates/tact-ui`              | `tact-ui`              | `2.0.10` (workspace) | TUI adapter and CLI: terminal rendering/input plus headless CLI, consuming `tact_host` for shared orchestration.                                                                                                                                        |
+| `crates/tact-acp`             | `tact-acp`             | `2.0.10` (workspace) | ACP v2 stdio frontend: one `HostSession` per ACP session, streaming Transcript/tool updates and forwarding permission requests. Used by T3 Code's `Local command` provider.                                                                             |
+| `crates/tact_llm`             | `tact_llm`             | `2.0.10` (workspace) | Stable provider SDK and `tact_agent_api::ModelPort` implementation. `core` exposes the facade, builder, endpoint/limit/auth types, and a lazy stream; protocol adapters are feature-isolated behind `anthropic`, `openai-chat`, and `openai-responses`. |
+| `crates/tool_refactor_macros` | `tool_refactor_macros` | `2.0.10` (workspace) | Proc-macro `#[tool]` that generates `Tool` trait implementations from async functions.                                                                                                                                                                  |
+| `crates/eval`                 | `tact_eval`            | `2.0.10` (workspace) | Evaluation harness: case suites, one in-process runner and one `tact-ui headless` runner, graders over the run's artifact, and baseline-report comparison that distinguishes regressions from inconclusive results. Depends on the product only through the default `agent-run` feature — `validate` and `compare` build without it; no product crate depends on it. |
 
 Dependency graph:
 
@@ -95,14 +95,15 @@ Binaries:
 
 | Binary | Source | Mode |
 |---|---|---|
-| `tact-ui` | `crates/tact-ui/` | Interactive TUI by default; `headless` subcommand for CI / non-interactive |
+| `tact-ui` | `crates/tact-ui/` | Interactive TUI by default; `headless` subcommand for CI / non-interactive; `resume [SESSION_ID] [--last]` to continue a persisted session |
 | `tact-acp` | `crates/tact-acp/` | ACP v2 agent over stdio; T3 Code launches it as a `Local command` provider |
 | `tact-desktop` | `crates/desktop/` | Native GPUI desktop app; packaged for macOS, Windows, and Linux |
 
-`tact-ui` crate layout: `main.rs` (dispatch), `interactive.rs`, `headless.rs`, and
-the terminal-specific `headless_session.rs` test harness and `sessions.rs`
-printer. Shared session, driver, Goal, account, permission, and input logic
-lives in `crates/tact_host`.
+`tact-ui` crate layout: `main.rs` (dispatch), `interactive.rs`, `resume.rs`,
+`headless.rs`, and the terminal-specific `headless_session.rs` test harness and
+`sessions.rs` printer; the pre-TUI session chooser lives in
+`crates/tui/src/session_picker.rs`. Shared session, driver, Goal, account,
+permission, and input logic lives in `crates/tact_host`.
 
 ### The desktop's ACP transport
 
@@ -194,6 +195,16 @@ v2 has no per-method flags for `session/list`/`resume`/`close`, so a client
 only has them when that object is non-null. T3 reads it that way and gates both
 its native-session list and resume-after-restart on it.
 
+A prompt that arrives while a turn is running is routed as
+`UserCommand::SteerTask` when the client declared `_meta.tact.steering` in
+`initialize` (or identified itself as T3). The host places it in the active
+turn's steer inbox, and the context policy injects it before the next model
+request instead of opening another turn. Clients that did not declare steering
+keep the queued-follow-up behavior. `initialize` advertises the same capability
+in `agentCapabilities._meta.tact.steering`; the desktop's ACP host uses it to
+enable the explicit Steer action, while unsupported agents fall back to the
+Desktop queue.
+
 The command surface includes Goal control (`/goal create|list|show|steer|pause|resume|cancel|accept|archive|unarchive`).
 ACP has no Goal update, so Goal snapshots are projected as deduplicated notices
 and a Goal activation owns the turn until the runner emits `TaskIdle`.
@@ -212,6 +223,30 @@ listed there too; compaction progress is a typed `compaction_update`; and
 into a new session. The task list owns the plan surface (`plan_update`), and an
 emptied list sends `plan_removed` rather than an empty checklist, because a plan
 update is a wholesale replacement.
+
+Next-prompt suggestions use ACP's `prompt_suggestions_update`: after a
+successful turn the host publishes a session-scoped list, and an empty list
+withdraws it. The adapter forwards the update only to a client that advertised
+`session.promptSuggestions` in `initialize`; a client that did not opt in never
+sees it, while the in-process TUI receives it directly. Generation follows the
+consumer too: a session with no consumer (headless observer, or an ACP client
+that did not advertise the capability) skips producing suggestions entirely,
+including the extra model call, while `prompt_suggestions_mode` controls the
+cost for sessions that do have one. The list is not
+transcript content — it is not persisted and `session/resume` does not replay
+it — and a new prompt withdraws it before the turn starts. The desktop renders
+chips above the composer, the TUI renders one dim line and accepts the first
+with `Tab`, and `[agent].prompt_suggestions = false` turns the hint off for
+both. The default `[agent].prompt_suggestions_mode = "model"` asks the same
+provider/model to predict the user's likely next message from a bounded,
+tool-content-free excerpt of recent conversation history, adding one bounded
+call per successful turn; the reply is normalized and filtered to at most one
+concise, user-voiced suggestion. A timeout, error, unparseable reply, or an
+explicit NONE withdraws the list; the pure rules (`tact::suggest`) are used
+only when `prompt_suggestions_mode = "rules"`, which skips the extra call but
+fires only on an actionable artifact (a successful edit, a failed command, an
+open task, or the active Goal's next unmet criterion), so a question-only turn
+publishes an empty list rather than a generic "continue".
 
 Two surfaces are withheld from clients that cannot render them, since a client
 is free to show an unknown update as an error row rather than ignore it. T3

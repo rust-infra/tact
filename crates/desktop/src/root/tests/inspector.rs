@@ -690,14 +690,14 @@ fn a_long_task_list_scrolls_inside_the_strip(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
     });
 
-    // Pending sorts newest first, so the window opens on 14 and stops at 5.
+    // Pending sorts by id ascending, so the window opens on 1 and stops at 10.
     assert!(
-        window.debug_bounds("sticky-task-row-14").is_some(),
-        "the newest task is in the window"
+        window.debug_bounds("sticky-task-row-1").is_some(),
+        "the lowest-id task is in the window"
     );
     assert!(
-        window.debug_bounds("sticky-task-row-1").is_none(),
-        "the oldest task is past the window, not painted over the transcript"
+        window.debug_bounds("sticky-task-row-14").is_none(),
+        "the highest-id task is past the window, not painted over the transcript"
     );
     assert!(
         window.debug_bounds("sticky-tasks-more").is_some(),
@@ -714,12 +714,12 @@ fn a_long_task_list_scrolls_inside_the_strip(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
     });
     assert!(
-        window.debug_bounds("sticky-task-row-1").is_some(),
-        "the oldest task is reachable"
+        window.debug_bounds("sticky-task-row-14").is_some(),
+        "the highest-id task is reachable"
     );
     assert!(
-        window.debug_bounds("sticky-task-row-14").is_none(),
-        "the newest scrolled out of the window"
+        window.debug_bounds("sticky-task-row-1").is_none(),
+        "the lowest-id task scrolled out of the window"
     );
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);

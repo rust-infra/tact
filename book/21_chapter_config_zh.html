@@ -654,6 +654,8 @@ notifications_enabled = true
 snapshot_max_items = 120
 micro_compact_enabled = true
 memory_enabled = true      # 关闭后不注入 MEMORY.md 索引，也不注册 save_memory / load_memory
+prompt_suggestions = true  # 回答结束后预测下一句；关闭后 TUI 与桌面都不再显示
+prompt_suggestions_mode = "model"  # rules | model | off；model 为默认，每轮多一次模型调用
 # 记忆目录（可选）。缺省按仓库派生 ~/.tact/projects/&lt;slug&gt;/memory；
 # ~ / ~/x 展开为 $HOME，相对路径按 workdir 解析。
 # auto_memory_directory = &quot;~/my-memories&quot;
@@ -843,6 +845,21 @@ OpenAI-compatible 代理入口同时提供能读图与不能读图的 id"这种�
 <td>—（关闭后不注入 <code>MEMORY.md</code> 索引与
 <code>MEMORY_GUIDANCE</code>，也不注册 <code>save_memory</code> /
 <code>load_memory</code>）</td>
+</tr>
+<tr>
+<td><code>prompt_suggestions</code></td>
+<td><code>true</code></td>
+<td>—（回答结束后发布下一句建议；空列表表示撤回。仅在有消费者时生成：
+内建 TUI / 桌面，或声明了 <code>session.promptSuggestions</code> 的 ACP
+客户端；headless 与未声明的客户端不生成、也不额外调用模型）</td>
+</tr>
+<tr>
+<td><code>prompt_suggestions_mode</code></td>
+<td><code>&quot;model&quot;</code></td>
+<td>—（默认 <code>model</code>：有消费者时每轮成功回合基于最近对话多一次模型调用，
+预测一句简洁的下一句用户输入（本地归一化与过滤后最多保留一条），
+超时/失败/解析失败或明确 <code>NONE</code> 则撤回列表（不回退规则）；
+<code>rules</code> 本地规则且只在有可操作产物时出声；<code>off</code> 等同关闭）</td>
 </tr>
 <tr>
 <td><code>auto_memory_directory</code></td>
@@ -1307,11 +1324,13 @@ tokio-console subscriber。</li>
 <td><code>[tools]</code></td>
 </tr>
 <tr>
-<td><code>--session</code>、<code>--resume-last</code>、<code>--list-sessions</code></td>
-<td>session store（不在 TOML 中）。<code>--resume-last</code> 与
-<code>--list-sessions</code> 传
+<td><code>--list-sessions</code>、<code>resume [SESSION_ID] [--last] [--headless PROMPT]</code></td>
+<td>session store（不在 TOML 中）。<code>--list-sessions</code>
+与 <code>resume</code> 都传
 <code>list_sessions(Some(root_dir))</code>，仅显示当前工作目录的
-session。</td>
+session。<code>resume</code> 裸调用打开交互式选择器；显式 id 必须已存在；
+<code>--headless PROMPT</code> 在所选会话上跑一轮非交互任务。旧的
+<code>--session</code> / <code>--resume-last</code> 顶层 flag 已移除。</td>
 </tr>
 <tr>
 <td><code>--config</code></td>
