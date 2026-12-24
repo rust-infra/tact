@@ -1329,6 +1329,33 @@ const COMMAND_SETTLE_TIMEOUT: Duration = Duration::from_millis(750);
 /// Give the client a moment to auto-answer a permission before announcing
 /// `requires_action`; otherwise every auto-approved tool leaves a stale row.
 const REQUIRES_ACTION_DELAY: Duration = Duration::from_millis(300);
+/// Extra user-turn continuations the adapter may submit after Tact's own
+/// in-kernel continuation budget (`MAX_CONTINUATION_ATTEMPTS`) is exhausted.
+/// Kept small: each one is a real model request, and a response that keeps
+/// truncating after this many pauses is better reported than retried forever.
+const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
+/// Extra continuation attempts when a turn fails without producing any
+/// visible answer (network error, empty turn, or only reasoning). Smaller
+/// than the truncation budget: most permanent failures reach this arm too,
+/// so the retry is a second chance, not a loop.
+const MAX_EMPTY_REPLY_CONTINUATIONS: u32 = 2;
+/// Prompt for an attempt that produced no visible answer. Distinct from the
+/// output-limit prompt: there is no partial answer to resume, only a request
+/// for the answer the failed attempt never wrote.
+const EMPTY_REPLY_CONTINUATION_MESSAGE: &str = "The previous attempt ended without producing an answer. \
+Write the complete answer now; do not repeat the reasoning, and do not repeat a tool call whose \
+effect is already reflected in the conversation.";
+
+/// Delay before an automatic continuation. It grows per attempt so a provider
+/// rate limit, a client backlog, or the user's own next prompt has time to
+/// settle before another request is sent. Attempts are 1-based.
+fn output_continuation_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_secs(2),
+        2 => Duration::from_secs(4),
+        _ => Duration::from_secs(8),
+    }
+}
 // The two shapes a thought control can take (effort tier vs token budget) and
 // the tier ladders each model offers live in `tact_host::thought`, so this
 // adapter, the TUI picker, and the desktop chip cannot disagree about a model.
@@ -1698,6 +1725,10 @@ enum SessionCommand {
     },
     /// A command turn's answer window closed; emit its idle if still owed.
     SettleCommand,
+    /// A delayed continuation's pause elapsed.
+    ContinuationDue {
+        token: u64,
+    },
     /// A permission or elicitation stayed pending long enough to surface the
     /// client's action-required state. Auto-approved requests never reach it.
     RequiresActionIfPending {
@@ -1820,6 +1851,9 @@ fn spawn_actor(
                             // update: nothing claimed a failure, so end cleanly.
                             actor.settle_command_turn(CommandAnswer::Settled)
                         }
+                        Some(SessionCommand::ContinuationDue { token }) => {
+                            actor.continuation_if_due(token)
+                        }
                         Some(SessionCommand::Close(reply)) => {
                             // ACP requires the closed session's final updates
                             // and a cancelled idle *before* the close response
@@ -1868,15 +1902,102 @@ struct OpenTool {
 /// `SessionState` is the client's config surface and must not grow turn
 /// fields. Everything here is created with the session and reset or drained
 /// at a turn boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContinuationKind {
+    /// A reply the provider cut off at its output/context limit.
+    Truncated,
+    /// A failure that produced no visible answer at all: transport error,
+    /// empty turn, or only reasoning.
+    EmptyReply,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingContinuation {
+    token: u64,
+    kind: ContinuationKind,
+}
+
+impl ContinuationKind {
+    fn max_attempts(self) -> u32 {
+        match self {
+            Self::Truncated => MAX_OUTPUT_CONTINUATIONS,
+            Self::EmptyReply => MAX_EMPTY_REPLY_CONTINUATIONS,
+        }
+    }
+
+    fn prompt(self, attempt: u32) -> &'static str {
+        match self {
+            Self::Truncated => tact::recovery::continuation_message(attempt),
+            Self::EmptyReply => EMPTY_REPLY_CONTINUATION_MESSAGE,
+        }
+    }
+
+    fn notice(self, delay: Duration, attempt: u32) -> (String, String) {
+        let max = self.max_attempts();
+        match self {
+            Self::Truncated => (
+                "Reply incomplete".to_string(),
+                format!(
+                    "The previous reply ended before it was complete. Continuing automatically in {}s ({attempt}/{max}).",
+                    delay.as_secs()
+                ),
+            ),
+            Self::EmptyReply => (
+                "No reply produced".to_string(),
+                format!(
+                    "The previous attempt produced no answer. Continuing automatically in {}s ({attempt}/{max}).",
+                    delay.as_secs()
+                ),
+            ),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Turn {
     phase: TurnPhase,
     saw_text: bool,
+    saw_tool: bool,
     agent_message: Option<OpenMessage>,
     thought: Option<OpenMessage>,
     tools: HashMap<String, OpenTool>,
     compaction: CompactionCard,
     awaiting_goal_list: bool,
+    /// Automatic continuations the adapter has dispatched in this turn after
+    /// truncated replies.
+    output_continuations: u32,
+    /// Automatic continuations the adapter has dispatched in this turn after
+    /// failures that produced no visible answer.
+    empty_reply_continuations: u32,
+    /// Delayed continuation waiting to fire. The timer sends its token back;
+    /// a stale token (cancel, close, new prompt, new turn) is ignored instead
+    /// of injecting a stray user turn.
+    pending_continuation: Option<PendingContinuation>,
+    /// Monotonic token source; never reset so a stale timer cannot match a
+    /// later turn's continuation.
+    next_continuation_token: u64,
+}
+
+impl Turn {
+    /// Drop a pending automatic continuation and its budget. Called when a
+    /// real user prompt takes over or the turn ends for any reason.
+    fn reset_continuations(&mut self) {
+        self.output_continuations = 0;
+        self.empty_reply_continuations = 0;
+        self.pending_continuation = None;
+    }
+
+    fn next_continuation_token(&mut self) -> u64 {
+        let token = self.next_continuation_token;
+        self.next_continuation_token = token.wrapping_add(1);
+        token
+    }
+
+    /// No visible answer was produced in this turn: no assistant text and no
+    /// tool call. Reasoning and bookkeeping notices do not count.
+    fn has_no_visible_answer(&self) -> bool {
+        !self.saw_text && !self.saw_tool
+    }
 }
 
 /// The client's compaction card, as a state machine over one compaction.
@@ -2133,6 +2254,9 @@ impl SessionActor {
     }
 
     fn handle_update(&mut self, update: AgentUpdate) {
+        if is_tool_activity(&update) {
+            self.turn.saw_tool = true;
+        }
         match update {
             AgentUpdate::StreamChunk(text) => {
                 self.turn.saw_text = true;
@@ -2330,6 +2454,23 @@ impl SessionActor {
             }
             AgentUpdate::Error(kind) => {
                 self.withdraw_prompt_suggestions();
+                let continuation = match &kind {
+                    AgentErrorKind::Truncated(_) => Some(ContinuationKind::Truncated),
+                    // `Other` also carries permanent failures (auth, bad
+                    // config, contract errors). Retry only the shape that
+                    // looks like a transient or empty attempt: nothing
+                    // actionable was produced at all. Any visible text or a
+                    // tool call takes the existing error path.
+                    AgentErrorKind::Other(_) if self.turn.has_no_visible_answer() => {
+                        Some(ContinuationKind::EmptyReply)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = continuation
+                    && self.schedule_continuation(kind)
+                {
+                    return;
+                }
                 let text = kind.to_string();
                 self.notice(
                     schema::NoticeSeverity::Error,
@@ -2868,13 +3009,21 @@ impl SessionActor {
             let _ = cancellation.cancel();
         }
         self.published_requests.clear();
-        if let Err(error) = self.host.send(UserCommand::Cancel) {
-            warn!(%self.session_id, %error, "failed to send cancel");
+        let pending_continuation = self.turn.pending_continuation.take().is_some();
+        let cancel_failed = self.host.send(UserCommand::Cancel).is_err();
+        if cancel_failed {
+            warn!(%self.session_id, "failed to send cancel");
+        }
+        // A waiting adapter continuation has no active host turn to answer
+        // Cancel, so without this the client would keep a spinner forever.
+        if pending_continuation || cancel_failed {
             if self.turn.phase.is_running() {
-                self.finish_turn(
-                    schema::StopReason::Error(schema::ErrorStopReason::new()),
-                    None,
-                );
+                let stop = if pending_continuation {
+                    schema::StopReason::Cancelled
+                } else {
+                    schema::StopReason::Error(schema::ErrorStopReason::new())
+                };
+                self.finish_turn(stop, None);
             }
         }
     }
@@ -3228,6 +3377,27 @@ impl SessionActor {
     }
 
     fn forward_user(&mut self, command: UserCommand) {
+        let user_prompt = matches!(
+            &command,
+            UserCommand::SubmitTask(_) | UserCommand::SteerTask(_)
+        );
+        let pending_continuation = self.turn.pending_continuation.is_some();
+        if user_prompt {
+            // A real prompt supersedes a waiting automatic continuation and
+            // starts a fresh continuation budget for what the user is asking.
+            self.turn.reset_continuations();
+        }
+        // A steer sent while the host is idle (because a continuation was
+        // pending) would otherwise sit in the steer inbox until a later turn;
+        // deliver it as the new turn it is.
+        let command = if pending_continuation && matches!(&command, UserCommand::SteerTask(_)) {
+            match command {
+                UserCommand::SteerTask(text) => UserCommand::SubmitTask(text),
+                other => other,
+            }
+        } else {
+            command
+        };
         let prompt = matches!(&command, UserCommand::SubmitTask(_));
         let ui_response = matches!(&command, UserCommand::UiResponse(_));
         if prompt && !self.turn.phase.is_running() {
@@ -3247,6 +3417,90 @@ impl SessionActor {
                     None,
                 );
             }
+        }
+    }
+
+    /// Keep a host turn open by scheduling a delayed continuation.
+    ///
+    /// Two bounded cases use this:
+    /// - `Truncated`: after Tact's own in-kernel continuation budget is spent,
+    ///   the ACP turn stays running and a normal prompt is submitted after a
+    ///   growing delay, up to [`MAX_OUTPUT_CONTINUATIONS`] times.
+    /// - `EmptyReply`: a failure produced no visible answer at all (transport
+    ///   error, empty turn, or only reasoning), so the turn gets one more
+    ///   chance after a pause, up to [`MAX_EMPTY_REPLY_CONTINUATIONS`] times.
+    ///
+    /// Returns whether the turn was kept open; `false` means the caller should
+    /// settle it with the existing error path.
+    fn schedule_continuation(&mut self, kind: ContinuationKind) -> bool {
+        if !matches!(self.turn.phase, TurnPhase::Running(TurnOwner::Host)) {
+            return false;
+        }
+        if self.turn.pending_continuation.is_some() {
+            return false;
+        }
+        let used = match kind {
+            ContinuationKind::Truncated => self.turn.output_continuations,
+            ContinuationKind::EmptyReply => self.turn.empty_reply_continuations,
+        };
+        let max = kind.max_attempts();
+        if used >= max {
+            return false;
+        }
+        let attempt = used + 1;
+        let delay = output_continuation_delay(attempt);
+        let token = self.turn.next_continuation_token();
+        self.turn.pending_continuation = Some(PendingContinuation { token, kind });
+        // The partial answer is already on the wire; close its message and
+        // thought so the client draws a clean segment boundary before the
+        // notice. The next assistant message gets a fresh id.
+        self.finalize_agent_message();
+        self.finalize_thought();
+        let (title, description) = kind.notice(delay, attempt);
+        self.notice(schema::NoticeSeverity::Info, title, Some(description));
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = commands.send(SessionCommand::ContinuationDue { token });
+        });
+        true
+    }
+
+    /// Dispatch a scheduled continuation if its token is still current.
+    fn continuation_if_due(&mut self, token: u64) {
+        let Some(pending) = self.turn.pending_continuation else {
+            return;
+        };
+        if pending.token != token {
+            return;
+        }
+        self.turn.pending_continuation = None;
+        if !matches!(self.turn.phase, TurnPhase::Running(TurnOwner::Host)) {
+            return;
+        }
+        let attempt = match pending.kind {
+            ContinuationKind::Truncated => {
+                self.turn.output_continuations = self.turn.output_continuations.saturating_add(1);
+                self.turn.output_continuations
+            }
+            ContinuationKind::EmptyReply => {
+                self.turn.empty_reply_continuations =
+                    self.turn.empty_reply_continuations.saturating_add(1);
+                self.turn.empty_reply_continuations
+            }
+        };
+        let prompt = pending.kind.prompt(attempt);
+        if let Err(error) = self.host.send(UserCommand::SubmitTask(prompt.to_string())) {
+            warn!(%self.session_id, %error, "failed to send continuation");
+            self.notice(
+                schema::NoticeSeverity::Error,
+                "Continuation failed",
+                Some(error.to_string()),
+            );
+            self.finish_turn(
+                schema::StopReason::Error(schema::ErrorStopReason::new()),
+                None,
+            );
         }
     }
 
@@ -3821,6 +4075,8 @@ impl SessionActor {
             ));
         }
         self.turn.saw_text = false;
+        self.turn.saw_tool = false;
+        self.turn.reset_continuations();
         if self.title_sent {
             self.send(schema::SessionUpdate::SessionInfoUpdate(
                 schema::SessionInfoUpdate::new().updated_at(now_rfc3339()),
@@ -4031,6 +4287,24 @@ fn finish_tool_update(
 /// reads with `read_image`, so an ACP image block becomes a saved file plus a
 /// markdown reference to it: no base64 crosses the protocol boundary twice,
 /// and a prompt image behaves exactly like one the user attached in the TUI.
+/// Whether one update reports tool/subagent/background activity, which makes
+/// the turn's failure non-empty even without assistant text.
+fn is_tool_activity(update: &AgentUpdate) -> bool {
+    matches!(
+        update,
+        AgentUpdate::StepQueued { .. }
+            | AgentUpdate::StepStarted { .. }
+            | AgentUpdate::StepFinished { .. }
+            | AgentUpdate::StepFailed { .. }
+            | AgentUpdate::ToolProgress { .. }
+            | AgentUpdate::ToolTranscript { .. }
+            | AgentUpdate::ToolTranscriptStream { .. }
+            | AgentUpdate::ToolMeta { .. }
+            | AgentUpdate::BackgroundTaskFinished { .. }
+            | AgentUpdate::SubagentFinished { .. }
+    )
+}
+
 fn prompt_text(
     blocks: &[schema::ContentBlock],
     work_dir: &Path,
@@ -6378,5 +6652,23 @@ mod tests {
             [schema::BackgroundWork::Terminal(terminal)]
                 if terminal.terminal_id.0.as_ref() == "tact-bg-abc"
         ));
+    }
+
+    #[test]
+    fn output_continuation_delay_grows_and_caps() {
+        assert_eq!(output_continuation_delay(1), Duration::from_secs(2));
+        assert_eq!(output_continuation_delay(2), Duration::from_secs(4));
+        assert_eq!(output_continuation_delay(3), Duration::from_secs(8));
+        assert_eq!(output_continuation_delay(99), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn continuation_kinds_keep_separate_budgets_and_notices() {
+        assert_eq!(ContinuationKind::Truncated.max_attempts(), 3);
+        assert_eq!(ContinuationKind::EmptyReply.max_attempts(), 2);
+        let (title, description) = ContinuationKind::EmptyReply.notice(Duration::from_secs(2), 1);
+        assert_eq!(title, "No reply produced");
+        assert!(description.contains("produced no answer"));
+        assert!(!description.contains("output"));
     }
 }

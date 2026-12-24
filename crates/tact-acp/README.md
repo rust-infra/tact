@@ -76,6 +76,21 @@ so importing a session a live host still holds (a running T3 thread, `tact-ui`,
   happened and what to do next. In the other direction, the desktop's ACP
   bridge reads those two back as failed turns of the matching class rather than
   a clean finish.
+- Before reporting `max_tokens`, the adapter itself tries up to three extra
+  turns after Tact's in-kernel continuation budget is spent. Each is scheduled
+  after a growing pause (2s, 4s, 8s) and announced with a neutral `Reply
+  incomplete` notice (the typed `Truncated` class also covers a context-window
+  cut, so the text does not assert what stopped the reply). Separately, an
+  `Other` failure with no visible answer at all — transport failure, empty
+  turn, or only reasoning — gets up to two delayed continuations announced as
+  `No reply produced`, using a prompt that asks for the missing answer rather
+  than resuming a partial one. A turn with visible text or any tool activity
+  keeps the existing error path. Both budgets stay inside the same ACP turn
+  (no `idle` between segments); a real user prompt or `session/cancel`
+  invalidates a pending continuation, so a cancelled turn settles as `cancelled`
+  instead of letting the timer submit work after the cancel. Only when the
+  relevant bounded budget is exhausted does the turn end with its normal stop
+  reason (`max_tokens` for truncation, `error` otherwise).
 - Three session config options (`type: "select"`) are returned by `session/new`
   and `session/resume`, and updated through `session/set_config_option`:
   - `model` (`category: "model"`) — values from the configured
