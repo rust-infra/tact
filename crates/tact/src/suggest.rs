@@ -66,6 +66,7 @@ pub struct ToolOutcome {
 enum HistoryLine {
     User(String),
     Assistant(String),
+    Summary(String),
     Tool {
         name: String,
         status: ToolResultStatus,
@@ -164,9 +165,11 @@ impl TurnDigest {
 
 /// Collect a bounded, tool-content-free excerpt of the recent conversation.
 ///
-/// Tool calls keep only their name, status, and path/command label. The excerpt
-/// is limited to the newest entries within [`MAX_MODEL_HISTORY_CHARS`] so an
-/// old, long transcript cannot crowd out the turn just completed.
+/// A compaction summary is kept as context so predictions after `/compact` do
+/// not lose the original goal. Tool calls keep only their name, status, and
+/// path/command label. The excerpt is limited to the newest entries within
+/// [`MAX_MODEL_HISTORY_CHARS`] so an old, long transcript cannot crowd out the
+/// turn just completed.
 fn build_model_history(transcript: &[AgentMessage]) -> Vec<HistoryLine> {
     let mut pending: HashMap<String, (String, Value)> = HashMap::new();
     let mut entries = Vec::new();
@@ -184,9 +187,14 @@ fn build_model_history(transcript: &[AgentMessage]) -> Vec<HistoryLine> {
                     entries.push(HistoryLine::Assistant(truncate_text(&text, 2_500)));
                 }
             }
+            MessageOrigin::CompactionSummary => {
+                let text = message.text_content();
+                if !text.trim().is_empty() {
+                    entries.push(HistoryLine::Summary(truncate_text(&text, 1_500)));
+                }
+            }
             MessageOrigin::ToolResult
             | MessageOrigin::InjectedContext { .. }
-            | MessageOrigin::CompactionSummary
             | MessageOrigin::GoalContext
             | MessageOrigin::SubagentResult
             | MessageOrigin::Continuation => {}
@@ -239,6 +247,7 @@ fn build_model_history(transcript: &[AgentMessage]) -> Vec<HistoryLine> {
 fn history_line_len(entry: &HistoryLine) -> usize {
     match entry {
         HistoryLine::User(text) | HistoryLine::Assistant(text) => text.chars().count() + 7,
+        HistoryLine::Summary(text) => text.chars().count() + 10,
         HistoryLine::Tool { name, label, .. } => name.chars().count() + label.chars().count() + 16,
     }
 }
@@ -364,6 +373,11 @@ pub fn model_brief(turn: &TurnDigest) -> String {
                 }
                 HistoryLine::Assistant(text) => {
                     brief.push_str("assistant:\n");
+                    brief.push_str(text);
+                    brief.push('\n');
+                }
+                HistoryLine::Summary(text) => {
+                    brief.push_str("conversation summary:\n");
                     brief.push_str(text);
                     brief.push('\n');
                 }
@@ -1009,6 +1023,24 @@ mod tests {
         assert!(
             !brief.contains("SECRET BODY"),
             "tool input content must not reach the suggester: {brief}"
+        );
+    }
+
+    #[test]
+    fn model_brief_keeps_the_compaction_summary() {
+        let transcript = vec![
+            AgentMessage::text(
+                AgentRole::User,
+                MessageOrigin::CompactionSummary,
+                "original goal: add a cache to the parser",
+            ),
+            user("continue"),
+            assistant("done"),
+        ];
+        let brief = model_brief(&TurnDigest::from_transcript(&transcript, &[]));
+        assert!(
+            brief.contains("conversation summary:\noriginal goal: add a cache to the parser"),
+            "{brief}"
         );
     }
 
