@@ -3016,15 +3016,13 @@ impl SessionActor {
         }
         // A waiting adapter continuation has no active host turn to answer
         // Cancel, so without this the client would keep a spinner forever.
-        if pending_continuation || cancel_failed {
-            if self.turn.phase.is_running() {
-                let stop = if pending_continuation {
-                    schema::StopReason::Cancelled
-                } else {
-                    schema::StopReason::Error(schema::ErrorStopReason::new())
-                };
-                self.finish_turn(stop, None);
-            }
+        if (pending_continuation || cancel_failed) && self.turn.phase.is_running() {
+            let stop = if pending_continuation {
+                schema::StopReason::Cancelled
+            } else {
+                schema::StopReason::Error(schema::ErrorStopReason::new())
+            };
+            self.finish_turn(stop, None);
         }
     }
 
