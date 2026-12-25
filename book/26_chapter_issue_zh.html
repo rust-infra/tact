@@ -375,6 +375,7 @@
 </div>
 <div class="toc-group">
 <ol class="toc-list">
+<li class="toc-l2"><a href="#2026-12-25--tui-%E8%BE%93%E5%85%A5%E6%A1%86%E5%87%BA%E7%8E%B0%E9%BC%A0%E6%A0%87%E8%BD%AC%E4%B9%89%E5%BA%8F%E5%88%97%E4%B9%B1%E7%A0%81" title="2026-12-25 — TUI 输入框出现鼠标转义序列乱码"><span class="toc-label">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</span></a></li>
 <li class="toc-l2"><a href="#2026-12-15--%E4%B8%8B%E4%B8%80%E5%8F%A5%E5%BB%BA%E8%AE%AE%E6%A8%A1%E5%9E%8B%E5%A4%B1%E8%B4%A5%E4%B8%8D%E5%86%8D%E5%9B%9E%E9%80%80%E6%A8%A1%E6%9D%BF%E8%A7%84%E5%88%99" title="2026-12-15 — 下一句建议：模型失败不再回退模板规则"><span class="toc-label">2026-12-15 — 下一句建议：模型失败不再回退模板规则</span></a></li>
 <li class="toc-l2"><a href="#2026-12-13--acp-%E5%85%A8%E9%83%A8%E4%BB%BB%E5%8A%A1%E5%AE%8C%E6%88%90%E5%90%8E%E8%AE%A1%E5%88%92%E5%8D%A1%E7%89%87%E4%BB%8D%E5%81%9C%E7%95%99%E5%9C%A8-3-3" title="2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3"><span class="toc-label">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</span></a></li>
 <li class="toc-l2"><a href="#2026-11-27--windows-%E4%B8%8A%E6%97%A0%E6%B3%95%E8%AF%BB%E5%8F%96%E8%BF%9B%E7%A8%8B%E8%BA%AB%E4%BB%BD" title="2026-11-27 — Windows 上无法读取进程身份"><span class="toc-label">2026-11-27 — Windows 上无法读取进程身份</span></a></li>
@@ -854,6 +855,35 @@ bugfix日志</strong>，记录有用户可见或 API
 <a href="../ARCHITECTURE.md"><code>ARCHITECTURE.md</code></a> 和对应章节，
 更早的设计与实施记录保存在 Git 历史中。正文中出现的旧 spec / plan
 文件名只用于标识当时的修订，文件本身已删除。</p>
+<h2 id="2026-12-25--tui-输入框出现鼠标转义序列乱码">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</h2>
+<p><strong>现象：</strong> 输入框里出现
+<code>^[[&lt;35;77;8M^[[&lt;35;75;10M…</code> 这样的文本，鼠标移动时不断累积，
+随后输入法也无法输入。</p>
+<p><strong>根因：</strong> 这些是 SGR 鼠标上报（<code>35</code> = 无按键移动）。
+TUI 启动时 <code>EnableMouseCapture</code> 打开了 1003（any-event tracking），
+而 agent 的 <code>bash</code> / 后台任务子进程继承了 TUI 的 stdin/TTY；子进程一旦调用
+<code>tcsetattr</code>（<code>stty</code>、凭据提示、TUI 程序等）就会把终端恢复成
+canonical + echo 模式。TUI 只在启动时 <code>enable_raw_mode()</code> 一次，之后不再恢复，
+于是终端驱动把鼠标上报按 <code>^[</code> 形式回显到输入框区域，canonical 模式又让按键
+（包括输入法提交的文本）要等到换行才交给应用。</p>
+<p><strong>决策：</strong> agent 子进程不再继承 TUI 的终端：<code>bash</code> 与后台任务
+设置 <code>stdin(Stdio::null())</code>，Unix 上在 <code>pre_exec</code> 里调用
+<code>setsid()</code> 脱离控制终端（同时仍是进程组组长，<code>kill(-pid)</code> 清理不变）；
+其余非交互子进程（<code>rtk --version</code>、<code>git branch -d</code>）也补上
+<code>stdin(null)</code>。TUI 侧在 <code>EnableMouseCapture</code> 之后关闭 1003
+（<code>\x1b[?1003l</code>）：<code>MouseEventKind::Moved</code> 本来就没有处理，保留
+1000/1002/1006 即可。</p>
+<p><strong>验证：</strong> <code>cargo test -p tact tool::bash::tests</code>（新增
+<code>bash_child_does_not_inherit_the_tui_stdin</code>）、
+<code>cargo test -p tact background::tests</code>、<code>cargo check -p tui</code>；
+PTY 实测启动序列包含 <code>?1003h</code> 与随后的 <code>?1003l</code>，且子进程
+<code>stty sane</code> 不再改变父终端模式。</p>
+<p><strong>代码位置：</strong><code>crates/tact/src/tool/bash.rs</code>（
+<code>configure_process_group</code>、<code>bash</code>）、
+<code>crates/tact/src/background.rs</code>（<code>configure_process_group</code>、
+<code>run_background_process</code>）、<code>crates/tact/src/hook/rtk_filter.rs</code>、
+<code>crates/tact/src/worktree/mod.rs</code>、<code>crates/tui/src/lib.rs</code>（
+<code>run_tui</code>）。</p>
 <h2 id="2026-12-15--下一句建议模型失败不再回退模板规则">2026-12-15 — 下一句建议：模型失败不再回退模板规则</h2>
 <p><strong>现象：</strong> 默认 <code>prompt_suggestions_mode = "model"</code> 下，文档编辑回合后
 输入框上方出现两条模板建议「运行相关测试 · 查看这次改动的 diff (Tab)」；它们既不是模型对用户

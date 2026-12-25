@@ -57,7 +57,22 @@ fn report_pending(
 
 #[cfg(unix)]
 fn configure_process_group(command: &mut Command) {
-    command.process_group(0);
+    // The shell is non-interactive. Detach it from the TUI's controlling
+    // terminal so a command that calls `tcsetattr` (stty, a credential
+    // prompt, a TUI program) cannot reset the TUI's raw mode and make the
+    // terminal echo mouse reports into the input box. `setsid` also makes
+    // the child a process-group leader, so the existing `kill(-pid)` teardown
+    // still reaches the whole tree.
+    // SAFETY: `setsid` is async-signal-safe and only detaches the child from
+    // the controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Lower the scheduling priority of the child's entire process group so
@@ -238,6 +253,7 @@ pub async fn bash(ctx: ToolContext, input: BashInput) -> Result<String> {
         }
     };
     process
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -413,6 +429,25 @@ mod tests {
         .unwrap();
 
         assert_eq!(output, "(no output)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_child_does_not_inherit_the_tui_stdin() {
+        let context = test_context("bash_child_does_not_inherit_the_tui_stdin");
+
+        let output = run_tool(
+            &context,
+            BashTool,
+            "bash",
+            serde_json::json!({
+                "command": "if [ -t 0 ]; then echo tty; else echo not-a-tty; fi"
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output, "not-a-tty");
     }
 
     #[tokio::test]

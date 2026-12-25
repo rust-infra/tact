@@ -271,6 +271,13 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
         EnableMouseCapture,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
+    // `EnableMouseCapture` also turns on 1003 (any-event tracking), which
+    // reports every pointer move. The TUI ignores `MouseEventKind::Moved`,
+    // and the flood of reports can fill the TTY buffer and split escape
+    // sequences across reads. Keep 1000 (press/release) + 1002 (drag) + 1006
+    // (SGR) only.
+    #[cfg(unix)]
+    execute!(stdout, crossterm::style::Print("\x1b[?1003l"))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
