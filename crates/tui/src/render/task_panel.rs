@@ -553,4 +553,58 @@ mod sticky_host_tests {
             }
         }
     }
+    /// Clicking anywhere on the Background segment — not only its `[Background]`
+    /// label — selects that domain and toggles its fold. The rest of the title
+    /// row used to fall through to "toggle the active domain", so with Tasks and
+    /// Background both visible a click on the Background summary or `▼` toggled
+    /// Tasks and left Background alone.
+    #[test]
+    fn clicking_the_background_segment_rest_selects_and_folds_background() {
+        use agent_tui_kit::state::StickyTab;
+
+        let mut app = make_app();
+        seed_tasks(&mut app, "task work");
+        seed_running_background(&mut app, "018f3a2c", "cargo build");
+        let _ = super::super::test_harness::render_main_area_terminal(&mut app, 100, 20);
+        let tabs = app.mouse.chrome.sticky_tabs().to_vec();
+        let bg = tabs
+            .iter()
+            .find(|(tab, _)| *tab == StickyTab::Background)
+            .expect("Background tab")
+            .1;
+        assert!(
+            bg.width > "[Background]".chars().count() as u16,
+            "the hit rect must cover the whole segment, not just the label: {bg:?}"
+        );
+
+        // Tasks is the visible fallback active domain; Background is painted
+        // beside it. Click its summary rest, right of the bracket label.
+        let click = |app: &mut crate::widgets::state::App, x: u16, y: u16| {
+            crate::handle_mouse_event(
+                app,
+                crossterm::event::MouseEvent {
+                    kind: crossterm::event::MouseEventKind::Down(
+                        crossterm::event::MouseButton::Left,
+                    ),
+                    column: x,
+                    row: y,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+            );
+        };
+        let rest_x = bg.x + "[Background]".chars().count() as u16 + 2;
+        click(&mut app, rest_x, bg.y);
+        assert_eq!(
+            app.mouse.active_sticky_tab,
+            StickyTab::Background,
+            "clicking the summary rest must select Background"
+        );
+        assert!(app.background_panel().expanded);
+
+        click(&mut app, rest_x, bg.y);
+        assert!(
+            !app.background_panel().expanded,
+            "clicking the same segment again must fold Background"
+        );
+    }
 }

@@ -375,6 +375,7 @@
 </div>
 <div class="toc-group">
 <ol class="toc-list">
+<li class="toc-l2"><a href="#2026-12-26--tui-background-sticky-%E6%8A%98%E5%8F%A0%E7%82%B9%E5%87%BB%E6%B2%A1%E5%8F%8D%E5%BA%94" title="2026-12-26 — TUI：Background sticky 折叠点击没反应"><span class="toc-label">2026-12-26 — TUI：Background sticky 折叠点击没反应</span></a></li>
 <li class="toc-l2"><a href="#2026-12-25--tui-%E6%B5%81%E5%BC%8F%E8%BE%93%E5%87%BA%E6%97%B6%E7%82%B9%E5%87%BB%E6%8A%98%E5%8F%A0%E6%91%98%E8%A6%81%E5%81%B6%E5%B0%94%E4%B8%8D%E5%B1%95%E5%BC%80" title="2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开"><span class="toc-label">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</span></a></li>
 <li class="toc-l2"><a href="#2026-12-25--tui-%E8%A7%A6%E6%91%B8%E6%9D%BF%E5%8F%8C%E6%8C%87%E6%BB%9A%E5%8A%A8%E6%94%B9%E4%B8%BA%E6%BB%9A%E5%8A%A8%E4%BC%9A%E8%AF%9D%E8%AE%B0%E5%BD%95" title="2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录"><span class="toc-label">2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录</span></a></li>
 <li class="toc-l2"><a href="#2026-12-25--tui-%E8%BE%93%E5%85%A5%E6%A1%86%E5%87%BA%E7%8E%B0%E9%BC%A0%E6%A0%87%E8%BD%AC%E4%B9%89%E5%BA%8F%E5%88%97%E4%B9%B1%E7%A0%81" title="2026-12-25 — TUI 输入框出现鼠标转义序列乱码"><span class="toc-label">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</span></a></li>
@@ -857,25 +858,46 @@ bugfix日志</strong>，记录有用户可见或 API
 <a href="../ARCHITECTURE.md"><code>ARCHITECTURE.md</code></a> 和对应章节，
 更早的设计与实施记录保存在 Git 历史中。正文中出现的旧 spec / plan
 文件名只用于标识当时的修订，文件本身已删除。</p>
+<h2 id="2026-12-26--tui-background-sticky-折叠点击没反应">2026-12-26 — TUI：Background sticky 折叠点击没反应</h2>
+<p><strong>现象：</strong> 底部 sticky 标题行里，点击 Background 段的摘要或箭头没有反应，
+Background 不切换、也不折叠/展开。</p>
+<p><strong>根因：</strong> <code>render_sticky_host</code> 只把
+<code>[Background]</code> 方括号标签的列宽登记为 tab 命中矩形；标签右侧的整段摘要
+（<code>1 · ⏳ … ▼</code>）落在矩形之外，点击时 <code>sticky_tab_at</code> 返回
+<code>None</code>，处理器于是按「点空白区域」处理，折叠当前 active 域而不是 Background。
+Tasks 与 Background 同时可见时 active 默认回退到 Tasks，所以点击 Background 的摘要/箭头
+只会动 Tasks，Background 看起来毫无反应。</p>
+<p><strong>决策：</strong> 每个域的 tab 命中矩形覆盖整段可见标题（标签、空格、摘要与
+<code>▼</code>），按面板宽度截断；点击任一域的标题任一处都先选中该域，再由「选中域」规则
+切换展开。三处分隔空格仍不属于任何 tab。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui --lib task_panel</code>；新增
+<code>clicking_the_background_segment_rest_selects_and_folds_background</code>（真实渲染
+后点 Background 摘要位置：先切到 Background，再点折叠它）。</p>
+<p><strong>代码位置：</strong><code>crates/agent_tui_kit/src/render/sticky_host.rs</code>（
+<code>render_sticky_host</code> 的 <code>tab_areas</code>）、
+<code>crates/tui/src/render/task_panel.rs</code>（测试）。</p>
 <h2 id="2026-12-25--tui-流式输出时点击折叠摘要偶尔不展开">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</h2>
-<p><strong>现象：</strong> 点击折叠摘要有时没反应，尤其在 agent 正在流式输出时；
+<p><strong>现象：</strong> 点击 thinking / tools 的折叠摘要有时没反应，尤其在 agent 正在流式输出时；
 看起来像面板失焦。</p>
-<p><strong>根因：</strong> 折叠点击依赖上一帧渲染记录的 <code>open_actions</code>
-屏幕矩形。事件循环在 <code>select!</code> 里收到鼠标事件后立即处理，而 agent 更新只在
-循环顶部 drain；流式输出会让日志在上一帧之后继续增长，折叠摘要下移，点击落在旧矩形上，
-<code>open_action_at</code> 找不到目标。<code>FocusedPanel</code> 只是状态栏显示，
-不参与点击门控，所以不是失焦。另一个独立原因是双击折叠字形：第一次点击展开后，
-第二次点击落在同一位置的展开态 <code>⏷</code> 上，又把它折回去。</p>
-<p><strong>决策：</strong> 把绘制抽成 <code>draw_tui</code>；处理鼠标事件前先 drain
-<code>agent_rx</code>，若 <code>should_repaint</code> 则先重绘，再用最新 hit rects
-解析点击。<code>app.dirty = true</code> 移到事件处理之后，避免无谓的预渲染。
-折叠切换按位置做 500ms 去抖（<code>MouseState::last_fold_toggle</code>），双击字形只切换一次。</p>
-<p><strong>验证：</strong> <code>cargo test -p tui</code>（920 passed）、
-<code>cargo clippy -p tui --all-targets -- -D warnings</code>、
-<code>cargo fmt --check</code>；新增
+<p><strong>根因：</strong> 有两个。其一是双击折叠字形：第一次点击展开后，第二次点击落在
+同一位置的展开态 <code>⏷</code> 上，又把它折回去，于是读者看到的是「点了展不开」。
+其二是「先 drain 再重绘再处理点击」的修法本身会把点击弄丢：折叠点击依赖当前屏幕那帧
+记录的 <code>open_actions</code> 矩形，而 <code>draw_tui</code> 会同时更新画面和
+矩形；若在处理鼠标前先应用排队的流式更新并重绘，tail 跟随会把摘要移走，再用旧画面
+坐标去新矩形里找目标，就落到了别的行上。<code>FocusedPanel</code> 只是状态栏显示，
+不参与点击门控，所以不是失焦。</p>
+<p><strong>决策：</strong> 鼠标事件只在当前已绘制的那一帧上路由，不提前 drain
+<code>agent_rx</code>，也不提前重绘；排队的更新留给下一轮循环顶部统一应用并绘制。
+<code>app.dirty = true</code> 留在事件处理之后，避免无谓的预渲染。折叠切换按位置做
+500ms 去抖（<code>MouseState::last_fold_toggle</code>），双击字形只切换一次。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui --lib tool_fold_tests</code>、
+<code>cargo test -p tui --lib handlers::mouse</code>；新增
+<code>clicking_a_folded_summary_with_queued_streaming_updates_expands_it</code>
+（排队流式更新会移动摘要时，点击已绘制帧的摘要仍展开）、
 <code>double_clicking_the_fold_glyph_does_not_toggle_twice</code>。</p>
 <p><strong>代码位置：</strong><code>crates/tui/src/lib.rs</code>（
-<code>draw_tui</code>、<code>run_tui</code> 的 <code>Event::Mouse</code> 分支）、
+<code>draw_tui</code>、<code>handle_tui_mouse_event</code>、
+<code>run_tui</code> 的 <code>Event::Mouse</code> 分支）、
 <code>crates/tui/src/handlers/mouse.rs</code>（<code>handle_mouse_down</code>）、
 <code>crates/agent_tui_kit/src/state/mouse_state.rs</code>（
 <code>last_fold_toggle</code>）。</p>

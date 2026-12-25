@@ -457,17 +457,7 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
                         }
                     }
                     Event::Mouse(mouse) => {
-                        // Apply updates that arrived since the last frame so the
-                        // hit rects the click resolves against match the screen
-                        // the user clicked. A streaming log can shift a fold
-                        // summary between the last render and the click.
-                        while let Ok(update) = app.agent_rx.try_recv() {
-                            app.handle_agent_update(update);
-                        }
-                        if should_repaint(&app) {
-                            draw_tui(&mut terminal, &mut app, &mut last_size)?;
-                        }
-                        handle_mouse_event(&mut app, mouse);
+                        handle_tui_mouse_event(&mut app, mouse);
                     }
                     Event::Paste(data) => {
                         // A paste is not always text: a screenshot or a
@@ -517,11 +507,22 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
     Ok(())
 }
 
+/// Route one mouse event against the frame currently on screen.
+///
+/// Queued agent updates are deliberately left for the top of the next loop
+/// iteration, after the click is routed: the hit rects were recorded from the
+/// displayed frame, so draining and repainting first lets a streaming append
+/// move a fold summary before the click resolves. The same screen position
+/// then hits whatever replaced it and the click is lost.
+fn handle_tui_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    handle_mouse_event(app, mouse);
+}
+
 /// Paint one frame and clear the dirty flag.
 ///
-/// Extracted so the event loop can repaint before resolving a mouse click
-/// against the hit rects: a streaming log can shift a fold summary between
-/// the last frame and the click.
+/// The single write for both the pixels and the mouse hit rects, so a click
+/// routed against the frame on screen always resolves against the geometry
+/// that frame recorded.
 fn draw_tui(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,

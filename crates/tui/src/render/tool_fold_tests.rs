@@ -1486,3 +1486,68 @@ fn a_turn_end_leaves_an_earlier_open_region_alone() {
         "this turn's region folds at the turn end: {text}"
     );
 }
+
+#[test]
+fn clicking_a_folded_summary_with_queued_streaming_updates_expands_it() {
+    use crate::render::test_harness::render_app_text;
+    use std::path::PathBuf;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    let (agent_tx, agent_rx) = unbounded_channel();
+    let (user_cmd_tx, _user_cmd_rx) = unbounded_channel();
+    let (plugin_tx, _plugin_req_rx) = unbounded_channel();
+    let (_plugin_event_tx, plugin_rx) = unbounded_channel();
+    let (history_tx, _history_rx) = unbounded_channel();
+    let mut app = App::new(
+        agent_rx,
+        None,
+        plugin_rx,
+        plugin_tx,
+        user_cmd_tx,
+        PathBuf::from("."),
+        Vec::new(),
+        "fold-queued".into(),
+        history_tx,
+        "ink".into(),
+        String::new(),
+        Vec::new(),
+    );
+    thought_then_reads(&mut app);
+    let _ = render_app_text(&mut app, 100, 24);
+
+    let summary = app
+        .mouse
+        .open_actions()
+        .iter()
+        .find(|action| {
+            matches!(
+                action.target,
+                agent_tui_kit::render::log::OpenTarget::ActivityRegion { .. }
+            )
+        })
+        .cloned()
+        .expect("folded region summary");
+    let x = summary.rect.x + 2;
+    let y = summary.rect.y;
+
+    // A streaming update arrives between the painted frame and the click. It
+    // shifts the tail-pinned log, so applying it before routing the click
+    // would leave the summary under a different row.
+    agent_tx
+        .send(AgentUpdate::StreamChunk("queued line\n\n".repeat(20)))
+        .unwrap();
+
+    crate::handle_tui_mouse_event(
+        &mut app,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+    );
+    assert!(
+        !app.tools().unfolded_regions.is_empty(),
+        "clicking the painted summary must expand it even when updates are queued"
+    );
+}

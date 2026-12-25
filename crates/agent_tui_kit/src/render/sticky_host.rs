@@ -48,7 +48,8 @@ use crate::{
 /// Extra rows for sticky chrome: bottom border joins the Log box (sides continue).
 pub const STICKY_BORDER_ROWS: u16 = 1;
 
-/// Hit areas the host renders this frame (tab label rects).
+/// Hit areas the host renders this frame (each visible tab's whole segment:
+/// label, summary rest, and fold arrow).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StickyHostHitAreas {
     pub tab_areas: Vec<(StickyTab, Rect)>,
@@ -250,16 +251,23 @@ pub fn render_sticky_host(frame: &mut Frame, area: Rect, ctx: &RenderCtx) -> Sti
 
         let label_width = UnicodeWidthStr::width(label_text);
         spans.push(Span::styled(label_text.to_string(), label_style));
-        tab_areas.push((tab, Rect::new(x_cursor, title_y, label_width as u16, 1)));
-        x_cursor = x_cursor.saturating_add(label_width as u16);
 
         spans.push(Span::styled(" ", row_style));
-        x_cursor = x_cursor.saturating_add(1);
 
         let rest = title_rest(ctx, tab);
         let rest_width = UnicodeWidthStr::width(rest.as_str());
         spans.push(Span::styled(rest, rest_style));
-        x_cursor = x_cursor.saturating_add(rest_width as u16);
+
+        // The whole segment — label, summary, and its `▼` — belongs to this
+        // domain. Recording only the bracket label left the rest of a tab row
+        // toggling whichever domain happened to be active instead of the one
+        // the reader clicked.
+        let segment_width = (label_width + 1 + rest_width) as u16;
+        let width = segment_width.min(inner.right().saturating_sub(x_cursor));
+        if width > 0 {
+            tab_areas.push((tab, Rect::new(x_cursor, title_y, width, 1)));
+        }
+        x_cursor = x_cursor.saturating_add(segment_width);
     }
 
     let title_area = Rect {
