@@ -12,6 +12,5 @@
     }
   ],
   "model": "claude-test",
-  "stream": false,
   "system": "Be concise."
 }

@@ -194,7 +194,7 @@ async fn responses_provider_uses_the_fixed_suffix_and_bearer_header() {
 async fn anthropic_provider_uses_messages_and_x_api_key() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/messages"))
+        .and(path("/v1/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "msg_1",
             "type": "message",
@@ -223,14 +223,14 @@ async fn anthropic_provider_uses_messages_and_x_api_key() {
     assert!(response.request_body.is_none());
 
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests[0].url.path(), "/messages");
+    assert_eq!(requests[0].url.path(), "/v1/messages");
     assert_eq!(
         requests[0].headers.get("x-api-key").unwrap(),
         "sk-ant-secret"
     );
     assert_eq!(
         requests[0].headers.get("anthropic-version").unwrap(),
-        "2023-06-01"
+        "2026-10-21"
     );
     assert_headers_golden("anthropic", &requests[0]);
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();

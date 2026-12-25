@@ -1,11 +1,11 @@
 # Tact LLM SDK Feature Edges
 
-Reviewed 2026-11-08.
+Reviewed 2026-12-25.
 
 | Feature | Adds | Stable public surface |
 | --- | --- | --- |
 | `core` | model contract, auth, limits, metadata, policy, endpoint | builder/facade types only |
-| `anthropic` | `reqwest 0.12`, `reqwest-eventsource`, `httpdate` | Anthropic constructor |
+| `anthropic` | `anthropic 0.5` (official SDK, rustls) | Anthropic constructor |
 | `openai-chat` | `reqwest 0.13`, SSE, `async-openai`, `httpdate` | Chat constructors and `ChatDialect` |
 | `openai-responses` | `reqwest 0.13`, SSE, `async-openai-responses`, `secrecy 0.10`, `httpdate` | Responses constructors |
 | `openai` | both OpenAI protocols | both OpenAI constructor families |

@@ -12,6 +12,7 @@ categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 tact_agent_api = { version = "2.0.0", path = "../agent_api" }
+anthropic = { workspace = true, optional = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true, optional = true }
 thiserror = "2"
@@ -22,7 +23,6 @@ httpdate = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 reqwest13 = { workspace = true, optional = true }
 eventsource-stream = { workspace = true, optional = true }
-reqwest-eventsource = { workspace = true, optional = true }
 secrecy = { workspace = true }
 secrecy10 = { workspace = true, optional = true }
 serde = { workspace = true }
@@ -36,7 +36,7 @@ uuid = { workspace = true }
 [features]
 default = ["core"]
 core = []
-anthropic = ["core", "dep:reqwest", "dep:reqwest-eventsource", "dep:httpdate"]
+anthropic = ["core", "dep:anthropic"]
 openai-chat = ["core", "dep:reqwest", "reqwest/stream", "dep:eventsource-stream", "dep:async-openai", "dep:httpdate"]
 openai-responses = ["core", "dep:reqwest13", "reqwest13/stream", "dep:eventsource-stream", "dep:async-openai-responses", "dep:secrecy10", "dep:httpdate"]
 openai = ["openai-chat", "openai-responses"]

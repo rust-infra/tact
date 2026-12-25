@@ -379,6 +379,7 @@
 <li class="toc-l2"><a href="#2026-12-25--tui-%E6%B5%81%E5%BC%8F%E8%BE%93%E5%87%BA%E6%97%B6%E7%82%B9%E5%87%BB%E6%8A%98%E5%8F%A0%E6%91%98%E8%A6%81%E5%81%B6%E5%B0%94%E4%B8%8D%E5%B1%95%E5%BC%80" title="2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开"><span class="toc-label">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</span></a></li>
 <li class="toc-l2"><a href="#2026-12-25--tui-%E8%A7%A6%E6%91%B8%E6%9D%BF%E5%8F%8C%E6%8C%87%E6%BB%9A%E5%8A%A8%E6%94%B9%E4%B8%BA%E6%BB%9A%E5%8A%A8%E4%BC%9A%E8%AF%9D%E8%AE%B0%E5%BD%95" title="2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录"><span class="toc-label">2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录</span></a></li>
 <li class="toc-l2"><a href="#2026-12-25--tui-%E8%BE%93%E5%85%A5%E6%A1%86%E5%87%BA%E7%8E%B0%E9%BC%A0%E6%A0%87%E8%BD%AC%E4%B9%89%E5%BA%8F%E5%88%97%E4%B9%B1%E7%A0%81" title="2026-12-25 — TUI 输入框出现鼠标转义序列乱码"><span class="toc-label">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</span></a></li>
+<li class="toc-l2"><a href="#2026-12-25--anthropic-%E9%80%82%E9%85%8D%E5%99%A8%E6%94%B9%E7%94%A8%E5%AE%98%E6%96%B9-rust-sdk" title="2026-12-25 — Anthropic 适配器改用官方 Rust SDK"><span class="toc-label">2026-12-25 — Anthropic 适配器改用官方 Rust SDK</span></a></li>
 <li class="toc-l2"><a href="#2026-12-15--%E4%B8%8B%E4%B8%80%E5%8F%A5%E5%BB%BA%E8%AE%AE%E6%A8%A1%E5%9E%8B%E5%A4%B1%E8%B4%A5%E4%B8%8D%E5%86%8D%E5%9B%9E%E9%80%80%E6%A8%A1%E6%9D%BF%E8%A7%84%E5%88%99" title="2026-12-15 — 下一句建议：模型失败不再回退模板规则"><span class="toc-label">2026-12-15 — 下一句建议：模型失败不再回退模板规则</span></a></li>
 <li class="toc-l2"><a href="#2026-12-13--acp-%E5%85%A8%E9%83%A8%E4%BB%BB%E5%8A%A1%E5%AE%8C%E6%88%90%E5%90%8E%E8%AE%A1%E5%88%92%E5%8D%A1%E7%89%87%E4%BB%8D%E5%81%9C%E7%95%99%E5%9C%A8-3-3" title="2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3"><span class="toc-label">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</span></a></li>
 <li class="toc-l2"><a href="#2026-11-27--windows-%E4%B8%8A%E6%97%A0%E6%B3%95%E8%AF%BB%E5%8F%96%E8%BF%9B%E7%A8%8B%E8%BA%AB%E4%BB%BD" title="2026-11-27 — Windows 上无法读取进程身份"><span class="toc-label">2026-11-27 — Windows 上无法读取进程身份</span></a></li>
@@ -953,6 +954,34 @@ PTY 实测启动序列包含 <code>?1003h</code> 与随后的 <code>?1003l</code
 <code>run_background_process</code>）、<code>crates/tact/src/hook/rtk_filter.rs</code>、
 <code>crates/tact/src/worktree/mod.rs</code>、<code>crates/tui/src/lib.rs</code>（
 <code>run_tui</code>）。</p>
+<h2 id="2026-12-25--anthropic-适配器改用官方-rust-sdk">2026-12-25 — Anthropic 适配器改用官方 Rust SDK</h2>
+<p><strong>现象：</strong> <code>tact_llm</code> 的 Anthropic 适配器手写
+HTTP + SSE，固定 POST 到 <code>{base_url}/messages</code>，而 Anthropic
+Messages API 的实际路径是 <code>/v1/messages</code>；使用默认端点
+<code>https://api.anthropic.com</code> 时会打到不存在的路径。新
+<code>stop_reason</code>、thinking / tool 事件和错误分类也只能跟随手写
+SSE 解析器更新。</p>
+<p><strong>根因：</strong> 适配器把协议细节（请求体、SSE 事件、usage
+解析、传输错误）全部放在 <code>tact_llm</code> 内维护，没有使用 Anthropic
+官方 SDK；同时 <code>base_url</code> 的拼接假设与官方 API 路径不一致。</p>
+<p><strong>决策：</strong> 改用官方 <code>anthropic</code> crate（<code>0.5</code>，
+rustls）负责请求序列化、传输、SSE 解码与响应聚合。Tact 保留请求时凭据解析、
+<code>StopReason</code> 与错误分类；请求体通过 per-call SDK middleware 捕获实际发送字节；
+关闭 SDK 自动重试
+（<code>max_retries(0)</code>）以免与 agent 恢复层重复重试。为兼容已配置
+<code>.../v1</code> 的旧 base URL，构建 SDK client 前剥离末尾
+<code>/v1</code>，保证仍命中 <code>/v1/messages</code>。SDK 的
+<code>ApiError</code> 映射为带状态码、分类与 <code>retry_after</code> 的
+<code>HttpError</code>，连接/截断流仍映射为可重试的
+<code>LlmError::Request</code>。</p>
+<p><strong>验证：</strong> <code>cargo test -p tact_llm --no-default-features
+--features anthropic</code>；新增流式 thinking/text/tool 聚合、usage 合并、
+429 分类、请求体与 wire body 一致性、旧 <code>/v1</code> base URL 与
+Bearer 凭据测试；完整 <code>scripts/check-rust.sh</code> 门禁通过。</p>
+<p><strong>代码位置：</strong><code>crates/tact_llm/src/anthropic/mod.rs</code>、
+<code>crates/tact_llm/Cargo.toml</code>、
+<code>crates/tact_llm/tests/stable_requests.rs</code>、
+<code>docs/tact-llm-feature-edges.md</code>。</p>
 <h2 id="2026-12-15--下一句建议模型失败不再回退模板规则">2026-12-15 — 下一句建议：模型失败不再回退模板规则</h2>
 <p><strong>现象：</strong> 默认 <code>prompt_suggestions_mode = "model"</code> 下，文档编辑回合后
 输入框上方出现两条模板建议「运行相关测试 · 查看这次改动的 diff (Tab)」；它们既不是模型对用户
