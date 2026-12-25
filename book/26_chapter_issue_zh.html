@@ -375,6 +375,8 @@
 </div>
 <div class="toc-group">
 <ol class="toc-list">
+<li class="toc-l2"><a href="#2026-12-25--tui-%E6%B5%81%E5%BC%8F%E8%BE%93%E5%87%BA%E6%97%B6%E7%82%B9%E5%87%BB%E6%8A%98%E5%8F%A0%E6%91%98%E8%A6%81%E5%81%B6%E5%B0%94%E4%B8%8D%E5%B1%95%E5%BC%80" title="2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开"><span class="toc-label">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</span></a></li>
+<li class="toc-l2"><a href="#2026-12-25--tui-%E8%A7%A6%E6%91%B8%E6%9D%BF%E5%8F%8C%E6%8C%87%E6%BB%9A%E5%8A%A8%E6%94%B9%E4%B8%BA%E6%BB%9A%E5%8A%A8%E4%BC%9A%E8%AF%9D%E8%AE%B0%E5%BD%95" title="2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录"><span class="toc-label">2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录</span></a></li>
 <li class="toc-l2"><a href="#2026-12-25--tui-%E8%BE%93%E5%85%A5%E6%A1%86%E5%87%BA%E7%8E%B0%E9%BC%A0%E6%A0%87%E8%BD%AC%E4%B9%89%E5%BA%8F%E5%88%97%E4%B9%B1%E7%A0%81" title="2026-12-25 — TUI 输入框出现鼠标转义序列乱码"><span class="toc-label">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</span></a></li>
 <li class="toc-l2"><a href="#2026-12-15--%E4%B8%8B%E4%B8%80%E5%8F%A5%E5%BB%BA%E8%AE%AE%E6%A8%A1%E5%9E%8B%E5%A4%B1%E8%B4%A5%E4%B8%8D%E5%86%8D%E5%9B%9E%E9%80%80%E6%A8%A1%E6%9D%BF%E8%A7%84%E5%88%99" title="2026-12-15 — 下一句建议：模型失败不再回退模板规则"><span class="toc-label">2026-12-15 — 下一句建议：模型失败不再回退模板规则</span></a></li>
 <li class="toc-l2"><a href="#2026-12-13--acp-%E5%85%A8%E9%83%A8%E4%BB%BB%E5%8A%A1%E5%AE%8C%E6%88%90%E5%90%8E%E8%AE%A1%E5%88%92%E5%8D%A1%E7%89%87%E4%BB%8D%E5%81%9C%E7%95%99%E5%9C%A8-3-3" title="2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3"><span class="toc-label">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</span></a></li>
@@ -855,6 +857,51 @@ bugfix日志</strong>，记录有用户可见或 API
 <a href="../ARCHITECTURE.md"><code>ARCHITECTURE.md</code></a> 和对应章节，
 更早的设计与实施记录保存在 Git 历史中。正文中出现的旧 spec / plan
 文件名只用于标识当时的修订，文件本身已删除。</p>
+<h2 id="2026-12-25--tui-流式输出时点击折叠摘要偶尔不展开">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</h2>
+<p><strong>现象：</strong> 点击折叠摘要有时没反应，尤其在 agent 正在流式输出时；
+看起来像面板失焦。</p>
+<p><strong>根因：</strong> 折叠点击依赖上一帧渲染记录的 <code>open_actions</code>
+屏幕矩形。事件循环在 <code>select!</code> 里收到鼠标事件后立即处理，而 agent 更新只在
+循环顶部 drain；流式输出会让日志在上一帧之后继续增长，折叠摘要下移，点击落在旧矩形上，
+<code>open_action_at</code> 找不到目标。<code>FocusedPanel</code> 只是状态栏显示，
+不参与点击门控，所以不是失焦。另一个独立原因是双击折叠字形：第一次点击展开后，
+第二次点击落在同一位置的展开态 <code>⏷</code> 上，又把它折回去。</p>
+<p><strong>决策：</strong> 把绘制抽成 <code>draw_tui</code>；处理鼠标事件前先 drain
+<code>agent_rx</code>，若 <code>should_repaint</code> 则先重绘，再用最新 hit rects
+解析点击。<code>app.dirty = true</code> 移到事件处理之后，避免无谓的预渲染。
+折叠切换按位置做 500ms 去抖（<code>MouseState::last_fold_toggle</code>），双击字形只切换一次。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui</code>（920 passed）、
+<code>cargo clippy -p tui --all-targets -- -D warnings</code>、
+<code>cargo fmt --check</code>；新增
+<code>double_clicking_the_fold_glyph_does_not_toggle_twice</code>。</p>
+<p><strong>代码位置：</strong><code>crates/tui/src/lib.rs</code>（
+<code>draw_tui</code>、<code>run_tui</code> 的 <code>Event::Mouse</code> 分支）、
+<code>crates/tui/src/handlers/mouse.rs</code>（<code>handle_mouse_down</code>）、
+<code>crates/agent_tui_kit/src/state/mouse_state.rs</code>（
+<code>last_fold_toggle</code>）。</p>
+<h2 id="2026-12-25--tui-触摸板双指滚动改为滚动会话记录">2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录</h2>
+<p><strong>现象：</strong> 在 Insert 模式下用触摸板双指滚动，输入框里的内容会在历史输入之间切换，
+会话记录不动。</p>
+<p><strong>根因：</strong> iTerm2 等终端在 alternate screen 里会把双指滚动翻译成
+<code>↑</code>/<code>↓</code> 按键（而不是 SGR 滚轮事件）；Insert 模式的
+<code>KeyCode::Up</code>/<code>Down</code> 在首行/末行边界原本用于导航
+<code>input_history</code>，于是滚动变成了翻输入历史。另外，鼠标滚轮落在输入框/底栏等
+非 Log 区域时，<code>handle_mouse_scroll_up/down</code> 直接忽略，也不会滚动日志。</p>
+<p><strong>决策：</strong> Insert 模式在输入首行按 <code>↑</code>、末行按 <code>↓</code>
+时改为滚动会话记录（指针在任务面板上时滚动活动 sticky 面板），与 Normal 模式的
+<code>j</code>/<code>k</code> 一致；输入历史保留在 <code>Ctrl+P</code>/<code>Ctrl+N</code>。
+多行输入内部的 <code>↑</code>/<code>↓</code> 仍移动光标。鼠标滚轮在弹窗和任务面板之外
+一律滚动日志，包括指针停在输入框或底栏时。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui handlers::insert::tests</code>（新增
+<code>up_at_the_first_line_scrolls_the_log_not_history</code>、
+<code>down_at_the_last_line_scrolls_the_log_not_history</code>、
+<code>up_and_down_still_move_the_cursor_inside_a_multiline_input</code>）、
+<code>cargo test -p tui handlers::mouse::tests</code>（新增
+<code>scroll_outside_the_log_still_scrolls_the_log</code>）。</p>
+<p><strong>代码位置：</strong><code>crates/tui/src/handlers/insert.rs</code>（
+<code>scroll_log_or_sticky</code>、<code>handle_insert_mode</code>）、
+<code>crates/tui/src/handlers/mouse.rs</code>（<code>handle_mouse_scroll_up</code>、
+<code>handle_mouse_scroll_down</code>）。</p>
 <h2 id="2026-12-25--tui-输入框出现鼠标转义序列乱码">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</h2>
 <p><strong>现象：</strong> 输入框里出现
 <code>^[[&lt;35;77;8M^[[&lt;35;75;10M…</code> 这样的文本，鼠标移动时不断累积，

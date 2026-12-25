@@ -377,62 +377,7 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
         // Done state transitions to Idle after 2s timeout; must keep rendering to check
         // the clock.
         if should_repaint(&app) {
-            // Advance the animation tick for this frame (see `animation_active`
-            // — a live card animates even when the parent's turn is over).
-            advance_animation(&mut app);
-            terminal.draw(|f| {
-                let size = f.area();
-                // Input box height auto-expands with content (1–3 display lines
-                // + 2 for border); display lines count soft-wrapped rows, not
-                // just explicit `\n` splits.
-                let inner_width = size.width.saturating_sub(2).max(1) as usize;
-                let input_lines = app
-                    .input
-                    .split('\n')
-                    .map(|line| wrap_line(line, inner_width).len())
-                    .sum::<usize>()
-                    .clamp(1, 3) as u16;
-                // Pending (Codex-style queued) messages add a hint row plus one
-                // row per queued message above the input box.
-                let pending_lines = app.pending_display_lines();
-                // The agent's next-prompt line sits above the input box too.
-                let suggestion_lines = app.prompt_suggestion_lines();
-                let input_height = input_lines + 2 + pending_lines + suggestion_lines;
-                let bottom_height = 2u16;
-                // One layout for the whole frame: the log rect the scrollbar
-                // maths reads and the rects the renderers draw into must come
-                // from the same `split`, or editing one constraint list would
-                // silently desync the two.
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Min(1),
-                        Constraint::Length(input_height),
-                        Constraint::Length(bottom_height),
-                    ])
-                    .split(size);
-                let log_area = chunks[1];
-                if size != last_size {
-                    last_size = size;
-                    app.log_scroll.state =
-                        ScrollbarState::new(app.log.items.len().saturating_sub(1));
-                }
-                app.log_scroll.height = log_area.height.saturating_sub(2);
-                render_status_bar(f, chunks[0], &app);
-                render_main_area(f, chunks[1], &mut app);
-                render_input_box(f, chunks[2], &mut app);
-                render_bottom_bar(f, chunks[3], &app);
-                // The four list popups render every frame: each one no-ops when
-                // its popup is inactive and is responsible for clearing the
-                // mouse hit area it records while active.
-                render_command_palette(f, chunks[1], &mut app);
-                render_select_popup(f, chunks[1], &mut app);
-                render_file_picker(f, chunks[1], &mut app);
-                render_slash_command_popup(f, chunks[1], &mut app);
-            })?;
-            // Clear dirty flag after painting; next frame only repaints when state changes.
-            app.dirty = false;
+            draw_tui(&mut terminal, &mut app, &mut last_size)?;
         }
 
         // Done state highlight: auto-revert to Idle after 2s so shortcut hints aren't
@@ -465,7 +410,6 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
             event = event_rx.recv() => {
                 match event {
                     Some(event) => {
-                        app.dirty = true;
                 match event {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         // Global shortcuts: active in any input mode, and they
@@ -513,6 +457,16 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
                         }
                     }
                     Event::Mouse(mouse) => {
+                        // Apply updates that arrived since the last frame so the
+                        // hit rects the click resolves against match the screen
+                        // the user clicked. A streaming log can shift a fold
+                        // summary between the last render and the click.
+                        while let Ok(update) = app.agent_rx.try_recv() {
+                            app.handle_agent_update(update);
+                        }
+                        if should_repaint(&app) {
+                            draw_tui(&mut terminal, &mut app, &mut last_size)?;
+                        }
                         handle_mouse_event(&mut app, mouse);
                     }
                     Event::Paste(data) => {
@@ -527,6 +481,7 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
                     Event::Resize(_, _new_height) => {}
                     _ => {}
                 }
+                        app.dirty = true;
                     }
                     None => break, // event channel closed
                 }
@@ -559,6 +514,74 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
     )?;
     terminal.show_cursor()?;
     println!("{}", exit_msg);
+    Ok(())
+}
+
+/// Paint one frame and clear the dirty flag.
+///
+/// Extracted so the event loop can repaint before resolving a mouse click
+/// against the hit rects: a streaming log can shift a fold summary between
+/// the last frame and the click.
+fn draw_tui(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    last_size: &mut Rect,
+) -> Result<()> {
+    // Advance the animation tick for this frame (see `animation_active`
+    // — a live card animates even when the parent's turn is over).
+    advance_animation(app);
+    terminal.draw(|f| {
+        let size = f.area();
+        // Input box height auto-expands with content (1–3 display lines
+        // + 2 for border); display lines count soft-wrapped rows, not
+        // just explicit `\n` splits.
+        let inner_width = size.width.saturating_sub(2).max(1) as usize;
+        let input_lines = app
+            .input
+            .split('\n')
+            .map(|line| wrap_line(line, inner_width).len())
+            .sum::<usize>()
+            .clamp(1, 3) as u16;
+        // Pending (Codex-style queued) messages add a hint row plus one
+        // row per queued message above the input box.
+        let pending_lines = app.pending_display_lines();
+        // The agent's next-prompt line sits above the input box too.
+        let suggestion_lines = app.prompt_suggestion_lines();
+        let input_height = input_lines + 2 + pending_lines + suggestion_lines;
+        let bottom_height = 2u16;
+        // One layout for the whole frame: the log rect the scrollbar
+        // maths reads and the rects the renderers draw into must come
+        // from the same `split`, or editing one constraint list would
+        // silently desync the two.
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(input_height),
+                Constraint::Length(bottom_height),
+            ])
+            .split(size);
+        let log_area = chunks[1];
+        if size != *last_size {
+            *last_size = size;
+            app.log_scroll.state = ScrollbarState::new(app.log.items.len().saturating_sub(1));
+        }
+        app.log_scroll.height = log_area.height.saturating_sub(2);
+        render_status_bar(f, chunks[0], app);
+        render_main_area(f, chunks[1], app);
+        render_input_box(f, chunks[2], app);
+        render_bottom_bar(f, chunks[3], app);
+        // The four list popups render every frame: each one no-ops when
+        // its popup is inactive and is responsible for clearing the
+        // mouse hit area it records while active.
+        render_command_palette(f, chunks[1], app);
+        render_select_popup(f, chunks[1], app);
+        render_file_picker(f, chunks[1], app);
+        render_slash_command_popup(f, chunks[1], app);
+    })?;
+    // Clear dirty flag after painting; next frame only repaints when state changes.
+    app.dirty = false;
     Ok(())
 }
 

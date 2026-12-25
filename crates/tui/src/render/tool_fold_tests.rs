@@ -491,6 +491,147 @@ fn clicking_an_expanded_run_head_folds_it_again() {
     );
 }
 
+/// A double-click on the fold glyph must not expand and then immediately
+/// collapse the same run: the second click of a double-click lands on the
+/// expanded head's `⏷` at the same screen position.
+#[test]
+fn double_clicking_the_fold_glyph_does_not_toggle_twice() {
+    use crate::render::test_harness::render_app_text;
+
+    let mut app = make_app();
+    reads_after_prose(&mut app);
+    let _ = render_app_text(&mut app, 100, 24);
+
+    let summary = app
+        .mouse
+        .open_actions()
+        .iter()
+        .find(|action| {
+            matches!(
+                action.target,
+                agent_tui_kit::render::log::OpenTarget::ToolRun { .. }
+            )
+        })
+        .cloned()
+        .expect("the folded summary is a control");
+    let glyph_x = summary.rect.x + agent_tui_kit::render::util::LOG_TOOL_BLOCK_INDENT
+        - agent_tui_kit::render::util::FOLD_GUTTER_COLS;
+
+    click(&mut app, glyph_x, summary.rect.y);
+    let _ = render_app_text(&mut app, 100, 24);
+    click(&mut app, glyph_x, summary.rect.y);
+
+    let text = render_app_text(&mut app, 100, 24);
+    assert!(
+        text.contains("a.rs") && text.contains("b.rs"),
+        "a double-click must leave the run expanded: {text}"
+    );
+}
+
+/// A resumed session restores its text history first; the current turn's
+/// thinking + tool region must still expand on a click.
+#[test]
+fn clicking_a_folded_region_after_restored_history_expands_it() {
+    use crate::render::test_harness::render_app_text;
+
+    let mut app = make_app();
+    app.load_history(vec![
+        tact_llm::Message::new_text(tact_llm::Role::User, "old prompt".to_string()),
+        tact_llm::Message::new_text(tact_llm::Role::Assistant, "old answer".to_string()),
+    ]);
+    thought_then_reads(&mut app);
+    let _ = render_app_text(&mut app, 100, 24);
+
+    let summary = app
+        .mouse
+        .open_actions()
+        .iter()
+        .find(|action| {
+            matches!(
+                action.target,
+                agent_tui_kit::render::log::OpenTarget::ActivityRegion { .. }
+            )
+        })
+        .cloned()
+        .expect("the folded region is a control");
+    click(&mut app, summary.rect.x + 2, summary.rect.y);
+
+    let text = render_app_text(&mut app, 100, 24);
+    assert!(
+        text.contains("a.rs") && text.contains("b.rs"),
+        "the restored session's folded region must expand: {text}"
+    );
+}
+
+/// A resumed session's restored text must not stop a collapsed tool output
+/// block from opening its popup.
+#[test]
+fn clicking_a_collapsed_tool_output_block_after_restored_history_opens_the_popup() {
+    use crate::render::test_harness::render_app_text;
+
+    let mut app = make_app();
+    app.load_history(vec![
+        tact_llm::Message::new_text(tact_llm::Role::User, "old prompt".to_string()),
+        tact_llm::Message::new_text(tact_llm::Role::Assistant, "old answer".to_string()),
+    ]);
+    seed(&mut app, 0, "b1", "bash", "echo hi", StepStatus::Success);
+    let _ = render_app_text(&mut app, 100, 24);
+
+    let action = app
+        .mouse
+        .open_actions()
+        .iter()
+        .find(|action| {
+            matches!(
+                action.target,
+                agent_tui_kit::render::log::OpenTarget::Tool { .. }
+            )
+        })
+        .cloned()
+        .expect("the collapsed tool output is a control");
+    click(&mut app, action.rect.x, action.rect.y);
+
+    assert!(
+        app.tools().popup.is_some(),
+        "clicking [Open] must open the collapsed tool output popup"
+    );
+}
+
+/// A resumed session's restored text must not stop a folded tool run summary
+/// from expanding on a click.
+#[test]
+fn clicking_a_folded_tool_run_after_restored_history_expands_it() {
+    use crate::render::test_harness::render_app_text;
+
+    let mut app = make_app();
+    app.load_history(vec![
+        tact_llm::Message::new_text(tact_llm::Role::User, "old prompt".to_string()),
+        tact_llm::Message::new_text(tact_llm::Role::Assistant, "old answer".to_string()),
+    ]);
+    reads_after_prose(&mut app);
+    let _ = render_app_text(&mut app, 100, 24);
+
+    let summary = app
+        .mouse
+        .open_actions()
+        .iter()
+        .find(|action| {
+            matches!(
+                action.target,
+                agent_tui_kit::render::log::OpenTarget::ToolRun { .. }
+            )
+        })
+        .cloned()
+        .expect("the folded run is a control");
+    click(&mut app, summary.rect.x + 2, summary.rect.y);
+
+    let text = render_app_text(&mut app, 100, 24);
+    assert!(
+        text.contains("a.rs") && text.contains("b.rs"),
+        "the restored session's folded run must expand: {text}"
+    );
+}
+
 /// The head's control is drawn, not invisible: `⏷` sits in the indent gutter on
 /// the row the collapsed summary's `⏵` occupied, so a reader can see there is a
 /// way back.
