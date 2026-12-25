@@ -18,6 +18,7 @@ pub(crate) enum BoundedReadError {
     TooLarge,
 }
 
+#[cfg(any(feature = "openai-chat", feature = "openai-responses"))]
 fn parse_retry_after(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.trim().parse::<u64>() {
         return Some(Duration::from_secs(seconds));
@@ -26,7 +27,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     when.duration_since(SystemTime::now()).ok()
 }
 
-#[cfg(any(feature = "anthropic", feature = "openai-chat"))]
+#[cfg(feature = "openai-chat")]
 pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get(reqwest::header::RETRY_AFTER)
@@ -38,7 +39,11 @@ pub(crate) fn classify_http_error(status: u16, body: &str) -> HttpErrorClass {
     if status == 401 || status == 403 {
         return HttpErrorClass::Authentication;
     }
-    let lowered = body.to_ascii_lowercase();
+    let mut end = body.len().min(MAX_HTTP_ERROR_BODY_BYTES);
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lowered = body[..end].to_ascii_lowercase();
     if lowered.contains("context length")
         || lowered.contains("context window")
         || lowered.contains("too many tokens")
@@ -53,7 +58,7 @@ pub(crate) fn classify_http_error(status: u16, body: &str) -> HttpErrorClass {
     HttpErrorClass::Permanent
 }
 
-#[cfg(any(feature = "anthropic", feature = "openai-chat"))]
+#[cfg(feature = "openai-chat")]
 pub(crate) async fn read_bounded_error_body(mut response: reqwest::Response) -> String {
     let mut body = Vec::with_capacity(MAX_HTTP_ERROR_BODY_BYTES);
     while body.len() < MAX_HTTP_ERROR_BODY_BYTES {
@@ -114,10 +119,10 @@ pub(crate) async fn read_bounded_success_body(
 /// Wrapping the client in a newtype keeps connection-pool reuse explicit at
 /// every call site without forcing each adapter to build its own client.
 #[derive(Debug, Clone)]
-#[cfg(any(feature = "anthropic", feature = "openai-chat"))]
+#[cfg(feature = "openai-chat")]
 pub struct SharedHttpClient(Arc<reqwest::Client>);
 
-#[cfg(any(feature = "anthropic", feature = "openai-chat"))]
+#[cfg(feature = "openai-chat")]
 impl SharedHttpClient {
     /// Build a client with a 120-second read timeout (matching the previous
     /// per-adapter defaults).
@@ -134,7 +139,7 @@ impl SharedHttpClient {
     }
 }
 
-#[cfg(any(feature = "anthropic", feature = "openai-chat"))]
+#[cfg(feature = "openai-chat")]
 impl Default for SharedHttpClient {
     fn default() -> Self {
         static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
@@ -180,6 +185,7 @@ impl Default for SharedHttpClient13 {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "openai-chat", feature = "openai-responses"))]
     #[test]
     fn retry_after_accepts_seconds_and_http_dates() {
         assert_eq!(parse_retry_after("12"), Some(Duration::from_secs(12)));
@@ -188,5 +194,14 @@ mod tests {
         assert!(parsed <= Duration::from_secs(30));
         assert!(parsed >= Duration::from_secs(25));
         assert_eq!(parse_retry_after("not-a-date"), None);
+    }
+
+    #[test]
+    fn classify_http_error_scans_a_bounded_prefix() {
+        let body = format!("{}context window", "x".repeat(MAX_HTTP_ERROR_BODY_BYTES));
+        assert_eq!(classify_http_error(400, &body), HttpErrorClass::Permanent);
+
+        let utf8 = "错".repeat(MAX_HTTP_ERROR_BODY_BYTES);
+        assert_eq!(classify_http_error(400, &utf8), HttpErrorClass::Permanent);
     }
 }

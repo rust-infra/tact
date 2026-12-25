@@ -56,10 +56,9 @@ fn assemble_anthropic(
     credentials: Arc<dyn CredentialProvider>,
     base_url: &str,
 ) -> Result<LlmProvider, AssemblyError> {
-    Ok(LlmProvider::Anthropic(AnthropicAdapter::new_with_auth(
-        credentials,
-        base_url,
-    )))
+    let adapter = AnthropicAdapter::try_new_with_auth(credentials, base_url)
+        .map_err(|_| AssemblyError::Transport(TransportSetupStage::ReqwestClient))?;
+    Ok(LlmProvider::Anthropic(adapter))
 }
 
 #[cfg(not(feature = "anthropic"))]

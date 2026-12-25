@@ -1,24 +1,30 @@
 //! Anthropic LLM adapter.
 //!
-//! Uses direct HTTP + SSE instead of the SDK's streaming client so that we
-//! can map new Anthropic `stop_reason` strings into [`crate::StopReason`]
-//! without waiting on upstream SDK enum updates.
+//! Uses the official `anthropic` SDK for request serialization, transport,
+//! SSE decoding, and response accumulation. Tact keeps request-time
+//! credential resolution, retry classification, and progress reporting.
 
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anthropic::types::messages::{
+    ContentBlock as SdkContentBlock, ContentBlockDelta as SdkContentBlockDelta,
+    ContentBlockStartEventContentBlock, Message as SdkMessage, MessageCreateParams,
+    MessageStreamEvent, StopReason as SdkStopReason, Usage as SdkUsage,
+};
+use anthropic::{CallError, StreamError};
+use secrecy::ExposeSecret;
 
 use crate::auth::{ApiKeyProvider, CredentialProvider, LegacyCredential};
-use crate::client::{LlmClient, LlmResponse};
+use crate::client::{LlmClient, LlmRequestBody, LlmResponse};
 use crate::error::{LlmError, MessageError};
 use crate::provider_state::{ProviderConversationState, ProviderStateUpdate};
 use crate::{
-    ContentBlock, ContentBlockDelta, CreateMessageParams, ModelCallParams, ProviderProgress,
-    ProviderProgressSink, StopReason, StreamUsage, ThinkingChunk, TokenUsageInfo,
+    ContentBlock, CreateMessageParams, ModelCallParams, ProviderProgress, ProviderProgressSink,
+    StopReason, ThinkingChunk, TokenUsageInfo,
 };
-use futures_util::StreamExt;
-use reqwest::header::HeaderValue;
-use reqwest_eventsource::{Event, RequestBuilderExt};
-use secrecy::ExposeSecret;
-use serde::Deserialize;
 
 /// Events emitted when an Anthropic thinking content block starts.
 fn thinking_start_events(initial_thinking: &str) -> Vec<ThinkingChunk> {
@@ -29,114 +35,76 @@ fn thinking_start_events(initial_thinking: &str) -> Vec<ThinkingChunk> {
     events
 }
 
-fn is_thinking_content_block(block: Option<&ContentBlock>) -> bool {
-    matches!(block, Some(ContentBlock::Thinking { .. }))
+/// The SDK appends `/v1/messages` to its base URL. Tact previously appended
+/// `/messages` directly, so configurations that included `/v1` to compensate
+/// must keep hitting the same path.
+fn sdk_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_owned()
 }
 
-#[derive(Clone)]
-pub struct AnthropicAdapter {
-    credentials: Arc<dyn CredentialProvider>,
-    base_url: String,
-    /// Held as a validated header rather than a `String`: the value is a
-    /// compile-time constant, so parsing it per request could only ever fail
-    /// on a bug that `from_static` already rules out.
-    api_version: HeaderValue,
-    client: reqwest::Client,
-}
-
-impl AnthropicAdapter {
-    pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
-        Self::new_with_auth(Arc::new(ApiKeyProvider::new(api_key)), base_url)
-    }
-
-    /// Build the adapter with request-time credential resolution.
-    pub fn new_with_auth(
-        credentials: Arc<dyn CredentialProvider>,
-        base_url: impl Into<String>,
-    ) -> Self {
-        let client = reqwest::Client::builder()
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .expect("failed to build reqwest client");
-        Self {
-            credentials,
-            base_url: base_url.into(),
-            api_version: HeaderValue::from_static("2023-06-01"),
-            client,
-        }
-    }
-
-    /// Serialize the request and set the `stream` flag.
-    fn prepare_body(
-        &self,
-        request: &CreateMessageParams,
-        stream: bool,
-    ) -> Result<serde_json::Value, LlmError> {
-        let mut body = serde_json::to_value(request)
-            .map_err(|e| LlmError::Anthropic(MessageError::ApiError(e.to_string())))?;
-        body["stream"] = serde_json::json!(stream);
-        Ok(body)
-    }
-
-    fn messages_url(&self) -> String {
-        format!("{}/messages", self.base_url.trim_end_matches('/'))
-    }
-
-    async fn headers(&self) -> Result<reqwest::header::HeaderMap, LlmError> {
-        let credential = self.credentials.resolve_with_kind().await?;
-        let mut headers = reqwest::header::HeaderMap::new();
-        match credential {
-            LegacyCredential::ApiKey(key) => {
-                headers.insert(
-                    "x-api-key",
-                    key.expose_secret().parse().map_err(|_| {
-                        LlmError::Auth("invalid Anthropic API key header value".to_string())
-                    })?,
-                );
-            }
-            LegacyCredential::Bearer(token) => {
-                headers.insert(
-                    reqwest::header::AUTHORIZATION,
-                    format!("Bearer {}", token.expose_secret())
-                        .parse()
-                        .map_err(|_| {
-                            LlmError::Auth("invalid Anthropic bearer header value".to_string())
-                        })?,
-                );
-            }
-            LegacyCredential::None => {
-                return Err(LlmError::Auth(
-                    "Anthropic requires an API key or bearer token".to_string(),
-                ));
-            }
-        }
-        headers.insert("anthropic-version", self.api_version.clone());
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        Ok(headers)
-    }
-}
-
-/// Walk an HTTP error's `source()` chain to surface the real root cause.
+/// Bridge Tact's Anthropic-shaped request into the SDK's typed request.
 ///
-/// `reqwest::Error::to_string()` often yields a generic "error sending request
-/// for url (...)" that hides the underlying cause (DNS failure, TLS handshake
-/// error, "connection refused", etc.).  Walking the source chain recovers the
-/// originating `hyper` / `rustls` / `std::io::Error` message.
-fn format_http_error(e: &(dyn Error + 'static)) -> String {
-    let mut parts: Vec<String> = vec![e.to_string()];
-    let mut source = e.source();
-    while let Some(s) = source {
-        parts.push(s.to_string());
-        source = s.source();
-    }
-    parts.join(": ")
+/// The JSON round-trip preserves fields the SDK 0.5 model does not declare
+/// (such as `temperature`, `top_k`, and `top_p`) as unknown fields while still
+/// validating the fields the SDK does know.
+fn sdk_params(request: &CreateMessageParams) -> Result<MessageCreateParams, LlmError> {
+    let value = serde_json::to_value(request).map_err(|error| {
+        LlmError::Anthropic(MessageError::ApiError(format!(
+            "could not serialize Anthropic request: {error}"
+        )))
+    })?;
+    serde_json::from_value(value).map_err(|error| {
+        LlmError::Anthropic(MessageError::ApiError(format!(
+            "invalid Anthropic request: {error}"
+        )))
+    })
 }
 
-fn parse_stop_reason(reason: Option<String>) -> Option<StopReason> {
-    StopReason::from_anthropic(reason.as_deref())
+// ── Request capture ───────────────────────────────────────────────────────
+
+/// Captures the exact JSON bytes the SDK sends for one call.
+///
+/// The SDK does not expose the serialized request body after a call, so a
+/// per-call middleware buffers it. `Body::buffer` stores the bytes back into
+/// the body, so the HTTP client still sends the same request.
+#[derive(Clone, Default)]
+struct RequestBodyCapture {
+    body: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl RequestBodyCapture {
+    fn set(&self, body: Vec<u8>) {
+        if let Ok(mut slot) = self.body.lock() {
+            *slot = Some(body);
+        }
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        self.body.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    fn middleware(self) -> impl anthropic::middleware::Middleware {
+        anthropic::middleware::from_fn(move |mut request, next| {
+            let capture = self.clone();
+            async move {
+                if let Ok(bytes) = request.body_mut().buffer().await {
+                    capture.set(bytes.to_vec());
+                }
+                next.run(request).await
+            }
+        })
+    }
+}
+
+// ── Stop reason / usage ──────────────────────────────────────────────────
+
+fn parse_stop_reason(reason: Option<&str>) -> Option<StopReason> {
+    StopReason::from_anthropic(reason)
+}
+
+fn short_kind(kind: &str) -> String {
+    kind.chars().take(64).collect()
 }
 
 // ── Token usage extraction ───────────────────────────────────────────────
@@ -189,55 +157,259 @@ fn usage_from_json(raw: &serde_json::Value) -> Option<TokenUsageInfo> {
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct MessageStartEvent {
-    message: MessageStartPayload,
+fn usage_from_sdk(usage: &SdkUsage) -> Option<TokenUsageInfo> {
+    let raw = serde_json::to_value(usage).ok()?;
+    usage_from_json(&raw)
 }
 
-#[derive(Debug, Deserialize)]
-struct MessageStartPayload {
-    model: String,
+// ── Response conversion ──────────────────────────────────────────────────
+
+fn convert_content_block(block: SdkContentBlock) -> Result<ContentBlock, LlmError> {
+    match block {
+        SdkContentBlock::Text(block) => Ok(ContentBlock::Text { text: block.text }),
+        SdkContentBlock::Thinking(block) => Ok(ContentBlock::Thinking {
+            thinking: block.thinking,
+            signature: block.signature,
+        }),
+        SdkContentBlock::RedactedThinking(block) => {
+            Ok(ContentBlock::RedactedThinking { data: block.data })
+        }
+        SdkContentBlock::ToolUse(block) => Ok(ContentBlock::ToolUse {
+            id: block.id,
+            name: block.name,
+            input: block.input,
+        }),
+        other => Err(LlmError::Anthropic(MessageError::ApiError(format!(
+            "unsupported Anthropic content block: {:?}",
+            short_kind(other.kind())
+        )))),
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct ContentBlockStartEvent {
-    index: usize,
-    content_block: ContentBlock,
+// ── Error mapping ────────────────────────────────────────────────────────
+
+fn status_for_kind(kind: anthropic::ApiErrorKind) -> Option<u16> {
+    use anthropic::ApiErrorKind as Kind;
+    match kind {
+        Kind::BadRequest => Some(400),
+        Kind::Authentication => Some(401),
+        Kind::PaymentRequired => Some(402),
+        Kind::PermissionDenied => Some(403),
+        Kind::NotFound => Some(404),
+        Kind::RequestTimeout => Some(408),
+        Kind::Conflict => Some(409),
+        Kind::PreconditionFailed => Some(412),
+        Kind::ContentTooLarge => Some(413),
+        Kind::UnprocessableEntity => Some(422),
+        Kind::RateLimit => Some(429),
+        Kind::RequestHeaderFieldsTooLarge => Some(431),
+        Kind::ClientClosedRequest => Some(499),
+        Kind::InternalServerError => Some(500),
+        Kind::NotImplemented => Some(501),
+        Kind::ServiceUnavailable => Some(503),
+        Kind::GatewayTimeout => Some(504),
+        Kind::Overloaded => Some(529),
+        _ => None,
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct ContentBlockDeltaEvent {
-    index: usize,
-    delta: ContentBlockDelta,
+fn client_config_error(error: &anthropic::ConfigError) -> &'static str {
+    match error {
+        anthropic::ConfigError::InvalidUrl { .. } => "invalid Anthropic base_url",
+        anthropic::ConfigError::Transport { .. } => {
+            "failed to initialize the Anthropic HTTP transport"
+        }
+        _ => "invalid Anthropic client configuration",
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct ContentBlockStopEvent {
-    index: usize,
+fn http_error(status: u16, body: &str, retry_after: Option<Duration>) -> LlmError {
+    LlmError::HttpError {
+        status,
+        class: crate::transport::classify_http_error(status, body),
+        retry_after,
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct MessageDeltaEvent {
-    delta: MessageDeltaPayload,
-    usage: Option<StreamUsage>,
+fn map_api_error(error: &anthropic::ApiError) -> LlmError {
+    let status = if error.status().is_success() {
+        status_for_kind(error.kind())
+    } else {
+        Some(error.status().as_u16())
+    };
+    if let Some(status) = status {
+        return http_error(status, error.raw_body(), error.retry_after());
+    }
+    if error.is_retryable() {
+        LlmError::Request("Anthropic returned a retryable error".to_string())
+    } else {
+        LlmError::Anthropic(MessageError::ApiError(
+            "Anthropic returned an error response".to_string(),
+        ))
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct MessageDeltaPayload {
-    stop_reason: Option<String>,
+fn map_error_event(event: &anthropic::error::ErrorEvent) -> LlmError {
+    if let Some(status) = status_for_kind(event.kind()) {
+        return http_error(status, event.raw_body(), event.retry_after());
+    }
+    let kind = format!("{:?}", event.kind());
+    if event.is_retryable() {
+        LlmError::Request(format!("Anthropic stream error: {kind}"))
+    } else {
+        LlmError::Anthropic(MessageError::ApiError(format!(
+            "Anthropic stream error: {kind}"
+        )))
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct StreamErrorEvent {
-    error: StreamErrorPayload,
+fn map_accumulate_error(error: &anthropic::streaming::AccumulateError) -> LlmError {
+    match error {
+        anthropic::streaming::AccumulateError::Incomplete => {
+            LlmError::Request("Anthropic stream ended before the message was complete".to_string())
+        }
+        _ => LlmError::StreamParse("Anthropic stream could not be accumulated".to_string()),
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct StreamErrorPayload {
-    #[serde(rename = "type")]
-    type_: String,
-    #[serde(rename = "message")]
-    _message: String,
+fn map_call_error(error: CallError) -> LlmError {
+    if let Some(api) = error.downcast_ref::<anthropic::ApiError>() {
+        return map_api_error(api);
+    }
+    if let Some(event) = error.downcast_ref::<anthropic::error::ErrorEvent>() {
+        return map_error_event(event);
+    }
+    if let Some(accumulate) = error.downcast_ref::<anthropic::streaming::AccumulateError>() {
+        return map_accumulate_error(accumulate);
+    }
+    match error {
+        CallError::Timeout(timeout) => LlmError::Request(timeout.to_string()),
+        CallError::Connection(connection) => LlmError::Request(connection.to_string()),
+        CallError::Request(request) => {
+            LlmError::Anthropic(MessageError::ApiError(request.to_string()))
+        }
+        CallError::Decode(_) => LlmError::Anthropic(MessageError::ApiError(
+            "Anthropic returned a response that could not be decoded".to_string(),
+        )),
+        _ => LlmError::Anthropic(MessageError::ApiError(
+            "Anthropic request failed".to_string(),
+        )),
+    }
+}
+
+fn map_stream_error(error: StreamError) -> LlmError {
+    if let Some(api) = error.downcast_ref::<anthropic::ApiError>() {
+        return map_api_error(api);
+    }
+    if let Some(event) = error.downcast_ref::<anthropic::error::ErrorEvent>() {
+        return map_error_event(event);
+    }
+    if let Some(accumulate) = error.downcast_ref::<anthropic::streaming::AccumulateError>() {
+        return map_accumulate_error(accumulate);
+    }
+    match error {
+        StreamError::Timeout(timeout) => LlmError::Request(timeout.to_string()),
+        StreamError::Connection(connection) => LlmError::Request(connection.to_string()),
+        StreamError::Decode(_) => {
+            LlmError::StreamParse("Anthropic stream event could not be decoded".to_string())
+        }
+        _ => LlmError::Anthropic(MessageError::ApiError(
+            "Anthropic stream failed".to_string(),
+        )),
+    }
+}
+
+// ── Adapter ──────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub struct AnthropicAdapter {
+    credentials: Arc<dyn CredentialProvider>,
+    client: Result<anthropic::Client, &'static str>,
+}
+
+impl AnthropicAdapter {
+    pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+        Self::new_with_auth(Arc::new(ApiKeyProvider::new(api_key)), base_url)
+    }
+
+    fn build_client(base_url: impl Into<String>) -> Result<anthropic::Client, &'static str> {
+        anthropic::Client::builder()
+            .base_url(sdk_base_url(&base_url.into()))
+            .without_auth()
+            .max_retries(0)
+            .timeout(anthropic::Client::DEFAULT_TIMEOUT)
+            .read_timeout(Some(Duration::from_secs(120)))
+            .build()
+            .map_err(|error| client_config_error(&error))
+    }
+
+    /// Build the adapter with request-time credential resolution.
+    pub fn new_with_auth(
+        credentials: Arc<dyn CredentialProvider>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            credentials,
+            client: Self::build_client(base_url),
+        }
+    }
+
+    pub(crate) fn try_new_with_auth(
+        credentials: Arc<dyn CredentialProvider>,
+        base_url: impl Into<String>,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            credentials,
+            client: Ok(Self::build_client(base_url)?),
+        })
+    }
+
+    fn client(&self) -> Result<&anthropic::Client, LlmError> {
+        self.client
+            .as_ref()
+            .map_err(|message| LlmError::Anthropic(MessageError::ApiError((*message).to_string())))
+    }
+
+    async fn auth_header(
+        &self,
+    ) -> Result<(&'static str, anthropic::header::HeaderValue), LlmError> {
+        let credential = self.credentials.resolve_with_kind().await?;
+        let (name, value) = match credential {
+            LegacyCredential::ApiKey(key) => ("x-api-key", key.expose_secret().to_owned()),
+            LegacyCredential::Bearer(token) => {
+                ("authorization", format!("Bearer {}", token.expose_secret()))
+            }
+            LegacyCredential::None => {
+                return Err(LlmError::Auth(
+                    "Anthropic requires an API key or bearer token".to_string(),
+                ));
+            }
+        };
+        let value = anthropic::header::HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| LlmError::Auth("invalid Anthropic credential header value".to_string()))?;
+        Ok((name, value))
+    }
+
+    fn response_from_message(
+        message: SdkMessage,
+        request_body: Option<LlmRequestBody>,
+    ) -> Result<LlmResponse, LlmError> {
+        let mut blocks = Vec::with_capacity(message.content.len());
+        for block in message.content {
+            blocks.push(convert_content_block(block)?);
+        }
+        let stop_reason =
+            parse_stop_reason(message.stop_reason.as_ref().map(SdkStopReason::as_str));
+        let usage = usage_from_sdk(&message.usage);
+        Ok(LlmResponse {
+            blocks,
+            phase: None,
+            stop_reason,
+            usage,
+            request_body,
+            state_update: ProviderStateUpdate::Unchanged,
+        })
+    }
 }
 
 impl LlmClient for AnthropicAdapter {
@@ -247,247 +419,105 @@ impl LlmClient for AnthropicAdapter {
         _provider_state: Option<&ProviderConversationState>,
         events: &dyn ProviderProgressSink,
     ) -> Result<LlmResponse, LlmError> {
-        let mut response_blocks: Vec<ContentBlock> = Vec::new();
-        let mut tool_input_buffers: Vec<String> = Vec::new();
-        let mut stop_reason: Option<StopReason> = None;
-        let mut token_usage: Option<TokenUsageInfo> = None;
+        let params = sdk_params(request)?;
+        let client = self.client()?;
+        let (header_name, header_value) = self.auth_header().await?;
+        let capture = RequestBodyCapture::default();
 
-        let body = self.prepare_body(request, true)?;
+        let mut stream = client
+            .messages()
+            .create_stream(&params)
+            .header(header_name, header_value)
+            .middleware(capture.clone().middleware())
+            .accumulate()
+            .await
+            .map_err(map_call_error)?;
 
-        let json_body = serde_json::to_vec(&body).unwrap();
-        let mut event_source = self
-            .client
-            .post(self.messages_url())
-            .headers(self.headers().await?)
-            .json(&body)
-            .eventsource()
-            .map_err(|e| LlmError::Anthropic(MessageError::ApiError(format_http_error(&e))))?;
-        event_source.set_retry_policy(Box::new(reqwest_eventsource::retry::Never));
-
-        while let Some(event) = event_source.next().await {
+        while let Some(event) = stream.try_next().await.map_err(map_stream_error)? {
             match event {
-                // A stream that ends without `message_stop` was cut, not
-                // rejected: `StreamEnded` is the transport telling us the
-                // connection closed early. Reporting it as an API error makes
-                // it permanent, so the turn is lost instead of retried.
-                Err(reqwest_eventsource::Error::StreamEnded) => {
-                    return Err(LlmError::Request(format!(
-                        "SSE stream ended before message_stop after {} block(s); \
-                         the connection was cut before the turn finished",
-                        response_blocks.len()
-                    )));
+                MessageStreamEvent::MessageStart(start) => {
+                    events.send(ProviderProgress::ModelInfo(ModelCallParams {
+                        model: start.message.model.to_string(),
+                        max_tokens: request.max_tokens,
+                        thinking_budget: request
+                            .thinking
+                            .as_ref()
+                            .map(|thinking| clamp_token_count(thinking.budget_tokens as u64)),
+                        reasoning_effort: request.reasoning_effort.map(Into::into),
+                        extra_body: request
+                            .thinking
+                            .as_ref()
+                            .map(|thinking| serde_json::json!({"thinking": thinking}).to_string()),
+                    }));
                 }
-                Err(e) => {
-                    return Err(LlmError::Anthropic(MessageError::ApiError(
-                        format_http_error(&e),
-                    )));
-                }
-                Ok(Event::Open) => continue,
-                Ok(Event::Message(msg)) => {
-                    if msg.data == "[DONE]" {
-                        break;
-                    }
-
-                    let value: serde_json::Value =
-                        serde_json::from_str(&msg.data).map_err(|e| {
-                            LlmError::Anthropic(MessageError::ApiError(format!(
-                                "Failed to parse SSE event JSON: {e}"
-                            )))
-                        })?;
-
-                    let event_type = value["type"].as_str().ok_or_else(|| {
-                        LlmError::Anthropic(MessageError::ApiError(
-                            "SSE event missing type field".to_string(),
-                        ))
-                    })?;
-
-                    match event_type {
-                        "message_start" => {
-                            let start: MessageStartEvent =
-                                serde_json::from_value(value).map_err(|e| {
-                                    LlmError::Anthropic(MessageError::ApiError(format!(
-                                        "Failed to parse message_start: {e}"
-                                    )))
-                                })?;
-                            events.send(ProviderProgress::ModelInfo(ModelCallParams {
-                                model: start.message.model,
-                                max_tokens: request.max_tokens,
-                                thinking_budget: request
-                                    .thinking
-                                    .as_ref()
-                                    .map(|t| clamp_token_count(t.budget_tokens as u64)),
-                                reasoning_effort: request.reasoning_effort.map(Into::into),
-                                extra_body: request
-                                    .thinking
-                                    .as_ref()
-                                    .map(|t| serde_json::json!({"thinking": t}).to_string()),
-                            }));
-                        }
-                        "content_block_start" => {
-                            let start: ContentBlockStartEvent = serde_json::from_value(value)
-                                .map_err(|e| {
-                                    LlmError::Anthropic(MessageError::ApiError(format!(
-                                        "Failed to parse content_block_start: {e}"
-                                    )))
-                                })?;
-                            let index = start.index;
-                            if index >= response_blocks.len() {
-                                response_blocks.resize(
-                                    index + 1,
-                                    ContentBlock::Text {
-                                        text: String::new(),
-                                    },
-                                );
-                                tool_input_buffers.resize(index + 1, String::new());
-                            }
-                            match &start.content_block {
-                                ContentBlock::Text { text } => {
-                                    tool_input_buffers[index].clear();
-                                    if !text.is_empty() {
-                                        events.send(ProviderProgress::TextDelta(text.clone()));
-                                    }
-                                }
-                                ContentBlock::Thinking { thinking, .. } => {
-                                    tool_input_buffers[index].clear();
-                                    for chunk in thinking_start_events(thinking) {
-                                        events.send(ProviderProgress::Thinking(chunk));
-                                    }
-                                }
-                                ContentBlock::ToolUse { .. } => {
-                                    tool_input_buffers[index].clear();
-                                }
-                                _ => {}
-                            }
-                            response_blocks[index] = start.content_block;
-                        }
-                        "content_block_delta" => {
-                            let delta_event: ContentBlockDeltaEvent = serde_json::from_value(value)
-                                .map_err(|e| {
-                                    LlmError::Anthropic(MessageError::ApiError(format!(
-                                        "Failed to parse content_block_delta: {e}"
-                                    )))
-                                })?;
-                            let index = delta_event.index;
-                            match delta_event.delta {
-                                ContentBlockDelta::TextDelta { text } => {
-                                    if let Some(ContentBlock::Text { text: existing }) =
-                                        response_blocks.get_mut(index)
-                                    {
-                                        existing.push_str(&text);
-                                        events.send(ProviderProgress::TextDelta(text));
-                                    }
-                                }
-                                ContentBlockDelta::ThinkingDelta { thinking } => {
-                                    if let Some(ContentBlock::Thinking {
-                                        thinking: existing, ..
-                                    }) = response_blocks.get_mut(index)
-                                    {
-                                        existing.push_str(&thinking);
-                                    }
-                                    events.send(ProviderProgress::Thinking(ThinkingChunk::Delta(
-                                        thinking,
-                                    )));
-                                }
-                                ContentBlockDelta::InputJsonDelta { partial_json } => {
-                                    if index < tool_input_buffers.len() {
-                                        tool_input_buffers[index].push_str(&partial_json);
-                                    }
-                                }
-                                ContentBlockDelta::SignatureDelta { signature } => {
-                                    if let Some(ContentBlock::Thinking {
-                                        signature: existing,
-                                        ..
-                                    }) = response_blocks.get_mut(index)
-                                    {
-                                        existing.push_str(&signature);
-                                    }
-                                }
-                            }
-                        }
-                        "content_block_stop" => {
-                            let stop: ContentBlockStopEvent = serde_json::from_value(value)
-                                .map_err(|e| {
-                                    LlmError::Anthropic(MessageError::ApiError(format!(
-                                        "Failed to parse content_block_stop: {e}"
-                                    )))
-                                })?;
-                            if is_thinking_content_block(response_blocks.get(stop.index)) {
-                                events.send(ProviderProgress::Thinking(ThinkingChunk::Finished));
-                            }
-                            if let Some(ContentBlock::ToolUse {
-                                input: existing, ..
-                            }) = response_blocks.get_mut(stop.index)
-                                && stop.index < tool_input_buffers.len()
-                                && let Ok(value) =
-                                    serde_json::from_str(&tool_input_buffers[stop.index])
-                            {
-                                *existing = value;
-                            }
-                        }
-                        "message_delta" => {
-                            let delta_event: MessageDeltaEvent =
-                                serde_json::from_value(value.clone()).map_err(|e| {
-                                    LlmError::Anthropic(MessageError::ApiError(format!(
-                                        "Failed to parse message_delta: {e}"
-                                    )))
-                                })?;
-                            stop_reason = parse_stop_reason(delta_event.delta.stop_reason);
-                            if let Some(usage) = delta_event.usage {
-                                // The typed `StreamUsage` carries the required
-                                // counters; the DeepSeek-compatible extras come
-                                // from the same object's raw JSON.
-                                let usage_json = &value["usage"];
-                                let info = TokenUsageInfo {
-                                    prompt: usage.input_tokens,
-                                    completion: usage.output_tokens,
-                                    total: usage.input_tokens.saturating_add(usage.output_tokens),
-                                    prompt_cache_hit_tokens: usage_field(
-                                        usage_json,
-                                        "prompt_cache_hit_tokens",
-                                    ),
-                                    prompt_cache_miss_tokens: usage_field(
-                                        usage_json,
-                                        "prompt_cache_miss_tokens",
-                                    ),
-                                    reasoning_tokens: usage_reasoning_tokens(usage_json),
-                                };
-                                events.send(ProviderProgress::Usage(info.clone()));
-                                token_usage = Some(info);
-                            }
-                        }
-                        "message_stop" => break,
-                        "ping" => {}
-                        "error" => {
-                            let err: StreamErrorEvent =
-                                serde_json::from_value(value).map_err(|e| {
-                                    LlmError::Anthropic(MessageError::ApiError(format!(
-                                        "Failed to parse error event: {e}"
-                                    )))
-                                })?;
-                            return Err(LlmError::Anthropic(MessageError::ApiError(format!(
-                                "stream error: {}",
-                                err.error.type_
-                            ))));
-                        }
-                        other => {
-                            #[cfg(feature = "telemetry")]
-                            tracing::warn!("Unknown Anthropic SSE event type: {}", other);
-                            #[cfg(not(feature = "telemetry"))]
-                            let _ = other;
+                MessageStreamEvent::ContentBlockStart(start) => match start.content_block {
+                    ContentBlockStartEventContentBlock::Text(block) => {
+                        if !block.text.is_empty() {
+                            events.send(ProviderProgress::TextDelta(block.text));
                         }
                     }
+                    ContentBlockStartEventContentBlock::Thinking(block) => {
+                        for chunk in thinking_start_events(&block.thinking) {
+                            events.send(ProviderProgress::Thinking(chunk));
+                        }
+                    }
+                    ContentBlockStartEventContentBlock::RedactedThinking(_)
+                    | ContentBlockStartEventContentBlock::ToolUse(_) => {}
+                    other => {
+                        return Err(LlmError::Anthropic(MessageError::ApiError(format!(
+                            "unsupported Anthropic content block: {:?}",
+                            short_kind(other.kind())
+                        ))));
+                    }
+                },
+                MessageStreamEvent::ContentBlockDelta(delta) => match delta.delta {
+                    SdkContentBlockDelta::Text(delta) => {
+                        if !delta.text.is_empty() {
+                            events.send(ProviderProgress::TextDelta(delta.text));
+                        }
+                    }
+                    SdkContentBlockDelta::Thinking(delta) => {
+                        events.send(ProviderProgress::Thinking(ThinkingChunk::Delta(
+                            delta.thinking,
+                        )));
+                    }
+                    _ => {}
+                },
+                MessageStreamEvent::ContentBlockStop(stop) => {
+                    let is_thinking = stream
+                        .message_so_far()
+                        .and_then(|message| {
+                            let index = usize::try_from(stop.index).ok()?;
+                            message.content.get(index)
+                        })
+                        .is_some_and(|block| matches!(block, SdkContentBlock::Thinking(_)));
+                    if is_thinking {
+                        events.send(ProviderProgress::Thinking(ThinkingChunk::Finished));
+                    }
+                }
+                MessageStreamEvent::MessageDelta(delta) => {
+                    if delta.usage.is_some()
+                        && let Some(message) = stream.message_so_far()
+                        && let Some(usage) = usage_from_sdk(&message.usage)
+                    {
+                        events.send(ProviderProgress::Usage(usage));
+                    }
+                }
+                MessageStreamEvent::MessageStop(_) => {}
+                other => {
+                    #[cfg(feature = "telemetry")]
+                    tracing::warn!(
+                        "Unknown Anthropic SSE event type: {:?}",
+                        short_kind(other.kind())
+                    );
+                    #[cfg(not(feature = "telemetry"))]
+                    let _ = other;
                 }
             }
         }
 
-        Ok(LlmResponse {
-            blocks: response_blocks,
-            phase: None,
-            stop_reason,
-            usage: token_usage,
-            request_body: Some(json_body),
-            state_update: ProviderStateUpdate::Unchanged,
-        })
+        let message = stream.final_message().await.map_err(map_stream_error)?;
+        Self::response_from_message(message, capture.take())
     }
 
     async fn create_message(
@@ -495,204 +525,22 @@ impl LlmClient for AnthropicAdapter {
         request: &CreateMessageParams,
         _provider_state: Option<&ProviderConversationState>,
     ) -> Result<LlmResponse, LlmError> {
-        let body = self.prepare_body(request, false)?;
+        let params = sdk_params(request)?;
+        let client = self.client()?;
+        let (header_name, header_value) = self.auth_header().await?;
+        let capture = RequestBodyCapture::default();
 
-        let json_body = serde_json::to_vec(&body).unwrap();
-
-        let response = self
-            .client
-            .post(self.messages_url())
-            .headers(self.headers().await?)
-            .json(&body)
-            .send()
+        let message = client
+            .messages()
+            .create(&params)
+            .header(header_name, header_value)
+            .middleware(capture.clone().middleware())
             .await
-            .map_err(|e| LlmError::Anthropic(MessageError::ApiError(format_http_error(&e))))?;
+            .map_err(map_call_error)?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::transport::retry_after(response.headers());
-            let body_text = crate::transport::read_bounded_error_body(response).await;
-            let class = crate::transport::classify_http_error(status.as_u16(), &body_text);
-            return Err(LlmError::HttpError {
-                status: status.as_u16(),
-                class,
-                retry_after,
-            });
-        }
-
-        #[derive(Deserialize)]
-        struct CreateMessageResponse {
-            content: Vec<ContentBlock>,
-            #[serde(rename = "stop_reason")]
-            stop_reason: Option<String>,
-            usage: Option<serde_json::Value>,
-        }
-
-        let payload: CreateMessageResponse = response.json().await.map_err(|e| {
-            LlmError::Anthropic(MessageError::ApiError(format!(
-                "Failed to parse response: {e}"
-            )))
-        })?;
-
-        let token_usage = payload.usage.as_ref().and_then(usage_from_json);
-
-        Ok(LlmResponse {
-            blocks: payload.content,
-            phase: None,
-            stop_reason: parse_stop_reason(payload.stop_reason),
-            usage: token_usage,
-            request_body: Some(json_body),
-            state_update: ProviderStateUpdate::Unchanged,
-        })
+        Self::response_from_message(message, capture.take())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_from_json_clamps_instead_of_truncating() {
-        let usage = usage_from_json(&serde_json::json!({
-            "input_tokens": u32::MAX as u64 + 5,
-            "output_tokens": 3,
-            "prompt_cache_hit_tokens": 7,
-            "prompt_cache_miss_tokens": 9,
-            "completion_tokens_details": { "reasoning_tokens": 2 },
-        }))
-        .expect("usage with both required counters parses");
-        assert_eq!(usage.prompt, u32::MAX, "must clamp, not wrap to 4");
-        assert_eq!(usage.completion, 3);
-        assert_eq!(usage.total, u32::MAX, "total must saturate, not overflow");
-        assert_eq!(usage.prompt_cache_hit_tokens, 7);
-        assert_eq!(usage.prompt_cache_miss_tokens, 9);
-        assert_eq!(usage.reasoning_tokens, 2);
-    }
-
-    #[test]
-    fn usage_from_json_requires_both_required_counters() {
-        assert!(usage_from_json(&serde_json::json!({"input_tokens": 1})).is_none());
-        assert!(usage_from_json(&serde_json::json!({"output_tokens": 1})).is_none());
-        assert!(usage_from_json(&serde_json::json!({"input_tokens": "x"})).is_none());
-    }
-
-    #[test]
-    fn usage_from_json_defaults_missing_extras_to_zero() {
-        let usage = usage_from_json(&serde_json::json!({
-            "input_tokens": 10,
-            "output_tokens": 20,
-        }))
-        .expect("required counters present");
-        assert_eq!(usage.total, 30);
-        assert_eq!(usage.prompt_cache_hit_tokens, 0);
-        assert_eq!(usage.prompt_cache_miss_tokens, 0);
-        assert_eq!(usage.reasoning_tokens, 0);
-    }
-
-    #[test]
-    fn parse_stop_reason_handles_known_values() {
-        assert_eq!(
-            parse_stop_reason(Some("pause_turn".to_string())),
-            Some(StopReason::PauseTurn)
-        );
-        assert_eq!(
-            parse_stop_reason(Some("end_turn".to_string())),
-            Some(StopReason::EndTurn)
-        );
-        assert_eq!(
-            parse_stop_reason(Some("tool_use".to_string())),
-            Some(StopReason::ToolUse)
-        );
-        assert_eq!(
-            parse_stop_reason(Some("refusal".to_string())),
-            Some(StopReason::Refusal)
-        );
-        assert_eq!(
-            parse_stop_reason(Some("model_context_window_exceeded".to_string())),
-            Some(StopReason::MaxTokens)
-        );
-        assert_eq!(
-            parse_stop_reason(Some("brand_new".to_string())),
-            Some(StopReason::Unknown("brand_new".into()))
-        );
-        assert_eq!(parse_stop_reason(None), None);
-    }
-
-    #[test]
-    fn thinking_start_events_empty_initial() {
-        assert!(matches!(
-            thinking_start_events("").as_slice(),
-            [ThinkingChunk::Started]
-        ));
-    }
-
-    #[test]
-    fn thinking_start_events_with_initial_text() {
-        let events = thinking_start_events("seed");
-        assert!(matches!(
-            events.as_slice(),
-            [ThinkingChunk::Started, ThinkingChunk::Delta(t)] if t == "seed"
-        ));
-    }
-
-    #[test]
-    fn is_thinking_content_block_detects_thinking() {
-        assert!(is_thinking_content_block(Some(&ContentBlock::Thinking {
-            thinking: String::new(),
-            signature: String::new(),
-        })));
-        assert!(!is_thinking_content_block(Some(&ContentBlock::Text {
-            text: "hi".into()
-        })));
-        assert!(!is_thinking_content_block(None));
-    }
-}
-
-/// A Messages stream cut before `message_stop` must be retried, not failed.
-///
-/// `reqwest-eventsource` reports a byte stream that ends without its terminal
-/// event as `StreamEnded`, whose text is "Stream ended" — which matches none of
-/// the transient keywords. The adapter has to name the transport failure as
-/// one, or a dropped connection costs the whole turn.
-#[cfg(test)]
-mod truncated_stream_tests {
-    use super::*;
-    use crate::{CreateMessageParams, Message, NoopProgressSink, RequiredMessageParams, Role};
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
-    };
-
-    fn simple_request() -> CreateMessageParams {
-        CreateMessageParams::new(RequiredMessageParams {
-            model: "claude-test".to_string(),
-            messages: vec![Message::new_text(Role::User, "hello")],
-            max_tokens: 64,
-        })
-    }
-
-    async fn stream(sse: &'static str) -> Result<LlmResponse, LlmError> {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
-            .mount(&server)
-            .await;
-        AnthropicAdapter::new("sk-test", server.uri())
-            .stream_message(&simple_request(), None, &NoopProgressSink)
-            .await
-    }
-
-    #[tokio::test]
-    async fn a_stream_cut_before_message_stop_is_a_transport_failure() {
-        let error = stream(
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n",
-        )
-        .await
-        .expect_err("a stream with no message_stop did not finish the turn");
-        assert!(
-            matches!(error, LlmError::Request(_)),
-            "the adapter must name this as a transport failure so it is retried, got: {error:?}"
-        );
-    }
-}
+mod tests;
