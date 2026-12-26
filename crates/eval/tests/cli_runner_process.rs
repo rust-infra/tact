@@ -156,6 +156,11 @@ async fn a_multi_turn_case_resumes_the_session_its_first_turn_wrote() {
     };
 
     let outcome = CliRunner::new(binary).run(&case, 1).await;
+    assert!(
+        outcome.artifact.failure.is_none(),
+        "the stand-in run must not fail: {:?}",
+        outcome.artifact.failure
+    );
 
     let calls: Vec<String> = std::fs::read_to_string(&log)
         .unwrap()
