@@ -47,6 +47,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        id: toolchain
         with:
           targets: ${{ matrix.target }}
 
@@ -65,6 +66,21 @@ jobs:
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
             libxkbcommon-x11-dev pkg-config xvfb mesa-vulkan-drivers \
             vulkan-tools
+
+      # Keyed on Cargo.lock so an unchanged dependency graph restores compiled
+      # crates and only workspace code rebuilds. A lock change restores the
+      # previous entry via restore-keys and recompiles only what changed. The
+      # rustc cache key keeps a stable-toolchain bump from reusing stale builds.
+      - name: Cache cargo release build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/${{ matrix.target }}/release
+          key: ${{ runner.os }}-${{ matrix.target }}-release-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-release-${{ steps.toolchain.outputs.cachekey }}-
 
       - name: Build desktop release binary
         run: |
