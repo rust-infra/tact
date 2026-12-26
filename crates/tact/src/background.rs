@@ -732,12 +732,23 @@ async fn log_write(file: &mut Option<tokio::fs::File>, text: &str) {
     *file = None;
 }
 
-/// Put the shell in its own process group so [`terminate_tree`] can signal the
-/// whole tree it spawns. Same trick as `tool::bash`: without a fresh group the
-/// negation in the kill would target *this* process group.
+/// Put the shell in its own session and process group so [`terminate_tree`]
+/// can signal the whole tree it spawns, and detach it from the TUI's
+/// controlling terminal. Same trick as `tool::bash`: without a fresh group the
+/// negation in the kill would target *this* process group, and an inherited
+/// TTY lets a command reset the TUI's raw mode.
 #[cfg(unix)]
 fn configure_process_group(command: &mut Command) {
-    command.process_group(0);
+    // SAFETY: `setsid` is async-signal-safe and only detaches the child from
+    // the controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 #[cfg(not(unix))]
@@ -793,6 +804,7 @@ async fn run_background_process(
         .arg("-c")
         .arg(command)
         .current_dir(work_dir)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);

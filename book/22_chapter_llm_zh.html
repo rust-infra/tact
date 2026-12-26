@@ -758,23 +758,32 @@ href="./18_chapter_agent_loop_zh.html#4-停止原因与循环退出">Ch 18
 摘要路径与流式循环并行运行。</p>
 <hr />
 <h2 id="5-anthropic-adapter">5. Anthropic Adapter</h2>
-<p><code>anthropic/mod.rs</code> 使用直接 HTTP +
-SSE（<code>reqwest-eventsource</code>），而非 SDK 流式 client，以便将新
-<code>stop_reason</code> 值映射到 Tact 自有 <a
-href="../crates/tact_llm/src/types.rs"><code>StopReason</code></a>，无需等待
-Anthropic SDK enum。</p>
+<p><code>anthropic/mod.rs</code> 使用官方 <code>anthropic</code> Rust
+SDK 负责请求序列化、传输、SSE 解码与响应聚合。Tact 仍拥有 <a
+href="../crates/tact_llm/src/types.rs"><code>StopReason</code></a>，并经由
+<code>StopReason::from_anthropic</code> 将 SDK 的 stop reason 字符串映射到
+自有 enum；SDK 自身也把未知值保留为 <code>Unknown</code>，因此新值无需等待
+SDK enum 更新。</p>
 <p>流式路径：</p>
 <ol type="1">
-<li>POST JSON 到
-<code>{base_url}/messages</code>，<code>stream: true</code>。</li>
-<li>将 SSE 事件解析为 <code>ContentBlockDelta</code> variant。</li>
-<li>将 text/thinking 转发到 <code>UpdateSink</code> 为
+<li>将共享请求转换为 SDK <code>MessageCreateParams</code>，由 SDK POST 到
+<code>{base_url}/v1/messages</code>（兼容旧配置：base URL 末尾的
+<code>/v1</code> 会先剥离，避免重复路径）。</li>
+<li>通过 per-call SDK middleware 读取并保留实际发送的请求体，记录到
+<code>LlmResponse.request_body</code>。</li>
+<li><code>create_stream(...).accumulate()</code> 解码 SSE 并聚合最终
+<code>Message</code>。</li>
+<li>将 text/thinking 增量转发到 <code>UpdateSink</code> 为
 <code>AgentUpdate::StreamChunk</code> /
 <code>ThinkingChunk::{Started,Delta,Finished}</code>。</li>
-<li>发出 <code>AgentUpdate::ModelInfo</code>（模型名与生成限制）。</li>
-<li>聚合最终 blocks、<code>StopReason</code> 与
-<code>TokenUsageInfo</code>。</li>
+<li>在 <code>message_start</code> 发出
+<code>AgentUpdate::ModelInfo</code>（模型名与生成限制），在
+<code>message_delta</code> 发出用量进度。</li>
+<li>从聚合后的 <code>Message</code> 读取最终 blocks、
+<code>StopReason</code> 与 <code>TokenUsageInfo</code>。</li>
 </ol>
+<p>SDK client 的自动重试被关闭（<code>max_retries(0)</code>），重试与退避仍由
+agent 恢复层统一拥有。</p>
 <p>Anthropic adapter 不会把 session <code>user_id</code> 附加到请求
 metadata。</p>
 <hr />
@@ -1687,9 +1696,10 @@ transcript reducer 同时用这条信息写 <code>ErrorRow</code>，
 <td>传输重试/退避在 agent 恢复中，不在 <code>tact_llm</code></td>
 </tr>
 <tr>
-<td><strong>无 Anthropic SDK 依赖</strong></td>
-<td>对话、请求、stop、stream-delta、错误类型均由 <code>tact_llm</code>
-拥有；Anthropic 仅通过自定义 HTTP + SSE</td>
+<td><strong>Anthropic 使用官方 SDK</strong></td>
+<td><code>tact_llm</code> 仍拥有请求、内容、<code>StopReason</code> 与错误
+类型；官方 <code>anthropic</code> crate 负责请求序列化、传输、SSE 解码与
+响应聚合（自动重试关闭）</td>
 </tr>
 <tr>
 <td><strong>每次 <code>get_llm_client()</code> 重建

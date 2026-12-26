@@ -433,6 +433,9 @@ pub struct MouseState {
     pub last_click_code: Option<usize>,
     /// Legacy physical index used only to recognize a compatible double-click.
     pub last_click_mermaid: Option<usize>,
+    /// Last fold toggle: time and screen position. A double-click on the fold
+    /// glyph must not toggle twice (expand then collapse).
+    pub last_fold_toggle: Option<(std::time::Instant, (u16, u16))>,
 }
 
 impl MouseState {

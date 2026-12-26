@@ -16,6 +16,7 @@ static RTK_AVAILABLE: OnceLock<bool> = OnceLock::new();
 fn rtk_on_path() -> bool {
     Command::new("rtk")
         .arg("--version")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()

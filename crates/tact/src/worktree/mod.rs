@@ -281,6 +281,7 @@ impl WorktreeManager {
         let branch_deleted = Command::new("git")
             .current_dir(&self.repo_root)
             .args(["branch", "-d", &branch])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()

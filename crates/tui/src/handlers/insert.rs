@@ -5,9 +5,26 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::{
     cursor_line_col, end_of_line, execute_palette_command, exit_history, line_col_to_cursor,
     line_length, next_char_boundary, next_word_boundary, prev_char_boundary, prev_word_boundary,
-    skills::submit_user_task, start_of_line,
+    scroll_active_sticky, skills::submit_user_task, start_of_line, sticky_scrollable,
 };
 use crate::widgets::state::{App, InputMode, Status};
+
+/// Scroll the log (or the active sticky task panel, when the pointer is over
+/// it) by one visual line.
+///
+/// Insert-mode Up/Down at the input boundary use this instead of input-history
+/// navigation: terminals such as iTerm2 translate a trackpad two-finger scroll
+/// in the alternate screen into Up/Down, and the wheel must scroll the session
+/// log. Input history stays on Ctrl+P/Ctrl+N.
+fn scroll_log_or_sticky(app: &mut App, delta: isize) {
+    if app.mouse.in_task_panel && sticky_scrollable(app) {
+        scroll_active_sticky(app, delta);
+    } else if delta < 0 {
+        app.scroll_log_up(crate::widgets::state::app::scroll::LOG_LINE_STEP);
+    } else {
+        app.scroll_log_down(crate::widgets::state::app::scroll::LOG_LINE_STEP);
+    }
+}
 
 /// Insert transcribed voice text at the UTF-8-safe cursor with optional spacing.
 pub(crate) fn insert_transcript(input: &mut String, cursor: &mut usize, transcript: &str) {
@@ -547,21 +564,12 @@ pub(crate) fn handle_insert_mode(
                 // Multi-line: move cursor up within current input
                 let new_col = _col.min(line_length(&app.input, line - 1));
                 app.input_cursor = line_col_to_cursor(&app.input, line - 1, new_col);
-            } else if !app.input_history.entries.is_empty() {
-                // Cursor at first line → navigate history backward
-                if app.input_history.index.is_none() {
-                    // Enter history mode: save current input and start from the end
-                    app.input_history.saved = app.input.clone();
-                    app.input_history.index = Some(app.input_history.entries.len() - 1);
-                } else if let Some(idx) = app.input_history.index
-                    && idx > 0
-                {
-                    app.input_history.index = Some(idx - 1);
-                }
-                if let Some(idx) = app.input_history.index {
-                    app.input = app.input_history.entries[idx].clone();
-                    app.input_cursor = app.input.len();
-                }
+            } else {
+                // Cursor at the first line: a trackpad two-finger scroll
+                // arrives as Up/Down in terminals that translate alternate-
+                // screen scrolling, so scroll the log instead of recalling
+                // input history (Ctrl+P/Ctrl+N).
+                scroll_log_or_sticky(app, -1);
             }
         }
         KeyCode::Down => {
@@ -571,20 +579,8 @@ pub(crate) fn handle_insert_mode(
                 // Multi-line: move cursor down within current input
                 let new_col = _col.min(next_len);
                 app.input_cursor = line_col_to_cursor(&app.input, line + 1, new_col);
-            } else if app.input_history.index.is_some() {
-                // Cursor at last line and in history mode → navigate forward
-                if let Some(idx) = app.input_history.index {
-                    if idx + 1 < app.input_history.entries.len() {
-                        app.input_history.index = Some(idx + 1);
-                        app.input = app.input_history.entries[idx + 1].clone();
-                        app.input_cursor = app.input.len();
-                    } else {
-                        // Past the newest entry → restore saved input
-                        app.input_history.index = None;
-                        app.input = std::mem::take(&mut app.input_history.saved);
-                        app.input_cursor = app.input.len();
-                    }
-                }
+            } else {
+                scroll_log_or_sticky(app, 1);
             }
         }
         KeyCode::Home => {
@@ -660,6 +656,81 @@ mod tests {
 
         assert_eq!(app.input, "abc");
         assert_eq!(app.input_cursor, 3);
+    }
+
+    #[test]
+    fn up_at_the_first_line_scrolls_the_log_not_history() {
+        let (mut app, _user_cmd_rx) = TestApp::new().into_commands();
+        let user_cmd_tx = app.user_cmd_tx.clone();
+        for i in 0..10 {
+            app.add_system_message(format!("row-{i}"));
+        }
+        let _ = crate::render::test_harness::render_log_panel_text(&mut app, 60, 4);
+        app.log_scroll.visual_top = 4;
+        app.input_history.entries = vec!["previous".to_string()];
+        app.input = "draft".to_string();
+        app.input_cursor = app.input.len();
+
+        handle_insert_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &user_cmd_tx,
+        );
+
+        assert_eq!(
+            app.log_scroll.visual_top, 3,
+            "Up at the first line must scroll the log, not recall history"
+        );
+        assert_eq!(app.input, "draft");
+        assert!(app.input_history.index.is_none());
+    }
+
+    #[test]
+    fn down_at_the_last_line_scrolls_the_log_not_history() {
+        let (mut app, _user_cmd_rx) = TestApp::new().into_commands();
+        let user_cmd_tx = app.user_cmd_tx.clone();
+        for i in 0..10 {
+            app.add_system_message(format!("row-{i}"));
+        }
+        let _ = crate::render::test_harness::render_log_panel_text(&mut app, 60, 4);
+        app.scroll_log_to_top();
+        app.input_history.entries = vec!["previous".to_string()];
+        app.input = "draft".to_string();
+        app.input_cursor = app.input.len();
+
+        handle_insert_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &user_cmd_tx,
+        );
+
+        assert_eq!(
+            app.log_scroll.offset, 1,
+            "Down at the last line must scroll the log, not recall history"
+        );
+        assert_eq!(app.input, "draft");
+    }
+
+    #[test]
+    fn up_and_down_still_move_the_cursor_inside_a_multiline_input() {
+        let (mut app, _user_cmd_rx) = TestApp::new().into_commands();
+        let user_cmd_tx = app.user_cmd_tx.clone();
+        app.input = "first\nsecond".to_string();
+        app.input_cursor = app.input.len();
+
+        handle_insert_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &user_cmd_tx,
+        );
+        assert_eq!(app.input_cursor, 5);
+
+        handle_insert_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &user_cmd_tx,
+        );
+        assert_eq!(app.input_cursor, 11);
     }
 
     #[test]

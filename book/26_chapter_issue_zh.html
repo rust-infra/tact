@@ -375,6 +375,11 @@
 </div>
 <div class="toc-group">
 <ol class="toc-list">
+<li class="toc-l2"><a href="#2026-12-26--tui-background-sticky-%E6%8A%98%E5%8F%A0%E7%82%B9%E5%87%BB%E6%B2%A1%E5%8F%8D%E5%BA%94" title="2026-12-26 — TUI：Background sticky 折叠点击没反应"><span class="toc-label">2026-12-26 — TUI：Background sticky 折叠点击没反应</span></a></li>
+<li class="toc-l2"><a href="#2026-12-25--tui-%E6%B5%81%E5%BC%8F%E8%BE%93%E5%87%BA%E6%97%B6%E7%82%B9%E5%87%BB%E6%8A%98%E5%8F%A0%E6%91%98%E8%A6%81%E5%81%B6%E5%B0%94%E4%B8%8D%E5%B1%95%E5%BC%80" title="2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开"><span class="toc-label">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</span></a></li>
+<li class="toc-l2"><a href="#2026-12-25--tui-%E8%A7%A6%E6%91%B8%E6%9D%BF%E5%8F%8C%E6%8C%87%E6%BB%9A%E5%8A%A8%E6%94%B9%E4%B8%BA%E6%BB%9A%E5%8A%A8%E4%BC%9A%E8%AF%9D%E8%AE%B0%E5%BD%95" title="2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录"><span class="toc-label">2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录</span></a></li>
+<li class="toc-l2"><a href="#2026-12-25--tui-%E8%BE%93%E5%85%A5%E6%A1%86%E5%87%BA%E7%8E%B0%E9%BC%A0%E6%A0%87%E8%BD%AC%E4%B9%89%E5%BA%8F%E5%88%97%E4%B9%B1%E7%A0%81" title="2026-12-25 — TUI 输入框出现鼠标转义序列乱码"><span class="toc-label">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</span></a></li>
+<li class="toc-l2"><a href="#2026-12-25--anthropic-%E9%80%82%E9%85%8D%E5%99%A8%E6%94%B9%E7%94%A8%E5%AE%98%E6%96%B9-rust-sdk" title="2026-12-25 — Anthropic 适配器改用官方 Rust SDK"><span class="toc-label">2026-12-25 — Anthropic 适配器改用官方 Rust SDK</span></a></li>
 <li class="toc-l2"><a href="#2026-12-15--%E4%B8%8B%E4%B8%80%E5%8F%A5%E5%BB%BA%E8%AE%AE%E6%A8%A1%E5%9E%8B%E5%A4%B1%E8%B4%A5%E4%B8%8D%E5%86%8D%E5%9B%9E%E9%80%80%E6%A8%A1%E6%9D%BF%E8%A7%84%E5%88%99" title="2026-12-15 — 下一句建议：模型失败不再回退模板规则"><span class="toc-label">2026-12-15 — 下一句建议：模型失败不再回退模板规则</span></a></li>
 <li class="toc-l2"><a href="#2026-12-13--acp-%E5%85%A8%E9%83%A8%E4%BB%BB%E5%8A%A1%E5%AE%8C%E6%88%90%E5%90%8E%E8%AE%A1%E5%88%92%E5%8D%A1%E7%89%87%E4%BB%8D%E5%81%9C%E7%95%99%E5%9C%A8-3-3" title="2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3"><span class="toc-label">2026-12-13 — ACP：全部任务完成后计划卡片仍停留在 3/3</span></a></li>
 <li class="toc-l2"><a href="#2026-11-27--windows-%E4%B8%8A%E6%97%A0%E6%B3%95%E8%AF%BB%E5%8F%96%E8%BF%9B%E7%A8%8B%E8%BA%AB%E4%BB%BD" title="2026-11-27 — Windows 上无法读取进程身份"><span class="toc-label">2026-11-27 — Windows 上无法读取进程身份</span></a></li>
@@ -854,6 +859,129 @@ bugfix日志</strong>，记录有用户可见或 API
 <a href="../ARCHITECTURE.md"><code>ARCHITECTURE.md</code></a> 和对应章节，
 更早的设计与实施记录保存在 Git 历史中。正文中出现的旧 spec / plan
 文件名只用于标识当时的修订，文件本身已删除。</p>
+<h2 id="2026-12-26--tui-background-sticky-折叠点击没反应">2026-12-26 — TUI：Background sticky 折叠点击没反应</h2>
+<p><strong>现象：</strong> 底部 sticky 标题行里，点击 Background 段的摘要或箭头没有反应，
+Background 不切换、也不折叠/展开。</p>
+<p><strong>根因：</strong> <code>render_sticky_host</code> 只把
+<code>[Background]</code> 方括号标签的列宽登记为 tab 命中矩形；标签右侧的整段摘要
+（<code>1 · ⏳ … ▼</code>）落在矩形之外，点击时 <code>sticky_tab_at</code> 返回
+<code>None</code>，处理器于是按「点空白区域」处理，折叠当前 active 域而不是 Background。
+Tasks 与 Background 同时可见时 active 默认回退到 Tasks，所以点击 Background 的摘要/箭头
+只会动 Tasks，Background 看起来毫无反应。</p>
+<p><strong>决策：</strong> 每个域的 tab 命中矩形覆盖整段可见标题（标签、空格、摘要与
+<code>▼</code>），按面板宽度截断；点击任一域的标题任一处都先选中该域，再由「选中域」规则
+切换展开。三处分隔空格仍不属于任何 tab。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui --lib task_panel</code>；新增
+<code>clicking_the_background_segment_rest_selects_and_folds_background</code>（真实渲染
+后点 Background 摘要位置：先切到 Background，再点折叠它）。</p>
+<p><strong>代码位置：</strong><code>crates/agent_tui_kit/src/render/sticky_host.rs</code>（
+<code>render_sticky_host</code> 的 <code>tab_areas</code>）、
+<code>crates/tui/src/render/task_panel.rs</code>（测试）。</p>
+<h2 id="2026-12-25--tui-流式输出时点击折叠摘要偶尔不展开">2026-12-25 — TUI：流式输出时点击折叠摘要偶尔不展开</h2>
+<p><strong>现象：</strong> 点击 thinking / tools 的折叠摘要有时没反应，尤其在 agent 正在流式输出时；
+看起来像面板失焦。</p>
+<p><strong>根因：</strong> 有两个。其一是双击折叠字形：第一次点击展开后，第二次点击落在
+同一位置的展开态 <code>⏷</code> 上，又把它折回去，于是读者看到的是「点了展不开」。
+其二是「先 drain 再重绘再处理点击」的修法本身会把点击弄丢：折叠点击依赖当前屏幕那帧
+记录的 <code>open_actions</code> 矩形，而 <code>draw_tui</code> 会同时更新画面和
+矩形；若在处理鼠标前先应用排队的流式更新并重绘，tail 跟随会把摘要移走，再用旧画面
+坐标去新矩形里找目标，就落到了别的行上。<code>FocusedPanel</code> 只是状态栏显示，
+不参与点击门控，所以不是失焦。</p>
+<p><strong>决策：</strong> 鼠标事件只在当前已绘制的那一帧上路由，不提前 drain
+<code>agent_rx</code>，也不提前重绘；排队的更新留给下一轮循环顶部统一应用并绘制。
+<code>app.dirty = true</code> 留在事件处理之后，避免无谓的预渲染。折叠切换按位置做
+500ms 去抖（<code>MouseState::last_fold_toggle</code>），双击字形只切换一次。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui --lib tool_fold_tests</code>、
+<code>cargo test -p tui --lib handlers::mouse</code>；新增
+<code>clicking_a_folded_summary_with_queued_streaming_updates_expands_it</code>
+（排队流式更新会移动摘要时，点击已绘制帧的摘要仍展开）、
+<code>double_clicking_the_fold_glyph_does_not_toggle_twice</code>。</p>
+<p><strong>代码位置：</strong><code>crates/tui/src/lib.rs</code>（
+<code>draw_tui</code>、<code>handle_tui_mouse_event</code>、
+<code>run_tui</code> 的 <code>Event::Mouse</code> 分支）、
+<code>crates/tui/src/handlers/mouse.rs</code>（<code>handle_mouse_down</code>）、
+<code>crates/agent_tui_kit/src/state/mouse_state.rs</code>（
+<code>last_fold_toggle</code>）。</p>
+<h2 id="2026-12-25--tui-触摸板双指滚动改为滚动会话记录">2026-12-25 — TUI：触摸板双指滚动改为滚动会话记录</h2>
+<p><strong>现象：</strong> 在 Insert 模式下用触摸板双指滚动，输入框里的内容会在历史输入之间切换，
+会话记录不动。</p>
+<p><strong>根因：</strong> iTerm2 等终端在 alternate screen 里会把双指滚动翻译成
+<code>↑</code>/<code>↓</code> 按键（而不是 SGR 滚轮事件）；Insert 模式的
+<code>KeyCode::Up</code>/<code>Down</code> 在首行/末行边界原本用于导航
+<code>input_history</code>，于是滚动变成了翻输入历史。另外，鼠标滚轮落在输入框/底栏等
+非 Log 区域时，<code>handle_mouse_scroll_up/down</code> 直接忽略，也不会滚动日志。</p>
+<p><strong>决策：</strong> Insert 模式在输入首行按 <code>↑</code>、末行按 <code>↓</code>
+时改为滚动会话记录（指针在任务面板上时滚动活动 sticky 面板），与 Normal 模式的
+<code>j</code>/<code>k</code> 一致；输入历史保留在 <code>Ctrl+P</code>/<code>Ctrl+N</code>。
+多行输入内部的 <code>↑</code>/<code>↓</code> 仍移动光标。鼠标滚轮在弹窗和任务面板之外
+一律滚动日志，包括指针停在输入框或底栏时。</p>
+<p><strong>验证：</strong> <code>cargo test -p tui handlers::insert::tests</code>（新增
+<code>up_at_the_first_line_scrolls_the_log_not_history</code>、
+<code>down_at_the_last_line_scrolls_the_log_not_history</code>、
+<code>up_and_down_still_move_the_cursor_inside_a_multiline_input</code>）、
+<code>cargo test -p tui handlers::mouse::tests</code>（新增
+<code>scroll_outside_the_log_still_scrolls_the_log</code>）。</p>
+<p><strong>代码位置：</strong><code>crates/tui/src/handlers/insert.rs</code>（
+<code>scroll_log_or_sticky</code>、<code>handle_insert_mode</code>）、
+<code>crates/tui/src/handlers/mouse.rs</code>（<code>handle_mouse_scroll_up</code>、
+<code>handle_mouse_scroll_down</code>）。</p>
+<h2 id="2026-12-25--tui-输入框出现鼠标转义序列乱码">2026-12-25 — TUI 输入框出现鼠标转义序列乱码</h2>
+<p><strong>现象：</strong> 输入框里出现
+<code>^[[&lt;35;77;8M^[[&lt;35;75;10M…</code> 这样的文本，鼠标移动时不断累积，
+随后输入法也无法输入。</p>
+<p><strong>根因：</strong> 这些是 SGR 鼠标上报（<code>35</code> = 无按键移动）。
+TUI 启动时 <code>EnableMouseCapture</code> 打开了 1003（any-event tracking），
+而 agent 的 <code>bash</code> / 后台任务子进程继承了 TUI 的 stdin/TTY；子进程一旦调用
+<code>tcsetattr</code>（<code>stty</code>、凭据提示、TUI 程序等）就会把终端恢复成
+canonical + echo 模式。TUI 只在启动时 <code>enable_raw_mode()</code> 一次，之后不再恢复，
+于是终端驱动把鼠标上报按 <code>^[</code> 形式回显到输入框区域，canonical 模式又让按键
+（包括输入法提交的文本）要等到换行才交给应用。</p>
+<p><strong>决策：</strong> agent 子进程不再继承 TUI 的终端：<code>bash</code> 与后台任务
+设置 <code>stdin(Stdio::null())</code>，Unix 上在 <code>pre_exec</code> 里调用
+<code>setsid()</code> 脱离控制终端（同时仍是进程组组长，<code>kill(-pid)</code> 清理不变）；
+其余非交互子进程（<code>rtk --version</code>、<code>git branch -d</code>）也补上
+<code>stdin(null)</code>。TUI 侧在 <code>EnableMouseCapture</code> 之后关闭 1003
+（<code>\x1b[?1003l</code>）：<code>MouseEventKind::Moved</code> 本来就没有处理，保留
+1000/1002/1006 即可。</p>
+<p><strong>验证：</strong> <code>cargo test -p tact tool::bash::tests</code>（新增
+<code>bash_child_does_not_inherit_the_tui_stdin</code>）、
+<code>cargo test -p tact background::tests</code>、<code>cargo check -p tui</code>；
+PTY 实测启动序列包含 <code>?1003h</code> 与随后的 <code>?1003l</code>，且子进程
+<code>stty sane</code> 不再改变父终端模式。</p>
+<p><strong>代码位置：</strong><code>crates/tact/src/tool/bash.rs</code>（
+<code>configure_process_group</code>、<code>bash</code>）、
+<code>crates/tact/src/background.rs</code>（<code>configure_process_group</code>、
+<code>run_background_process</code>）、<code>crates/tact/src/hook/rtk_filter.rs</code>、
+<code>crates/tact/src/worktree/mod.rs</code>、<code>crates/tui/src/lib.rs</code>（
+<code>run_tui</code>）。</p>
+<h2 id="2026-12-25--anthropic-适配器改用官方-rust-sdk">2026-12-25 — Anthropic 适配器改用官方 Rust SDK</h2>
+<p><strong>现象：</strong> <code>tact_llm</code> 的 Anthropic 适配器手写
+HTTP + SSE，固定 POST 到 <code>{base_url}/messages</code>，而 Anthropic
+Messages API 的实际路径是 <code>/v1/messages</code>；使用默认端点
+<code>https://api.anthropic.com</code> 时会打到不存在的路径。新
+<code>stop_reason</code>、thinking / tool 事件和错误分类也只能跟随手写
+SSE 解析器更新。</p>
+<p><strong>根因：</strong> 适配器把协议细节（请求体、SSE 事件、usage
+解析、传输错误）全部放在 <code>tact_llm</code> 内维护，没有使用 Anthropic
+官方 SDK；同时 <code>base_url</code> 的拼接假设与官方 API 路径不一致。</p>
+<p><strong>决策：</strong> 改用官方 <code>anthropic</code> crate（<code>0.5</code>，
+rustls）负责请求序列化、传输、SSE 解码与响应聚合。Tact 保留请求时凭据解析、
+<code>StopReason</code> 与错误分类；请求体通过 per-call SDK middleware 捕获实际发送字节；
+关闭 SDK 自动重试
+（<code>max_retries(0)</code>）以免与 agent 恢复层重复重试。为兼容已配置
+<code>.../v1</code> 的旧 base URL，构建 SDK client 前剥离末尾
+<code>/v1</code>，保证仍命中 <code>/v1/messages</code>。SDK 的
+<code>ApiError</code> 映射为带状态码、分类与 <code>retry_after</code> 的
+<code>HttpError</code>，连接/截断流仍映射为可重试的
+<code>LlmError::Request</code>。</p>
+<p><strong>验证：</strong> <code>cargo test -p tact_llm --no-default-features
+--features anthropic</code>；新增流式 thinking/text/tool 聚合、usage 合并、
+429 分类、请求体与 wire body 一致性、旧 <code>/v1</code> base URL 与
+Bearer 凭据测试；完整 <code>scripts/check-rust.sh</code> 门禁通过。</p>
+<p><strong>代码位置：</strong><code>crates/tact_llm/src/anthropic/mod.rs</code>、
+<code>crates/tact_llm/Cargo.toml</code>、
+<code>crates/tact_llm/tests/stable_requests.rs</code>、
+<code>docs/tact-llm-feature-edges.md</code>。</p>
 <h2 id="2026-12-15--下一句建议模型失败不再回退模板规则">2026-12-15 — 下一句建议：模型失败不再回退模板规则</h2>
 <p><strong>现象：</strong> 默认 <code>prompt_suggestions_mode = "model"</code> 下，文档编辑回合后
 输入框上方出现两条模板建议「运行相关测试 · 查看这次改动的 diff (Tab)」；它们既不是模型对用户

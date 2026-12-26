@@ -3080,13 +3080,11 @@ mod tests {
             &work_dir,
         )
         .await;
-        let settings = tact::config::settings();
-        assert_eq!(
-            settings.agent.reasoning_effort,
-            Some(tact_llm::OpenAiReasoningEffort::High)
-        );
-        assert_eq!(settings.agent.thinking_budget, 0);
-
+        // Do not assert on `tact::config::settings()` here: sibling tests call
+        // `build_test_agent` / `install_test_config` in parallel and overwrite
+        // the process-global settings. The agent's emitted ModelInfo is the
+        // non-shared state this regression is about (the status bar resyncs
+        // from it), and it carries both fields that must move together.
         let mut last: Option<tact_protocol::ModelCallParams> = None;
         while let Ok(update) = agent_rx.try_recv() {
             if let AgentUpdate::ModelInfo(params) = update {

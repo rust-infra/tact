@@ -157,7 +157,9 @@ pub(crate) fn handle_mouse_scroll_up(app: &mut App, hit: MousePanelHit) {
     } else if hit.in_task_panel && sticky_scrollable(app) {
         app.mouse.in_task_panel = true;
         scroll_active_sticky(app, -1);
-    } else if hit.in_log {
+    } else {
+        // Outside a popup or the task panel the wheel belongs to the log,
+        // including when the pointer rests over the input box or chrome.
         app.mouse.in_task_panel = false;
         app.scroll_log_up(crate::widgets::state::app::scroll::LOG_LINE_STEP);
     }
@@ -177,7 +179,7 @@ pub(crate) fn handle_mouse_scroll_down(app: &mut App, hit: MousePanelHit) {
     } else if hit.in_task_panel && sticky_scrollable(app) {
         app.mouse.in_task_panel = true;
         scroll_active_sticky(app, 1);
-    } else if hit.in_log {
+    } else {
         app.mouse.in_task_panel = false;
         app.scroll_log_down(crate::widgets::state::app::scroll::LOG_LINE_STEP);
     }
@@ -204,6 +206,25 @@ fn handle_mouse_down(app: &mut App, mouse: MouseEvent, hit: MousePanelHit) {
         None => {}
     }
     if let Some(action) = app.mouse.open_action_at(mouse.column, mouse.row).cloned() {
+        let is_fold = matches!(
+            action.target,
+            agent_tui_kit::render::log::OpenTarget::ToolRun { .. }
+                | agent_tui_kit::render::log::OpenTarget::ActivityRegion { .. }
+        );
+        if is_fold {
+            let now = std::time::Instant::now();
+            let pos = (mouse.column, mouse.row);
+            if app
+                .mouse
+                .last_fold_toggle
+                .is_some_and(|(t, p)| p == pos && now.duration_since(t).as_millis() < 500)
+            {
+                // A double-click on the fold glyph must not expand and then
+                // immediately collapse the same fold.
+                return;
+            }
+            app.mouse.last_fold_toggle = Some((now, pos));
+        }
         app.open_action(action.target);
         return;
     }
@@ -1809,6 +1830,23 @@ mod tests {
         assert_eq!(
             app.log_scroll.offset, 1,
             "the row mirror lands on the line one visual line down"
+        );
+    }
+
+    #[test]
+    fn scroll_outside_the_log_still_scrolls_the_log() {
+        let mut app = make_app();
+        for i in 0..10 {
+            app.add_system_message(format!("row-{i}"));
+        }
+        let _ = crate::render::test_harness::render_log_panel_text(&mut app, 60, 4);
+        app.log_scroll.visual_top = 4;
+
+        handle_mouse_scroll_up(&mut app, MousePanelHit::default());
+
+        assert_eq!(
+            app.log_scroll.visual_top, 3,
+            "the wheel over the input box or chrome belongs to the log"
         );
     }
 

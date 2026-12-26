@@ -525,7 +525,7 @@ a mascot on a finished turn would be animation that lies.
 | `crates/agent_core/src/scheduling.rs` | Conflict-aware wave scheduler. |
 | `crates/tact/src/agent/tool_schedule.rs` | Product `ToolResources` contract and resource helpers. |
 | `crates/tact/src/store/session_store/` | `record_tool_schedule()` compatibility API; the current kernel path does not call it. |
-| `crates/tact_llm/src/anthropic/mod.rs` | Parse DeepSeek cache and reasoning fields from Anthropic-format usage JSON. |
+| `crates/tact_llm/src/anthropic/mod.rs` | Read DeepSeek cache and reasoning fields from SDK-serialized Anthropic usage JSON. |
 | `crates/tact_llm/src/openai/compatible/mod.rs` | Parse cache and reasoning fields from OpenAI-compatible responses. |
 | `crates/tact_llm/src/openai/responses/wire.rs` | Normalize Responses input, output, cached, and reasoning token fields. |
 | `crates/tact_llm/src/neutral.rs` | Convert provider usage into `tact_agent_api::TokenUsage`. |
