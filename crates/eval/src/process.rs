@@ -71,7 +71,26 @@ pub async fn run_child(mut command: Command, timeout: Duration) -> std::io::Resu
     // child it was running.
     command.kill_on_drop(true);
 
-    let mut child = command.spawn()?;
+    // A multi-threaded caller (the test suite writes stand-in scripts and
+    // spawns them from sibling threads) can fork while the script is still
+    // open for writing elsewhere in the process, leaving `execve` with
+    // ETXTBSY for the few microseconds until the other child execs. Retry
+    // that transient error instead of failing the whole run.
+    let mut child = {
+        let mut attempts = 0;
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
