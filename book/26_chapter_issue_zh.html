@@ -841,6 +841,7 @@
 <li class="toc-l2"><a href="#106-2026-12-14--%E6%8A%98%E5%8F%A0%E5%B7%A5%E5%85%B7%E6%91%98%E8%A6%81%E6%8C%89-mcp-server-%E5%90%88%E5%B9%B6" title="106. 2026-12-14 — 折叠工具摘要按 MCP server 合并"><span class="toc-label">106. 2026-12-14 — 折叠工具摘要按 MCP server 合并</span></a></li>
 <li class="toc-l2"><a href="#107-2026-12-14--%E6%8A%98%E5%8F%A0%E5%B7%A5%E5%85%B7%E6%91%98%E8%A6%81%E7%BB%9F%E4%B8%80-task-%E4%B8%8E-background-%E5%AE%B6%E6%97%8F" title="107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族"><span class="toc-label">107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族</span></a></li>
 <li class="toc-l2"><a href="#108-2026-12-14--sticky-%E5%BE%85%E5%A4%84%E7%90%86%E4%BB%BB%E5%8A%A1%E6%8C%89-id-%E5%8D%87%E5%BA%8F" title="108. 2026-12-14 — sticky 待处理任务按 id 升序"><span class="toc-label">108. 2026-12-14 — sticky 待处理任务按 id 升序</span></a></li>
+<li class="toc-l2"><a href="#109-2026-12-28--deepseek-responses-%E7%9A%84-thinking-%E5%AD%98%E6%88%90%E7%A9%BA%E5%AD%97%E7%AC%A6%E4%B8%B2" title="109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串"><span class="toc-label">109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25721,6 +25722,35 @@ tool 名与参数。</p>
 <code>focus_subject</code>）、
 <code>crates/desktop/src/ui/sticky.rs</code>（<code>group_tasks</code>、
 <code>active_task</code>）。</p>
+<h2 id="109-2026-12-28--deepseek-responses-的-thinking-存成空字符串">109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串</h2>
+<p><strong>现象：</strong>用 DeepSeek（例如 <code>deepseek/deepseek-v4.1-flash</code>）走
+OpenAI Responses 协议时，tact-acp 发给客户端的 thinking 块内容为空；历史里每条
+<code>ContentBlock::Thinking</code> 都是 <code>thinking: ""</code>，真正的思考文本只留在
+<code>signature</code> 里。流式显示看起来正常，因为 <code>response.reasoning_text.delta</code>
+仍然在实时推。</p>
+<p><strong>根因：</strong><code>tact_llm</code> 的
+<code>openai/responses/normalize.rs</code> 归一化 <code>OutputItem::Reasoning</code> 时只读
+<code>reasoning.summary</code>（<code>summary_text</code> 段）。DeepSeek 返回
+<code>summary: []</code>，真正的思维链放在 <code>reasoning.content[].text</code>
+（<code>reasoning_text</code> 段），于是 <code>thinking</code> 变成空串；只要
+<code>encrypted_content</code> 存在，空 thinking 仍会生成一个带 signature 的
+<code>Thinking</code> 块。</p>
+<p><strong>决策：</strong>新增
+<code>reasoning_text(reasoning)</code> 辅助函数：先拼 <code>summary</code> 的
+<code>summary_text</code>，有内容就原样返回（保持 OpenAI 原生行为）；为空时回退读取
+<code>content</code> 中的 <code>reasoning_text</code> 文本。只影响写入历史/归一化结果的
+<code>thinking</code> 文本，signature 与流式路径不变；已存的旧空 thinking 不回填。</p>
+<p><strong>验证：</strong>
+<code>cargo test -p tact_llm --features openai-responses --lib</code> 184 passed，含新增的
+<code>reasoning_content_used_when_summary_is_empty</code> 与
+<code>summary_takes_precedence_over_reasoning_content</code>；
+<code>cargo fmt --check</code> 通过；
+<code>cargo clippy -p tact_llm --features openai-responses --lib --tests -- -D warnings</code>
+的 4 个错误为改动前既有（<code>SpanHandle</code> clone-on-copy、unit struct default）。
+<code>python3 scripts/book-check.py book</code> 通过。</p>
+<p><strong>Pointers：</strong>
+<code>crates/tact_llm/src/openai/responses/normalize.rs</code>（<code>reasoning_text</code>、
+<code>normalize_response</code> 的 <code>OutputItem::Reasoning</code> 分支、两条新测试）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

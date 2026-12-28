@@ -7,8 +7,8 @@ use crate::provider_state::{
 };
 use crate::{ContentBlock, Message, Role, StopReason, TokenUsageInfo};
 use async_openai_responses::types::responses::{
-    MessagePhase as SdkMessagePhase, OutputItem, OutputMessageContent, OutputStatus, Response,
-    Status, SummaryPart,
+    MessagePhase as SdkMessagePhase, OutputItem, OutputMessageContent, OutputStatus, ReasoningItem,
+    ReasoningItemContent, Response, Status, SummaryPart,
 };
 use tact_agent_api::MessagePhase;
 
@@ -82,6 +82,36 @@ fn terminal_stop_reason(
     }
 }
 
+/// Visible reasoning text for a Responses reasoning item.
+///
+/// OpenAI's native Responses API puts the model's reasoning in `summary`
+/// (`summary_text` parts). Compatible endpoints such as DeepSeek return
+/// `summary: []` and put the actual chain of thought in `content`
+/// (`reasoning_text` parts). Reading only `summary` used to persist
+/// `Thinking { thinking: "", signature: ... }` blocks for those providers.
+fn reasoning_text(reasoning: &ReasoningItem) -> String {
+    let summary = reasoning
+        .summary
+        .iter()
+        .map(|part| match part {
+            SummaryPart::SummaryText(summary) => summary.text.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !summary.trim().is_empty() {
+        return summary;
+    }
+    reasoning
+        .content
+        .iter()
+        .flatten()
+        .map(|part| match part {
+            ReasoningItemContent::ReasoningText(text) => text.text.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub(crate) fn normalize_response(response: Response) -> Result<NormalizedResponse, LlmError> {
     let mut blocks = Vec::new();
     let mut has_tools = false;
@@ -125,14 +155,7 @@ pub(crate) fn normalize_response(response: Response) -> Result<NormalizedRespons
     for output in &response.output {
         match output {
             OutputItem::Reasoning(reasoning) => {
-                let thinking = reasoning
-                    .summary
-                    .iter()
-                    .map(|part| match part {
-                        SummaryPart::SummaryText(summary) => summary.text.as_str(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
+                let thinking = reasoning_text(reasoning);
                 let signature = if reasoning
                     .encrypted_content
                     .as_ref()
@@ -595,6 +618,40 @@ pub(crate) mod tests {
         assert_eq!(usage.completion, 25);
         assert_eq!(usage.reasoning_tokens, 7);
         assert_eq!(usage.total, 125);
+    }
+
+    #[test]
+    fn reasoning_content_used_when_summary_is_empty() {
+        // DeepSeek over /responses returns summary: [] and puts the actual
+        // chain of thought in content[].text (reasoning_text). The persisted
+        // Thinking block must not lose that text.
+        let mut value = completed_response_json();
+        value["output"][0]["summary"] = serde_json::json!([]);
+        value["output"][0]["content"] = serde_json::json!([
+            {"type": "reasoning_text", "text": "step one"},
+            {"type": "reasoning_text", "text": "step two"}
+        ]);
+
+        let normalized = normalize_response(serde_json::from_value(value).unwrap()).unwrap();
+        assert!(matches!(
+            &normalized.blocks[0],
+            ContentBlock::Thinking { thinking, signature }
+                if thinking == "step one\n\nstep two" && !signature.is_empty()
+        ));
+    }
+
+    #[test]
+    fn summary_takes_precedence_over_reasoning_content() {
+        let mut value = completed_response_json();
+        value["output"][0]["content"] = serde_json::json!([
+            {"type": "reasoning_text", "text": "raw chain"}
+        ]);
+
+        let normalized = normalize_response(serde_json::from_value(value).unwrap()).unwrap();
+        assert!(matches!(
+            &normalized.blocks[0],
+            ContentBlock::Thinking { thinking, .. } if thinking == "plan"
+        ));
     }
 
     #[test]
