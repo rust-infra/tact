@@ -852,6 +852,7 @@
 <li class="toc-l2"><a href="#117-2027-01-01--%E7%AD%94%E6%A1%88%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%9A%84%E5%9B%BE%E6%A0%87%E6%8C%89%E9%92%AE%E6%82%AC%E5%81%9C%E6%98%BE%E7%A4%BA%E5%8A%9F%E8%83%BD%E5%90%8D" title="117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名"><span class="toc-label">117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名</span></a></li>
 <li class="toc-l2"><a href="#118-2027-01-01--queued-%E6%8F%90%E7%A4%BA%E6%8E%A5%E7%AE%A1%E5%93%8D%E5%BA%94%E6%97%B6%E5%81%9C%E6%AD%A2%E6%8C%89%E9%92%AE%E7%9A%84%E8%BD%AC%E5%9C%88%E5%9B%BE%E6%A0%87%E4%BF%9D%E6%8C%81%E8%BD%AC%E5%8A%A8" title="118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动"><span class="toc-label">118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动</span></a></li>
 <li class="toc-l2"><a href="#119-2027-01-01--%E6%A1%8C%E9%9D%A2%E7%AB%AF%E6%8E%A5%E5%85%A5-ui-prompt_queue%E5%BF%99%E6%97%B6-enter-%E6%94%AF%E6%8C%81-steer" title="119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer"><span class="toc-label">119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer</span></a></li>
+<li class="toc-l2"><a href="#120-2027-01-01--acp-%E5%AE%A2%E6%88%B7%E7%AB%AF%E9%87%8C%E5%87%BA%E7%8E%B0%E7%A9%BA-thinking-%E8%A1%8C%E7%A9%BA%E6%88%96%E7%BA%AF%E7%A9%BA%E7%99%BD%E6%80%9D%E8%80%83%E5%9D%97%E4%B8%8D%E5%86%8D%E4%B8%8B%E5%8F%91" title="120. 2027-01-01 — ACP 客户端里出现空 thinking 行，空或纯空白思考块不再下发"><span class="toc-label">120. 2027-01-01 — ACP 客户端里出现空 thinking 行，空或纯空白思考块不再下发</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -26042,6 +26043,29 @@ follow、<code>/prompt-queue</code> 翻到 steer、忙碌时 <code>Submit</code>
 <code>crates/desktop_core/src/state.rs</code>、<code>crates/desktop_core/src/snapshot.rs</code>、
 <code>crates/desktop/src/root.rs</code>（<code>render_composer</code>、
 <code>sync_prompt_state</code>）、<code>crates/desktop/src/i18n.rs</code>。</p>
+<h2 id="120-2027-01-01--acp-客户端里出现空-thinking-行空或纯空白思考块不再下发">120. 2027-01-01 — ACP 客户端里出现空 thinking 行，空或纯空白思考块不再下发</h2>
+<p><strong>现象：</strong>在 T3 Code 里通过 <code>tact-acp</code> 跑 Tact 时，transcript 中夹着多行
+只有大脑图标 + <code>""</code> 的空 thinking 块（截图里位于工具调用之间，例如
+<code>curl</code> 之后）。</p>
+<p><strong>根因：</strong>供应商会把推理分段之间的纯空白（<code>"\n"</code> 等）作为
+<code>ThinkingChunk::Delta</code> 流出来。<code>tact-acp</code> 原先对每个 Delta 都
+<code>ensure_thought()</code> 并发送 <code>AgentThoughtChunk</code>，纯空白也会先打开一个
+thought 块；<code>finalize_thought</code> 虽然会跳过空文本的 <code>AgentThought</code>，
+但已发出的空白 chunk 足以让客户端建出空块。子代理 transcript 的
+<code>Thinking</code> 条目与 <code>session/resume</code> 回放的
+<code>AgentContentBlock::Thinking</code> 同样没有过滤空文本。</p>
+<p><strong>决策：</strong><code>tact-acp</code> 新增
+<code>should_forward_thought(has_words, delta)</code>：thought 还没有任何非空白内容前丢弃
+空白 / 空 Delta（不 <code>ensure_thought</code>、不发 chunk）；一旦有词，后续非空 chunk
+原样转发以保留词间空白与换行。子代理 <code>Thinking</code> 条目与 resume 回放的 thinking 块
+跳过纯空白文本（子代理跳过时不推进 message id，留给下一条真实思考）。</p>
+<p><strong>验证：</strong><code>cargo test -p tact-acp --lib</code>（新增
+<code>blank_reasoning_chunks_do_not_open_a_thought</code>：前导 <code>\n</code> / 空格被丢弃，
+<code>hello</code>、<code> </code>、<code>world</code> 保留，纯空白 thought 永不打开；
+62 passed）。</p>
+<p><strong>Pointers：</strong><code>crates/tact-acp/src/lib.rs</code>
+（<code>should_forward_thought</code>、<code>ThinkingChunk::Delta</code> 分支、子代理
+<code>Thinking</code> 条目、resume 回放）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>
