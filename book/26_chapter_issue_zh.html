@@ -847,6 +847,8 @@
 <li class="toc-l2"><a href="#112-2027-01-01--%E6%A1%8C%E9%9D%A2%E6%A3%80%E6%9F%A5%E5%99%A8-context-%E9%A1%B5%E7%AD%BE%E7%A7%BB%E5%88%B0-run-%E5%90%8E%E5%8D%A1%E7%89%87%E6%94%B9%E6%82%AC%E6%B5%AE%E5%BC%8F%E5%B9%B6%E8%A1%A5%E5%88%87%E9%A1%B5%E8%BF%87%E6%B8%A1" title="112. 2027-01-01 — 桌面检查器：Context 页签移到 Run 后，卡片改悬浮式并补切页过渡"><span class="toc-label">112. 2027-01-01 — 桌面检查器：Context 页签移到 Run 后，卡片改悬浮式并补切页过渡</span></a></li>
 <li class="toc-l2"><a href="#113-2027-01-01--%E6%9D%83%E9%99%90%E7%A1%AE%E8%AE%A4%E5%8D%A1%E6%94%B9%E6%82%AC%E6%B5%AE%E7%99%BD%E5%8D%A1%E5%8A%A0%E5%8F%91%E4%B8%9D%E8%BE%B9%E6%A0%8F%E4%B8%8A%E7%9A%84-gate-banner-%E6%94%B6%E6%88%90%E4%B8%80%E8%A1%8C%E7%8A%B6%E6%80%81%E6%9D%A1" title="113. 2027-01-01 — 权限确认卡改悬浮白卡，栏上的 gate banner 收成一行状态条"><span class="toc-label">113. 2027-01-01 — 权限确认卡改悬浮白卡，栏上的 gate banner 收成一行状态条</span></a></li>
 <li class="toc-l2"><a href="#114-2027-01-01--%E6%9D%83%E9%99%90%E5%8D%A1%E5%86%8D%E6%94%B6%E7%B4%A7banner-%E8%B4%B4%E5%88%B0%E4%BB%BB%E5%8A%A1%E5%8D%A1%E4%B8%8A%E8%BF%90%E8%A1%8C%E6%A0%87%E9%A2%98%E9%99%8D%E4%B8%80%E6%A1%A3" title="114. 2027-01-01 — 权限卡再收紧，banner 贴到任务卡上，运行标题降一档"><span class="toc-label">114. 2027-01-01 — 权限卡再收紧，banner 贴到任务卡上，运行标题降一档</span></a></li>
+<li class="toc-l2"><a href="#115-2027-01-01--final-answer-%E7%9A%84%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%A7%BB%E5%88%B0%E7%AD%94%E6%A1%88%E5%BA%95%E9%83%A8%E6%8C%89-t3code-%E6%A0%B7%E5%BC%8F%E8%A1%A5-copy-%E4%B8%8E-thumbs" title="115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs"><span class="toc-label">115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs</span></a></li>
+<li class="toc-l2"><a href="#116-2027-01-01--tool%E5%90%8E%E5%8F%B0%E4%BB%BB%E5%8A%A1%E5%BC%B9%E7%AA%97%E5%86%85%E5%AE%B9%E8%A2%AB%E8%A3%81%E5%88%87%E5%BC%B9%E7%AA%97%E4%BD%93%E5%86%85%E6%94%AF%E6%8C%81%E6%BB%9A%E5%8A%A8%E9%A2%84%E8%A7%88%E5%85%A8%E9%83%A8" title="116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部"><span class="toc-label">116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25919,6 +25921,50 @@ LATEST ACTIVITY、Goal / Subagent / Background 卡片，以及 <code>ui/leaf.rs<
 <p><strong>Pointers：</strong>
 <code>crates/desktop/src/root.rs</code>（<code>gate_element</code> 的 inline 分支、
 <code>render_gate_banner</code>、<code>render_sticky</code>、<code>render_transcript</code> 的头部块）。</p>
+<h2 id="115-2027-01-01--final-answer-的操作栏移到答案底部按-t3code-样式补-copy-与-thumbs">115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs</h2>
+<p><strong>现象：</strong>Fork 只是标题行右侧一个 hover 才显形的文字按钮（图标还借用了 <code>Copy</code>，
+因为图标集里没有分支图标），答案底部没有任何操作；用户希望把 Fork 放到 Final Answer 底部，并排补上
+Copy 与反馈按钮，样式参照 t3code。</p>
+<p><strong>决策：</strong></p>
+<ul>
+<li><code>answer_actions</code> 成为答案底部的操作栏（<code>answer-actions-{id}</code>，
+<code>Role::Toolbar</code>）：依次是 Fork（26px 圆形发丝描边按钮，内为 <code>⑂</code> 分支字符）、
+Copy（26px 图标按钮，点击写剪贴板并把 <code>Copy</code> 换成 <code>Check</code>，1.6s 后复原）、
+ThumbsUp / ThumbsDown（26px 图标按钮，选中高亮主色，重复点击取消），随后一条 12px 发丝竖线与
+答案时间（有 <code>row.time</code> 时）。</li>
+<li>去掉答案行头的 hover 显隐逻辑：<code>TranscriptRowView</code> 不再跟踪 <code>hovered</code>，
+改为持有 <code>copied: bool</code> 与 <code>feedback: Option&lt;AnswerFeedback&gt;</code>（行内本地状态，
+host 尚无反馈通道），行内容更新时清空；删除 <code>offers_fork</code> 与两个测试辅助函数。</li>
+<li>新增 i18n key <code>Copied</code> / <code>Helpful</code> / <code>NotHelpful</code>。</li>
+</ul>
+<p><strong>验证：</strong><code>cargo test -p tact-desktop --lib</code>（368 passed；
+<code>a_final_answer_ends_with_fork_copy_and_feedback</code> 断言操作栏位于答案底部、四钮同一行、
+Copy 写入剪贴板并亮起确认态、两个 thumb 可切换与取消）。</p>
+<p><strong>Pointers：</strong><code>crates/desktop/src/root.rs</code>（<code>answer_actions</code>、
+<code>TranscriptRowView</code>、<code>RowViewState</code>、<code>COPY_CONFIRM_DURATION</code>）、
+<code>crates/desktop/src/i18n.rs</code>。</p>
+<h2 id="116-2027-01-01--tool后台任务弹窗内容被裁切弹窗体内支持滚动预览全部">116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部</h2>
+<p><strong>现象：</strong>bash / 后台任务弹窗里 OUTPUT 只显示到一半就被弹窗底边截断，结论条（Stop / Copy
+/ Open output）整个被挤出可视区。原因两层：弹窗主体列没有高度约束也不滚动，内容直接撑出
+<code>max_h</code> 后被根节点 <code>overflow_hidden</code> 裁掉；输出块自身的
+<code>max_h + overflow_y_scrollbar()</code> 又踩中 gpui-component <code>Scrollable</code> 的坑
+——它把元素的尺寸复制到外层 root，同时把同一上限留在内容上，内容被夹到与视口一样高，于是根本没有可滚
+动的余量。</p>
+<p><strong>决策：</strong>两个弹窗（<code>render_tool_reader_overlay</code> /
+<code>render_background_reader_overlay</code>）统一成：头部与底栏 <code>flex_none</code>，中间用一个
+<code>max_h((overlay_height(window, 660.) - 140px).max(120px))</code> 的外层包裹，内层
+<code>v_flex</code>（<code>tool-reader-body</code> / <code>background-reader-body</code>）挂
+<code>overflow_y_scrollbar()</code> 且自身不带尺寸上限；去掉输出块内部的 <code>max_h</code> 与内层滚动，
+整段 OUTPUT 完整排在弹窗体内一次滚动。顺带把同样「只 <code>max_h</code> 且列表无界」的
+<code>settings-list</code> 与 <code>extensions-list</code> 各自加上基于
+<code>overlay_height</code> 的 <code>max_h</code>，避免长列表溢出圆角边框；Footer 行补
+<code>debug_selector</code>（<code>tool-reader-footer</code> /
+<code>background-reader-footer</code>）。</p>
+<p><strong>验证：</strong><code>cargo test -p tact-desktop --lib</code>（新增
+<code>the_background_reader_modal_scrolls_its_whole_body</code>：内容高于视口、footer 在弹窗内、
+滚轮后输出上移 &gt;100px 且 footer 不动；368 passed）。</p>
+<p><strong>Pointers：</strong><code>crates/desktop/src/root.rs</code>（两个 reader 弹窗、
+<code>settings-list</code>、<code>extensions-list</code>）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

@@ -414,7 +414,9 @@ fn read_only_subagent_rows_hide_suggestions_retry_and_gate_actions(cx: &mut Test
                         gate_focus: None,
                         thinking_open: false,
                         plan_yields: false,
-                        hovered: false,
+                        copied: false,
+                        feedback: None,
+                        row_view: None,
                     },
                 )
             }))

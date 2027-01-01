@@ -43,6 +43,12 @@ pub enum TextKey {
     /// review action on a gate prompt.
     Verifying,
     CopyMessage,
+    /// Confirmation shown on an answer's Copy action after it fires.
+    Copied,
+    /// Thumbs-up label on a final answer.
+    Helpful,
+    /// Thumbs-down label on a final answer.
+    NotHelpful,
     Cancel,
     Confirm,
     Completed,
@@ -349,6 +355,9 @@ pub const ALL: &[TextKey] = &[
     TextKey::Review,
     TextKey::Verifying,
     TextKey::CopyMessage,
+    TextKey::Copied,
+    TextKey::Helpful,
+    TextKey::NotHelpful,
     TextKey::Cancel,
     TextKey::Confirm,
     TextKey::Completed,
@@ -695,6 +704,12 @@ pub fn text(locale: CatalogLocale, key: TextKey) -> &'static str {
         (CatalogLocale::Zh, TextKey::Verifying) => "验收中",
         (CatalogLocale::En, TextKey::CopyMessage) => "Copy message",
         (CatalogLocale::Zh, TextKey::CopyMessage) => "复制消息",
+        (CatalogLocale::En, TextKey::Copied) => "Copied",
+        (CatalogLocale::Zh, TextKey::Copied) => "已复制",
+        (CatalogLocale::En, TextKey::Helpful) => "Helpful",
+        (CatalogLocale::Zh, TextKey::Helpful) => "有帮助",
+        (CatalogLocale::En, TextKey::NotHelpful) => "Not helpful",
+        (CatalogLocale::Zh, TextKey::NotHelpful) => "没帮助",
         (CatalogLocale::En, TextKey::Cancel) => "Cancel",
         (CatalogLocale::Zh, TextKey::Cancel) => "取消",
         (CatalogLocale::En, TextKey::Confirm) => "Confirm",

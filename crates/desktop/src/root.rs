@@ -106,6 +106,9 @@ const MODEL_PICKER_VISIBLE_ROWS: usize = 8;
 /// Informational notifications disappear on their own; errors stay until the
 /// user dismisses them.
 const TOAST_HIDE_DELAY: Duration = Duration::from_secs(3);
+/// How long an answer's Copy action shows its check mark before settling back
+/// to the copy glyph.
+const COPY_CONFIRM_DURATION: Duration = Duration::from_millis(1600);
 #[cfg(not(test))]
 const SCROLL_COALESCE_INTERVAL: Duration = Duration::from_millis(24);
 #[cfg(test)]
@@ -256,11 +259,18 @@ pub(crate) struct TranscriptRowView {
     /// The first action of a pending gate tracks this handle, so Review can
     /// move focus onto the primary allow option without selecting it.
     gate_focus: gpui::FocusHandle,
-    /// The pointer is over this row, which reveals the actions a finished
-    /// answer offers (Fork). Kept on the row so the button reserves no space
-    /// until it is wanted: the transcript reads as prose until the reader
-    /// points at one answer.
-    hovered: bool,
+    /// Copy was pressed on this answer and the check mark is still showing.
+    copied: bool,
+    /// The reader's thumbs on this answer, if any. The host has no feedback
+    /// channel yet, so the mark lives on the row rather than being sent.
+    feedback: Option<AnswerFeedback>,
+}
+
+/// Which thumb the reader left on a final answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerFeedback {
+    Up,
+    Down,
 }
 
 /// One assistant row's selectable prose.
@@ -275,26 +285,9 @@ pub(crate) struct AssistantSelection {
     pub(crate) appearance: Appearance,
 }
 
-impl TranscriptRowView {
-    /// Whether this row shows the hover-revealed Fork action.
-    ///
-    /// A finished final answer is the only place a branch makes sense: forking
-    /// mid-answer would cut a half-written turn, and a commentary answer is
-    /// narration for work that has not settled yet. A row seeded from history
-    /// must also know its stored coordinate, which is what the store cuts on.
-    fn offers_fork(&self) -> bool {
-        let RowBody::Assistant(assistant) = &self.row.body else {
-            return false;
-        };
-        matches!(assistant.phase, Some(MessagePhase::FinalAnswer))
-            && matches!(assistant.status, RowStatus::Success)
-            && self.row.message_ordinal.is_some()
-    }
-}
-
 impl Render for TranscriptRowView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let element = transcript_row_element(
+        transcript_row_element(
             &self.row,
             &self.snapshot,
             self.root.clone(),
@@ -304,33 +297,11 @@ impl Render for TranscriptRowView {
                 gate_focus: Some(&self.gate_focus),
                 thinking_open: self.thinking_open,
                 plan_yields: self.plan_yields,
-                hovered: self.hovered,
+                copied: self.copied,
+                feedback: self.feedback,
+                row_view: Some(cx.entity().downgrade()),
             },
-        );
-        // Hover is tracked by the row itself rather than by the shell: the row
-        // is the entity that repaints, and asking the shell would re-render the
-        // whole transcript every time the pointer crossed a line.
-        //
-        // Only an answer that can offer Fork tracks hover at all: a row with
-        // nothing to reveal would notify on every pointer move for no pixel.
-        if self.offers_fork() {
-            let entity = cx.entity();
-            let hover_id = SharedString::from(format!("row-hover-{:?}", self.row.id));
-            return div()
-                .id(hover_id)
-                .on_hover(move |over, _window, cx| {
-                    let over = *over;
-                    entity.update(cx, |this, cx| {
-                        if this.hovered != over {
-                            this.hovered = over;
-                            cx.notify();
-                        }
-                    });
-                })
-                .child(element)
-                .into_any_element();
-        }
-        element
+        )
     }
 }
 
@@ -6292,6 +6263,12 @@ impl DesktopRoot {
                         view.assistant_selection = selection;
                         view.thinking_open = thinking_open;
                         view.plan_yields = plan_yields;
+                        // The answer was rewritten under the reader: the old
+                        // copy check and thumb no longer describe it.
+                        if needs_update {
+                            view.copied = false;
+                            view.feedback = None;
+                        }
                         if needs_update || context_changed {
                             cx.notify();
                         }
@@ -6308,7 +6285,8 @@ impl DesktopRoot {
                     thinking_open,
                     plan_yields,
                     gate_focus: cx.focus_handle(),
-                    hovered: false,
+                    copied: false,
+                    feedback: None,
                 });
                 self.transcript_cache
                     .insert_row(session_id, row.id, view.clone());
@@ -6318,30 +6296,6 @@ impl DesktopRoot {
         }
         self.transcript_cache.clear_dirty();
         views
-    }
-
-    /// Whether the row at `row_id` currently shows its hover-revealed actions.
-    ///
-    /// Test-only: the shell has no reason to ask, but a test cannot see an
-    /// element's opacity through the frame, and asserting on the state the
-    /// opacity is derived from is what actually proves the reveal.
-    #[cfg(test)]
-    fn hover_reveals_row(&self, row_id: u64, cx: &mut Context<Self>) -> Option<bool> {
-        self.transcript_cache
-            .rows_ref()
-            .values()
-            .find(|view| view.read(cx).row.id.value() == row_id)
-            .map(|view| view.read(cx).hovered)
-    }
-
-    /// Whether the row at `row_id` offers the Fork action at all.
-    #[cfg(test)]
-    fn row_offers_fork(&self, row_id: u64, cx: &mut Context<Self>) -> Option<bool> {
-        self.transcript_cache
-            .rows_ref()
-            .values()
-            .find(|view| view.read(cx).row.id.value() == row_id)
-            .map(|view| view.read(cx).offers_fork())
     }
 
     fn render_inspector(
@@ -10385,17 +10339,14 @@ impl DesktopRoot {
                 .debug_selector(|| "tool-reader-ansi".into())
                 .w_full()
                 .min_w(px(0.))
-                .max_h(px(300.))
-                .overflow_y_scrollbar()
                 .child(ansi::element("reader-ansi", &ansi::parse(&output), dark))
                 .into_any_element()
         } else {
             div()
                 .id("tool-output-scroll")
+                .debug_selector(|| "tool-output-scroll".into())
                 .w_full()
                 .min_w(px(0.))
-                .max_h(px(300.))
-                .overflow_y_scrollbar()
                 .px(px(12.))
                 .py(px(12.))
                 .font_family(theme::MONO_FONT_FAMILY)
@@ -10409,6 +10360,12 @@ impl DesktopRoot {
             tact_catalog::CatalogLocale::En => format!("output · {line_count} lines"),
             tact_catalog::CatalogLocale::Zh => format!("输出 · {line_count} 行"),
         };
+        // The modal is capped, the header and footer keep their height, so
+        // the body gets what is left and scrolls inside it. A cap on the
+        // column itself (rather than a flex fill) because the root only has a
+        // max height: without a bound here the column grows to its content and
+        // the modal clips it mid-line.
+        let body_max = (overlay_height(window, 660.) - px(140.)).max(px(120.));
 
         v_flex()
             .id("reader-overlay")
@@ -10507,130 +10464,159 @@ impl DesktopRoot {
                     ),
             )
             .child(
-                v_flex()
+                // The body is the scroll: header and footer stay put while a
+                // long command, a full output tail or the result strip runs
+                // past the modal's height. Without this the column could not
+                // shrink, pushed the footer out and the modal clipped the
+                // output mid-line.
+                div()
                     .w_full()
                     .min_w(px(0.))
-                    .gap(px(14.))
-                    .px(px(20.))
-                    .pb(px(4.))
+                    // The cap sits on this wrapper, not on the scroll content:
+                    // `overflow_y_scrollbar` copies the element's size onto its
+                    // root and keeps the same cap on the content, which would
+                    // clamp the content to the viewport and leave nothing to
+                    // scroll.
+                    .max_h(body_max)
                     .child(
                         v_flex()
+                            .id("tool-reader-body")
+                            .debug_selector(|| "tool-reader-body".into())
                             .w_full()
                             .min_w(px(0.))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .mb(px(6.))
-                                    .child(kicker(match language {
-                                        tact_catalog::CatalogLocale::En => "COMMAND",
-                                        tact_catalog::CatalogLocale::Zh => "命令",
-                                    }))
-                                    .child(
-                                        div()
-                                            .id("tool-copy-command")
-                                            .role(Role::Button)
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(|style| style.bg(cx.theme().accent))
-                                            .aria_label(match language {
-                                                tact_catalog::CatalogLocale::En => "Copy command",
-                                                tact_catalog::CatalogLocale::Zh => "复制命令",
-                                            })
-                                            .cursor_pointer()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .hover(|style| style.text_color(cx.theme().foreground))
-                                            .child(match language {
-                                                tact_catalog::CatalogLocale::En => "Copy",
-                                                tact_catalog::CatalogLocale::Zh => "复制",
-                                            })
-                                            .on_click(copy_header_click),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(palette.code_bg)
-                                    .px(px(12.))
-                                    .py(px(11.))
-                                    .font_family(theme::MONO_FONT_FAMILY)
-                                    .text_size(px(11.5))
-                                    .line_height(px(18.))
-                                    .text_color(cx.theme().foreground)
-                                    .child(command.clone()),
-                            ),
-                    )
-                    .when_some(dot_strip, |body, dots| {
-                        body.child(
-                            v_flex()
-                                .w_full()
-                                .min_w(px(0.))
-                                .gap(px(6.))
-                                .child(kicker(match language {
-                                    tact_catalog::CatalogLocale::En => "RESULT",
-                                    tact_catalog::CatalogLocale::Zh => "结果",
-                                }))
-                                .child(dots),
-                        )
-                    })
-                    .when(truncated, |body| {
-                        body.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().warning)
-                                .child(self.text(TextKey::ToolOutputTruncated)),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w(px(0.))
-                            .child(kicker(match language {
-                                tact_catalog::CatalogLocale::En => "OUTPUT",
-                                tact_catalog::CatalogLocale::Zh => "输出",
-                            }))
+                            .overflow_y_scrollbar()
+                            .gap(px(14.))
+                            .px(px(20.))
+                            .pb(px(16.))
                             .child(
                                 v_flex()
                                     .w_full()
                                     .min_w(px(0.))
-                                    .mt(px(6.))
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(palette.code_bg)
-                                    .overflow_hidden()
                                     .child(
                                         h_flex()
                                             .w_full()
                                             .items_center()
                                             .justify_between()
-                                            .px(px(12.))
-                                            .py(px(8.))
-                                            .border_b_1()
-                                            .border_color(cx.theme().border)
+                                            .mb(px(6.))
+                                            .child(kicker(match language {
+                                                tact_catalog::CatalogLocale::En => "COMMAND",
+                                                tact_catalog::CatalogLocale::Zh => "命令",
+                                            }))
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(6.))
+                                                div()
+                                                    .id("tool-copy-command")
+                                                    .role(Role::Button)
+                                                    .focusable()
+                                                    .tab_stop(true)
+                                                    .focus_visible(|style| {
+                                                        style.bg(cx.theme().accent)
+                                                    })
+                                                    .aria_label(match language {
+                                                        tact_catalog::CatalogLocale::En => {
+                                                            "Copy command"
+                                                        }
+                                                        tact_catalog::CatalogLocale::Zh => {
+                                                            "复制命令"
+                                                        }
+                                                    })
+                                                    .cursor_pointer()
                                                     .text_size(px(11.))
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(div().size(px(6.)).rounded_full().bg(
-                                                        if has_output {
-                                                            cx.theme().primary
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        },
-                                                    ))
-                                                    .child(output_summary),
-                                            )
-                                            .when(has_output, |bar| {
-                                                bar.child(
+                                                    .hover(|style| {
+                                                        style.text_color(cx.theme().foreground)
+                                                    })
+                                                    .child(match language {
+                                                        tact_catalog::CatalogLocale::En => "Copy",
+                                                        tact_catalog::CatalogLocale::Zh => "复制",
+                                                    })
+                                                    .on_click(copy_header_click),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .rounded(px(12.))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(palette.code_bg)
+                                            .px(px(12.))
+                                            .py(px(11.))
+                                            .font_family(theme::MONO_FONT_FAMILY)
+                                            .text_size(px(11.5))
+                                            .line_height(px(18.))
+                                            .text_color(cx.theme().foreground)
+                                            .child(command.clone()),
+                                    ),
+                            )
+                            .when_some(dot_strip, |body, dots| {
+                                body.child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .gap(px(6.))
+                                        .child(kicker(match language {
+                                            tact_catalog::CatalogLocale::En => "RESULT",
+                                            tact_catalog::CatalogLocale::Zh => "结果",
+                                        }))
+                                        .child(dots),
+                                )
+                            })
+                            .when(truncated, |body| {
+                                body.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().warning)
+                                        .child(self.text(TextKey::ToolOutputTruncated)),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .child(kicker(match language {
+                                        tact_catalog::CatalogLocale::En => "OUTPUT",
+                                        tact_catalog::CatalogLocale::Zh => "输出",
+                                    }))
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .mt(px(6.))
+                                            .rounded(px(12.))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(palette.code_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px(px(12.))
+                                                    .py(px(8.))
+                                                    .border_b_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .text_size(px(11.))
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(if has_output {
+                                                                        cx.theme().primary
+                                                                    } else {
+                                                                        cx.theme().muted_foreground
+                                                                    }),
+                                                            )
+                                                            .child(output_summary),
+                                                    )
+                                                    .when(has_output, |bar| {
+                                                        bar.child(
                                                     div()
                                                         .id("tool-copy-output")
                                                         .role(Role::Button)
@@ -10655,14 +10641,17 @@ impl DesktopRoot {
                                                         })
                                                         .on_click(copy_output_header_click),
                                                 )
-                                            }),
-                                    )
-                                    .child(output_panel),
+                                                    }),
+                                            )
+                                            .child(output_panel),
+                                    ),
                             ),
                     ),
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "tool-reader-footer".into())
+                    .flex_none()
                     .w_full()
                     .items_center()
                     .justify_end()
@@ -10898,17 +10887,14 @@ impl DesktopRoot {
                 .debug_selector(|| "reader-background-ansi".into())
                 .w_full()
                 .min_w(px(0.))
-                .max_h(px(190.))
-                .overflow_y_scrollbar()
                 .child(ansi::element("reader-ansi", &ansi::parse(&output), dark))
                 .into_any_element()
         } else {
             div()
                 .id("background-output-scroll")
+                .debug_selector(|| "background-output-scroll".into())
                 .w_full()
                 .min_w(px(0.))
-                .max_h(px(190.))
-                .overflow_y_scrollbar()
                 .px(px(12.))
                 .py(px(12.))
                 .font_family(theme::MONO_FONT_FAMILY)
@@ -10929,6 +10915,9 @@ impl DesktopRoot {
                 tact_catalog::CatalogLocale::Zh => format!("输出尾部 · {line_count} 行"),
             }
         };
+        // Same rule as the tool reader: the body takes the height left under
+        // the modal's cap and scrolls there.
+        let body_max = (overlay_height(window, 660.) - px(140.)).max(px(120.));
 
         v_flex()
             .id("reader-overlay")
@@ -11027,142 +11016,171 @@ impl DesktopRoot {
                     ),
             )
             .child(
-                v_flex()
+                // Same scroll rule as the tool reader: the body scrolls inside
+                // the modal so the full output tail is reachable and the
+                // footer never gets pushed past the rounded frame.
+                div()
                     .w_full()
                     .min_w(px(0.))
-                    .gap(px(14.))
-                    .px(px(20.))
-                    .pb(px(4.))
+                    // The cap sits on this wrapper, not on the scroll content:
+                    // `overflow_y_scrollbar` copies the element's size onto its
+                    // root and keeps the same cap on the content, which would
+                    // clamp the content to the viewport and leave nothing to
+                    // scroll.
+                    .max_h(body_max)
                     .child(
                         v_flex()
+                            .id("background-reader-body")
+                            .debug_selector(|| "background-reader-body".into())
                             .w_full()
                             .min_w(px(0.))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .mb(px(6.))
-                                    .child(kicker(command_label))
-                                    .child(
-                                        div()
-                                            .id("background-copy-command")
-                                            .role(Role::Button)
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(|style| style.bg(cx.theme().accent))
-                                            .aria_label(match language {
-                                                tact_catalog::CatalogLocale::En => "Copy command",
-                                                tact_catalog::CatalogLocale::Zh => "复制命令",
-                                            })
-                                            .cursor_pointer()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .hover(|style| style.text_color(cx.theme().foreground))
-                                            .child(match language {
-                                                tact_catalog::CatalogLocale::En => "Copy",
-                                                tact_catalog::CatalogLocale::Zh => "复制",
-                                            })
-                                            .on_click(copy_header_click),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(palette.code_bg)
-                                    .px(px(12.))
-                                    .py(px(11.))
-                                    .font_family(theme::MONO_FONT_FAMILY)
-                                    .text_size(px(11.5))
-                                    .line_height(px(18.))
-                                    .text_color(cx.theme().foreground)
-                                    .child(command.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .grid()
-                            .grid_cols(2)
-                            .gap(px(8.))
-                            .child(field(started_label, started, false, cx))
-                            .child(field(finished_label, finished, false, cx))
-                            .child(
-                                v_flex()
-                                    .col_span(2)
-                                    .min_w(px(0.))
-                                    .gap(px(3.))
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(palette.tile)
-                                    .px(px(12.))
-                                    .py(px(9.))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(output_path_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .font_family(theme::MONO_FONT_FAMILY)
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().foreground)
-                                            .child(
-                                                output_path.clone().unwrap_or_else(|| "—".into()),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w(px(0.))
-                            .child(kicker(output_label))
+                            .overflow_y_scrollbar()
+                            .gap(px(14.))
+                            .px(px(20.))
+                            .pb(px(16.))
                             .child(
                                 v_flex()
                                     .w_full()
                                     .min_w(px(0.))
-                                    .mt(px(6.))
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(palette.code_bg)
-                                    .overflow_hidden()
                                     .child(
                                         h_flex()
                                             .w_full()
                                             .items_center()
                                             .justify_between()
-                                            .px(px(12.))
-                                            .py(px(8.))
-                                            .border_b_1()
+                                            .mb(px(6.))
+                                            .child(kicker(command_label))
+                                            .child(
+                                                div()
+                                                    .id("background-copy-command")
+                                                    .role(Role::Button)
+                                                    .focusable()
+                                                    .tab_stop(true)
+                                                    .focus_visible(|style| {
+                                                        style.bg(cx.theme().accent)
+                                                    })
+                                                    .aria_label(match language {
+                                                        tact_catalog::CatalogLocale::En => {
+                                                            "Copy command"
+                                                        }
+                                                        tact_catalog::CatalogLocale::Zh => {
+                                                            "复制命令"
+                                                        }
+                                                    })
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .hover(|style| {
+                                                        style.text_color(cx.theme().foreground)
+                                                    })
+                                                    .child(match language {
+                                                        tact_catalog::CatalogLocale::En => "Copy",
+                                                        tact_catalog::CatalogLocale::Zh => "复制",
+                                                    })
+                                                    .on_click(copy_header_click),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .rounded(px(12.))
+                                            .border_1()
                                             .border_color(cx.theme().border)
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
+                                            .bg(palette.code_bg)
+                                            .px(px(12.))
+                                            .py(px(11.))
+                                            .font_family(theme::MONO_FONT_FAMILY)
+                                            .text_size(px(11.5))
+                                            .line_height(px(18.))
+                                            .text_color(cx.theme().foreground)
+                                            .child(command.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .grid()
+                                    .grid_cols(2)
+                                    .gap(px(8.))
+                                    .child(field(started_label, started, false, cx))
+                                    .child(field(finished_label, finished, false, cx))
+                                    .child(
+                                        v_flex()
+                                            .col_span(2)
+                                            .min_w(px(0.))
+                                            .gap(px(3.))
+                                            .rounded(px(12.))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(palette.tile)
+                                            .px(px(12.))
+                                            .py(px(9.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(output_path_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .font_family(theme::MONO_FONT_FAMILY)
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(
+                                                        output_path
+                                                            .clone()
+                                                            .unwrap_or_else(|| "—".into()),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .child(kicker(output_label))
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .mt(px(6.))
+                                            .rounded(px(12.))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(palette.code_bg)
+                                            .overflow_hidden()
                                             .child(
                                                 h_flex()
+                                                    .w_full()
                                                     .items_center()
-                                                    .gap(px(6.))
-                                                    .child(div().size(px(6.)).rounded_full().bg(
-                                                        if running {
-                                                            cx.theme().primary
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        },
-                                                    ))
-                                                    .child(output_summary),
-                                            )
-                                            .when_some(open_log_header, |bar, handler| {
-                                                bar.child(
+                                                    .justify_between()
+                                                    .px(px(12.))
+                                                    .py(px(8.))
+                                                    .border_b_1()
+                                                    .border_color(cx.theme().border)
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(if running {
+                                                                        cx.theme().primary
+                                                                    } else {
+                                                                        cx.theme().muted_foreground
+                                                                    }),
+                                                            )
+                                                            .child(output_summary),
+                                                    )
+                                                    .when_some(open_log_header, |bar, handler| {
+                                                        bar.child(
                                                     div()
                                                         .id("background-open-log")
                                                         .role(Role::Button)
@@ -11187,14 +11205,17 @@ impl DesktopRoot {
                                                         })
                                                         .on_click(handler),
                                                 )
-                                            }),
-                                    )
-                                    .child(output_panel),
+                                                    }),
+                                            )
+                                            .child(output_panel),
+                                    ),
                             ),
                     ),
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "background-reader-footer".into())
+                    .flex_none()
                     .w_full()
                     .items_center()
                     .justify_end()
@@ -11740,7 +11761,9 @@ impl DesktopRoot {
                                 gate_focus: None,
                                 thinking_open: false,
                                 plan_yields: yielded_plans.contains(&row.id),
-                                hovered: false,
+                                copied: false,
+                                feedback: None,
+                                row_view: None,
                             },
                         )
                     })
@@ -12011,6 +12034,10 @@ impl DesktopRoot {
                     .id("settings-list")
                     .debug_selector(|| "settings-list".into())
                     .gap_1()
+                    // Bound the list itself: a plain scroll column does not
+                    // shrink inside a capped dialog, so without this the rows
+                    // past the first screenful painted outside the frame.
+                    .max_h((overlay_height(window, 620.) - px(150.)).max(px(160.)))
                     .overflow_y_scroll()
                     .children(setting_rows),
             )
@@ -13144,6 +13171,10 @@ impl DesktopRoot {
                 v_flex()
                     .id("extensions-list")
                     .gap_1()
+                    // The dialog is only capped (`max_h`), so the list needs
+                    // its own bound or the rows spill past the frame instead
+                    // of scrolling.
+                    .max_h((overlay_height(window, 560.) - px(230.)).max(px(180.)))
                     .overflow_y_scroll()
                     .children(rows)
                     .into_any_element()
@@ -15392,6 +15423,217 @@ fn message_queue_labels(locale: tact_catalog::CatalogLocale) -> MessageQueueLabe
     }
 }
 
+/// The action bar under a finished final answer: Fork, Copy and the two
+/// thumbs, side by side at the bottom of the answer, then the answer's clock.
+///
+/// Modelled on the t3code footer: one quiet row of icon buttons — Fork as a
+/// round branch mark, then Copy and the thumbs — followed by a hairline and
+/// the time the answer landed. Fork lives here rather than on the header line
+/// because branching is something the reader does after reading the answer.
+#[allow(clippy::too_many_arguments)]
+fn answer_actions(
+    row_ordinal: u64,
+    message_ordinal: Option<i64>,
+    time: Option<Arc<str>>,
+    session_id: SessionId,
+    markdown: String,
+    snapshot: &DesktopSnapshot,
+    weak: WeakEntity<DesktopRoot>,
+    copied: bool,
+    feedback: Option<AnswerFeedback>,
+    row_view: Option<WeakEntity<TranscriptRowView>>,
+) -> AnyElement {
+    let language = snapshot.language;
+    let muted = snapshot_row_muted(snapshot);
+    let accent = snapshot_accent(snapshot);
+    let hairline = snapshot_row_border(snapshot);
+    let hover_bg = snapshot_row_border(snapshot);
+    let focus_bg = gpui::rgba(0x007aff22);
+
+    // Fork: a round branch button. Only a row that knows its stored message
+    // can be cut there; the icon set has no branch glyph, so the mark is the
+    // branch character the rest of the shell uses.
+    let fork = message_ordinal.map(|upto| {
+        let click_weak = weak.clone();
+        let fork_session = session_id.clone();
+        gpui_base::Button::new(("fork-from-answer", row_ordinal as usize))
+            .debug_selector(move || format!("fork-from-answer-{row_ordinal}"))
+            .role(Role::Button)
+            .aria_label(i18n::text(language, TextKey::ForkFromHere))
+            .cursor_pointer()
+            .size(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(hairline)
+            .bg(snapshot_row_surface(snapshot))
+            .hover(move |style| style.bg(hover_bg))
+            .focus(move |style| style.bg(focus_bg))
+            .child(div().text_size(px(12.)).text_color(muted).child("⑂"))
+            .on_click(move |_, _, cx| {
+                let _ = click_weak.update(cx, |this, cx| {
+                    // Fork at this answer: the branch keeps the turn up to and
+                    // including it, and drops what followed.
+                    this.dispatch(DesktopIntent::ForkSessionAt {
+                        session_id: fork_session.clone(),
+                        upto_message: upto,
+                    });
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    });
+
+    let copy_text = markdown;
+    let copy_view = row_view.clone();
+    let copy = gpui_base::Button::new(("copy-answer", row_ordinal as usize))
+        .debug_selector(move || format!("copy-answer-{row_ordinal}"))
+        .role(Role::Button)
+        .aria_label(i18n::text(
+            language,
+            if copied {
+                TextKey::Copied
+            } else {
+                TextKey::CopyMessage
+            },
+        ))
+        .cursor_pointer()
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .hover(move |style| style.bg(hover_bg))
+        .focus(move |style| style.bg(focus_bg))
+        .child(
+            Icon::new(if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .size(px(13.))
+            .text_color(if copied { accent } else { muted }),
+        )
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
+            let Some(view) = copy_view.as_ref().and_then(|weak| weak.upgrade()) else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                view.copied = true;
+                cx.notify();
+            });
+            let weak = copy_view.clone();
+            // The check mark confirms the copy, then settles back to the copy
+            // glyph so the bar reads the same the next time it is needed.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(COPY_CONFIRM_DURATION).await;
+                if let Some(weak) = weak {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.copied {
+                            view.copied = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        });
+
+    let thumb = |kind: AnswerFeedback, on: bool| {
+        let icon = match kind {
+            AnswerFeedback::Up => IconName::ThumbsUp,
+            AnswerFeedback::Down => IconName::ThumbsDown,
+        };
+        let label = match kind {
+            AnswerFeedback::Up => TextKey::Helpful,
+            AnswerFeedback::Down => TextKey::NotHelpful,
+        };
+        let selector = match kind {
+            AnswerFeedback::Up => format!("feedback-up-{row_ordinal}"),
+            AnswerFeedback::Down => format!("feedback-down-{row_ordinal}"),
+        };
+        let debug_selector = selector.clone();
+        let view_weak = row_view.clone();
+        gpui_base::Button::new((SharedString::from(selector.clone()), row_ordinal as usize))
+            .debug_selector(move || debug_selector.clone())
+            .role(Role::Button)
+            .aria_label(i18n::text(language, label))
+            .selected(on)
+            .cursor_pointer()
+            .size(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .hover(move |style| style.bg(hover_bg))
+            .focus(move |style| style.bg(focus_bg))
+            .child(
+                Icon::new(icon)
+                    .size(px(13.))
+                    .text_color(if on { accent } else { muted }),
+            )
+            .on_click(move |_, _, cx| {
+                let Some(view) = view_weak.as_ref().and_then(|weak| weak.upgrade()) else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    // Clicking the active thumb again clears the mark.
+                    view.feedback = if view.feedback == Some(kind) {
+                        None
+                    } else {
+                        Some(kind)
+                    };
+                    cx.notify();
+                });
+            })
+    };
+
+    h_flex()
+        .id(SharedString::from(format!("answer-actions-{row_ordinal}")))
+        .debug_selector(move || format!("answer-actions-{row_ordinal}"))
+        .role(Role::Toolbar)
+        .aria_label(i18n::text(language, TextKey::AssistantResponse))
+        .w_full()
+        .min_w(px(0.))
+        .items_center()
+        .gap(px(6.))
+        .pt(px(4.))
+        .children(fork)
+        .child(copy)
+        .child(thumb(
+            AnswerFeedback::Up,
+            feedback == Some(AnswerFeedback::Up),
+        ))
+        .child(thumb(
+            AnswerFeedback::Down,
+            feedback == Some(AnswerFeedback::Down),
+        ))
+        .when(time.is_some(), |bar| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .h(px(12.))
+                    .w(px(1.))
+                    .ml(px(2.))
+                    .bg(hairline),
+            )
+        })
+        .when_some(time, |bar, time| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .font_family(theme::MONO_FONT_FAMILY)
+                    .text_size(px(10.))
+                    .text_color(muted)
+                    .child(time.to_string()),
+            )
+        })
+        .into_any_element()
+}
+
 fn thinking_labels(locale: tact_catalog::CatalogLocale) -> ThinkingLabels {
     match locale {
         tact_catalog::CatalogLocale::En => ThinkingLabels::default(),
@@ -15434,7 +15676,7 @@ fn tool_call_labels(locale: tact_catalog::CatalogLocale) -> ToolCallLabels {
 ///
 /// Grouped so the element builder keeps one argument per independent decision
 /// instead of growing a boolean tail (`read_only`, focus, expansion, yield).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RowViewState<'a> {
     read_only: bool,
     /// Focus handle for the first action of this row's pending gate.
@@ -15443,8 +15685,12 @@ struct RowViewState<'a> {
     thinking_open: bool,
     /// This row is a plan card that yields to the run's tool group.
     plan_yields: bool,
-    /// The pointer is over the row, so its hover-revealed actions show.
-    hovered: bool,
+    /// Copy was pressed on this row's answer and the check mark is showing.
+    copied: bool,
+    /// The reader's thumbs on this row's answer, if any.
+    feedback: Option<AnswerFeedback>,
+    /// The row view itself, so its answer actions can flip the marks above.
+    row_view: Option<WeakEntity<TranscriptRowView>>,
 }
 
 fn transcript_row_element(
@@ -15459,7 +15705,9 @@ fn transcript_row_element(
         gate_focus,
         thinking_open,
         plan_yields,
-        hovered,
+        copied,
+        feedback,
+        row_view,
     } = state;
     let session_id = snapshot
         .session
@@ -15616,8 +15864,8 @@ fn transcript_row_element(
                 (_, Some(selection)) => selection.into_any_element(),
             };
             let is_final_answer = matches!(assistant.phase, Some(MessagePhase::FinalAnswer));
-            let fork_label = i18n::text(snapshot.language, TextKey::Fork);
-            let fork_hint = i18n::text(snapshot.language, TextKey::ForkFromHere);
+            let message_ordinal = row.message_ordinal;
+            let answer_time = row.time.clone();
             h_flex()
                 .id(SharedString::from(format!("row-assistant-{id}")))
                 .debug_selector(move || format!("transcript-row-assistant-{id}"))
@@ -15676,72 +15924,6 @@ fn transcript_row_element(
                                             "· {}",
                                             i18n::text(snapshot.language, TextKey::Assistant)
                                         )),
-                                )
-                                // The answer's own actions. Hidden until the
-                                // pointer is over the row, and `flex_none` so
-                                // revealing them does not reflow the prose
-                                // beside them: the label line keeps its height
-                                // and the answer does not jump.
-                                .when(
-                                    !read_only
-                                        && is_final_answer
-                                        && matches!(assistant.status, RowStatus::Success),
-                                    |line| {
-                                        line.child(div().flex_1()).child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "fork-from-answer-{id}"
-                                                )))
-                                                .debug_selector(move || {
-                                                    format!("fork-from-answer-{id}")
-                                                })
-                                                .flex_none()
-                                                .role(Role::Button)
-                                                .focusable()
-                                                .tab_stop(true)
-                                                .aria_label(fork_hint)
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .rounded(px(5.))
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .text_size(px(10.))
-                                                .text_color(snapshot_row_muted(snapshot))
-                                                .hover(|style| {
-                                                    style.bg(snapshot_row_surface(snapshot))
-                                                })
-                                                .opacity(if hovered { 1.0 } else { 0.0 })
-                                                // `Copy` stands in for a
-                                                // branch mark: the icon set has
-                                                // no fork glyph.
-                                                .child(Icon::new(IconName::Copy).size(px(11.)))
-                                                .child(fork_label)
-                                                .when_some(row.message_ordinal, |button, upto| {
-                                                    let click_weak = weak.clone();
-                                                    let fork_session = session_id.clone();
-                                                    button.on_click(move |_, _, cx| {
-                                                        let _ =
-                                                            click_weak.update(cx, |this, cx| {
-                                                                // Fork at this answer:
-                                                                // the branch keeps
-                                                                // the turn up to and
-                                                                // including it, and
-                                                                // drops what followed.
-                                                                this.dispatch(
-                                                                    DesktopIntent::ForkSessionAt {
-                                                                        session_id: fork_session
-                                                                            .clone(),
-                                                                        upto_message: upto,
-                                                                    },
-                                                                );
-                                                                cx.notify();
-                                                            });
-                                                    })
-                                                }),
-                                        )
-                                    },
                                 ),
                         )
                         .child(body)
@@ -15756,6 +15938,28 @@ fn transcript_row_element(
                             }
                             row
                         })
+                        // The answer's own actions sit at the bottom of the
+                        // answer: Fork to branch from here, then Copy and the
+                        // two thumbs side by side.
+                        .when(
+                            !read_only
+                                && is_final_answer
+                                && matches!(assistant.status, RowStatus::Success),
+                            |row| {
+                                row.child(answer_actions(
+                                    id,
+                                    message_ordinal,
+                                    answer_time.clone(),
+                                    session_id.clone(),
+                                    assistant.markdown.to_string(),
+                                    snapshot,
+                                    weak.clone(),
+                                    copied,
+                                    feedback,
+                                    row_view.clone(),
+                                ))
+                            },
+                        )
                         .when(!read_only && !assistant.suggestions.is_empty(), |row| {
                             let suggestions = assistant.suggestions.clone();
                             let weak = weak.clone();
