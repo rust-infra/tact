@@ -1224,15 +1224,19 @@ impl Render for PromptBar {
                 )
             })
             .child(
+                // No fixed height: the textarea is `auto_grow(1, 5)`, so the
+                // row follows its rows. A pinned 28px row let a multi-line
+                // draft (a quoted selection, a pasted paragraph) paint past
+                // the composer frame and over the footer. One row still
+                // measures 28px.
                 div()
                     .id("prompt-bar-editor")
                     .debug_selector(|| "prompt-bar-editor".into())
                     .w_full()
                     .min_w_0()
-                    .h(px(28.))
+                    .min_h(px(28.))
                     .child(
                         Textarea::new(&self.editor)
-                            .h(px(28.))
                             .appearance(false)
                             .bordered(false)
                             .aria_label(self.labels.composer.clone()),

@@ -754,3 +754,71 @@ fn mention_suggestions_scroll_past_their_cap(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(data_dir);
     let _ = std::fs::remove_dir_all(project);
 }
+
+/// A multi-line draft — a quoted selection from Ask/Explain/Rewrite, a pasted
+/// paragraph — grows the editor through its auto-grow rows and takes the
+/// composer frame with it, instead of painting past the frame and over the
+/// footer. Past the row cap the editor scrolls inside the frame.
+#[gpui::test]
+fn a_multi_line_draft_stays_inside_the_composer_frame(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.simulate_resize(size(px(1280.), px(840.)));
+    window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let single_editor = window
+        .debug_bounds("prompt-bar-editor")
+        .expect("prompt editor");
+    let single_frame = window
+        .debug_bounds("composer-frame")
+        .expect("composer frame");
+
+    let long = "Ask: Advertising/soliciting: any domestic channel promoting a way to buy BTC is itself illegal, which is why you'll mostly encounter grey Telegram/O(K)OTC-style operators — a high-fraud, high-risk category.\n\
+                Legal retail way to obtain BTC exposure: none in mainland China.\n\
+                If you already hold BTC: self-custody is not itself a listed criminal offence.\n\
+                What is actually available\n\
+                line five\nline six\nline seven\nline eight";
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            this.prompt.update(cx, |prompt, cx| {
+                prompt.set_draft(long, window, cx);
+                prompt.focus(window, cx);
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let editor = window
+        .debug_bounds("prompt-bar-editor")
+        .expect("prompt editor");
+    let frame = window
+        .debug_bounds("composer-frame")
+        .expect("composer frame");
+    let send = window
+        .debug_bounds("prompt-bar-send-control")
+        .expect("send control");
+
+    assert!(
+        editor.size.height > single_editor.size.height,
+        "the editor grows with its rows: single={single_editor:?}, multi={editor:?}"
+    );
+    assert!(
+        frame.size.height > single_frame.size.height,
+        "the composer frame grows with the editor: single={single_frame:?}, multi={frame:?}"
+    );
+    assert!(
+        editor.origin.y + editor.size.height <= frame.origin.y + frame.size.height,
+        "the editor stays inside the composer frame: editor={editor:?}, frame={frame:?}"
+    );
+    assert!(
+        send.origin.y >= editor.origin.y + editor.size.height,
+        "the footer sits below the grown editor: editor={editor:?}, send={send:?}"
+    );
+    assert!(
+        editor.size.height <= px(5. * 30.),
+        "auto-grow caps at five rows so a long draft scrolls: editor={editor:?}"
+    );
+
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
