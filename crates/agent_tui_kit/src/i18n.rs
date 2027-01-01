@@ -366,6 +366,7 @@ pub struct Messages {
     pub cmd_hooks: &'static str,
     pub cmd_hook_output: &'static str,
     pub cmd_fold_commentary: &'static str,
+    pub cmd_prompt_queue: &'static str,
     pub cmd_tasks_dag: &'static str,
     pub cmd_trajectory: &'static str,
     pub cmd_stats: &'static str,
@@ -474,6 +475,12 @@ pub struct Messages {
     pub fold_commentary_session_only: &'static str,
     pub fold_commentary_persist_failed_tmpl: &'static str,
     pub hook_output_persist_failed_tmpl: &'static str,
+    /// `/prompt-queue` report — same two halves `/hook-output` carries.
+    pub prompt_queue_follow_tmpl: &'static str,
+    pub prompt_queue_steer_tmpl: &'static str,
+    pub prompt_queue_persisted: &'static str,
+    pub prompt_queue_session_only: &'static str,
+    pub prompt_queue_persist_failed_tmpl: &'static str,
     /// `/skill disable <name>` / `/skill enable <name>` report — the same two
     /// halves `/hook-output` carries: what the catalog now excludes, and
     /// whether it outlives the session. The name fills the first `{}`, the
@@ -712,7 +719,7 @@ impl Messages {
             help_colon: "    /           Command palette (commands & skills)",
             help_insert_header: "  ✏️  Insert Mode (i or Enter from Normal)",
             help_type_task: "    Type task or /skill, Enter to submit, @ to attach file",
-            help_queued_submit: "    Enter while running  Queue; auto-submit after task ([Cancel] to drop)",
+            help_queued_submit: "    Enter while running  Queue (follow) or steer (/prompt-queue to switch; [Cancel] drops)",
             help_ctrl_z: "    Ctrl+Z/Y    Undo/redo input",
             help_global_header: "  🌐 Global",
             help_yn: "    ↑↓/j/k      Move in select popup; Enter/Esc confirm/cancel",
@@ -812,6 +819,7 @@ impl Messages {
             cmd_fold_commentary: tact_catalog::BuiltinCommand::FoldCommentary
                 .description()
                 .en,
+            cmd_prompt_queue: tact_catalog::BuiltinCommand::PromptQueue.description().en,
             cmd_tasks_dag: tact_catalog::BuiltinCommand::TasksDag.description().en,
             cmd_trajectory: tact_catalog::BuiltinCommand::Trajectory.description().en,
             cmd_stats: tact_catalog::BuiltinCommand::Stats.description().en,
@@ -898,6 +906,11 @@ impl Messages {
             fold_commentary_session_only: "this session only",
             hook_output_persist_failed_tmpl: "✗ Failed to save hook output: {}",
             fold_commentary_persist_failed_tmpl: "✗ Failed to save the narration fold: {}",
+            prompt_queue_follow_tmpl: "⏳ Prompt queue: follow — busy input waits for the current task ({})",
+            prompt_queue_steer_tmpl: "⏩ Prompt queue: steer — busy input joins the running task ({})",
+            prompt_queue_persisted: "saved to config",
+            prompt_queue_session_only: "this session only",
+            prompt_queue_persist_failed_tmpl: "✗ Failed to save the prompt queue mode: {}",
             skill_catalog_hidden_tmpl: "🚫 `{}` is hidden from the catalog ({})",
             skill_catalog_shown_tmpl: "✅ `{}` is back in the catalog ({})",
             skill_catalog_persisted: "saved to config",
@@ -1079,7 +1092,7 @@ impl Messages {
             help_colon: "    /           命令面板 (内置命令与 Skills)",
             help_insert_header: "  ✏️  插入模式 (在普通模式按 i 或 Enter)",
             help_type_task: "    输入任务或 /skill，Enter 提交，@ 附加文件",
-            help_queued_submit: "    运行中输入按 Enter 排队；任务结束后自动提交（[取消] 丢弃）",
+            help_queued_submit: "    运行中输入按 Enter 排队（follow）或引导（/prompt-queue 切换；[取消] 丢弃）",
             help_ctrl_z: "    Ctrl+Z/Y    撤销/重做输入",
             help_global_header: "  🌐 全局",
             help_yn: "    ↑↓/j/k      选择弹窗移动；Enter/Esc 确认/取消",
@@ -1179,6 +1192,7 @@ impl Messages {
             cmd_fold_commentary: tact_catalog::BuiltinCommand::FoldCommentary
                 .description()
                 .zh,
+            cmd_prompt_queue: tact_catalog::BuiltinCommand::PromptQueue.description().zh,
             cmd_tasks_dag: tact_catalog::BuiltinCommand::TasksDag.description().zh,
             cmd_trajectory: tact_catalog::BuiltinCommand::Trajectory.description().zh,
             cmd_stats: tact_catalog::BuiltinCommand::Stats.description().zh,
@@ -1265,6 +1279,11 @@ impl Messages {
             fold_commentary_session_only: "仅本次会话",
             hook_output_persist_failed_tmpl: "✗ 保存 hook 输出开关失败: {}",
             fold_commentary_persist_failed_tmpl: "✗ 保存叙述折叠开关失败: {}",
+            prompt_queue_follow_tmpl: "⏳ 提示队列：follow — 忙时输入等待当前任务结束（{}）",
+            prompt_queue_steer_tmpl: "⏩ 提示队列：steer — 忙时输入直接注入当前运行（{}）",
+            prompt_queue_persisted: "已写入配置",
+            prompt_queue_session_only: "仅本次会话",
+            prompt_queue_persist_failed_tmpl: "✗ 保存提示队列模式失败: {}",
             skill_catalog_hidden_tmpl: "🚫 `{}` 已从目录中隐藏（{}）",
             skill_catalog_shown_tmpl: "✅ `{}` 已回到目录中（{}）",
             skill_catalog_persisted: "已写入配置",

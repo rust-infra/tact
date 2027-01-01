@@ -175,6 +175,7 @@ mod tests {
                 },
                 hook_output: crate::config::UiSettings::DEFAULT_HOOK_OUTPUT,
                 fold_commentary: true,
+                prompt_queue: crate::config::PromptQueueMode::Follow,
             },
             tools: crate::config::ToolSettings {
                 bash_timeout_secs: crate::config::ToolSettings::DEFAULT_BASH_TIMEOUT_SECS,

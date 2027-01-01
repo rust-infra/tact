@@ -842,6 +842,7 @@
 <li class="toc-l2"><a href="#107-2026-12-14--%E6%8A%98%E5%8F%A0%E5%B7%A5%E5%85%B7%E6%91%98%E8%A6%81%E7%BB%9F%E4%B8%80-task-%E4%B8%8E-background-%E5%AE%B6%E6%97%8F" title="107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族"><span class="toc-label">107. 2026-12-14 — 折叠工具摘要统一 task 与 background 家族</span></a></li>
 <li class="toc-l2"><a href="#108-2026-12-14--sticky-%E5%BE%85%E5%A4%84%E7%90%86%E4%BB%BB%E5%8A%A1%E6%8C%89-id-%E5%8D%87%E5%BA%8F" title="108. 2026-12-14 — sticky 待处理任务按 id 升序"><span class="toc-label">108. 2026-12-14 — sticky 待处理任务按 id 升序</span></a></li>
 <li class="toc-l2"><a href="#109-2026-12-28--deepseek-responses-%E7%9A%84-thinking-%E5%AD%98%E6%88%90%E7%A9%BA%E5%AD%97%E7%AC%A6%E4%B8%B2" title="109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串"><span class="toc-label">109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串</span></a></li>
+<li class="toc-l2"><a href="#110-2026-12-28--tui-%E5%BF%99%E6%97%B6-enter-%E6%94%AF%E6%8C%81-followsteer-%E4%B8%A4%E7%A7%8D%E7%AD%96%E7%95%A5" title="110. 2026-12-28 — TUI 忙时 Enter 支持 follow/steer 两种策略"><span class="toc-label">110. 2026-12-28 — TUI 忙时 Enter 支持 follow/steer 两种策略</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25751,6 +25752,46 @@ OpenAI Responses 协议时，tact-acp 发给客户端的 thinking 块内容为�
 <p><strong>Pointers：</strong>
 <code>crates/tact_llm/src/openai/responses/normalize.rs</code>（<code>reasoning_text</code>、
 <code>normalize_response</code> 的 <code>OutputItem::Reasoning</code> 分支、两条新测试）。</p>
+<h2 id="110-2026-12-28--tui-忙时-enter-支持-followsteer-两种策略">110. 2026-12-28 — TUI 忙时 Enter 支持 follow/steer 两种策略</h2>
+<p><strong>现象：</strong>tact-ui 在 agent 忙时按 Enter 只有 follow 一种语义——把消息放进
+<code>App.pending_messages</code>，等当前任务进入 <code>Idle</code>/<code>Done</code> 后才通过
+<code>flush_pending_when_idle</code> 派发 <code>SubmitTask</code>。想要在长任务中途改方向时，用户只能先取消再重发。</p>
+<p><strong>决策：</strong>新增 <code>[ui] prompt_queue = "follow" | "steer"</code>（默认
+<code>follow</code>，<code>PromptQueueMode</code> 以 snake_case 序列化），并提供
+<code>/prompt-queue</code> 运行时切换与写回。<code>follow</code> 保持原有排队行为；
+<code>steer</code> 下忙时提交直接发送 <code>UserCommand::SteerTask</code>（Host 侧已有路径，
+由 driver 放进 steer inbox、context policy 在下一请求前注入），TUI 本地记录历史、回显用户消息、
+写 trajectory 但不开启新 turn 也不递增 <code>⟳</code> 回合数，并清除旧的 prompt suggestions。
+<code>/prompt-queue</code> 走 <code>/hook-output</code> 的「翻转 → 写盘 → 一条消息说清两半」形状，
+中英文各有一对播报文案；无配置文件时只在本会话生效。Catalog 的
+<code>BuiltinCommand::PromptQueue</code> 同步补上，桌面端按 shell no-op 路由以维持 parity。</p>
+<p><strong>行为变化：</strong>配置 <code>prompt_queue = "steer"</code> 或在会话中运行
+<code>/prompt-queue</code> 后，忙时 Enter 不再出现 pending 排队提示行，而是立即以
+<code>SteerTask</code> 进入当前运行；切回 <code>follow</code> 后排队块与空闲自动提交恢复原样。
+未知取值在 TOML 解析阶段报错。</p>
+<p><strong>验证：</strong><code>cargo test -p tact --lib config</code>（含
+<code>prompt_queue_defaults_to_follow_and_parses_steer</code>、
+<code>prompt_queue_rejects_unknown_values_at_parse_time</code>、
+<code>updates_ui_prompt_queue_keeping_the_other_preferences</code>）；
+<code>cargo test -p tui --lib</code>（新增 <code>submit_steers_while_agent_busy_when_prompt_queue_is_steer</code>、
+<code>submit_still_queues_while_busy_in_follow_mode</code>、
+<code>submit_user_task_steers_when_busy_in_steer_mode</code>、
+<code>slash_prompt_queue_toggles_the_busy_input_policy</code>、
+<code>toggle_prompt_queue_flips_and_reports_without_a_file</code>、
+<code>prompt_queue_messages_are_localized_in_chinese</code>、
+<code>prompt_queue_toggle_writes_ui_prompt_queue</code>、
+<code>steer_mode_busy_submit_renders_no_pending_block</code>）；
+<code>cargo test -p tact_catalog</code> 全绿；<code>python3 scripts/book-check.py book</code> 通过。</p>
+<p><strong>Pointers：</strong>
+<code>crates/tact/src/config/types.rs</code>（<code>PromptQueueMode</code>、<code>UiTomlConfig::prompt_queue</code>、<code>UiSettings::prompt_queue</code>）、
+<code>crates/tact/src/config/resolve.rs</code>、<code>crates/tact/src/config/persist.rs</code>（<code>update_ui_prompt_queue_in_toml</code>）、
+<code>crates/tact/src/config/mod.rs</code>（<code>persist_prompt_queue</code>）、
+<code>crates/catalog/src/builtin.rs</code>（<code>BuiltinCommand::PromptQueue</code>）、
+<code>crates/agent_tui_kit/src/i18n.rs</code>、<code>crates/tui/src/widgets/state/app/config.rs</code>（<code>toggle_prompt_queue</code>）、
+<code>crates/tui/src/handlers/skills.rs</code>（<code>submit_while_busy</code>、<code>dispatch_steer_task</code>）、
+<code>crates/tui/src/handlers/insert.rs</code>、<code>crates/tui/src/lib.rs</code>、<code>crates/tact-ui/src/interactive.rs</code>；
+Ch 21 §5、Ch 23 §6.6。</p>
+<hr />
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

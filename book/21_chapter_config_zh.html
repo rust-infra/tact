@@ -383,7 +383,7 @@
 <li class="toc-l2"><a href="#4-toml-%E6%A8%A1%E5%BC%8F" title="4. TOML 模式"><span class="toc-label">4. TOML 模式</span></a></li>
 <li class="toc-l3"><a href="#%E6%9C%AA%E7%9F%A5%E9%94%AE%E4%BC%9A%E8%A2%AB%E6%8B%92%E7%BB%9D" title="未知键会被拒绝"><span class="toc-label">未知键会被拒绝</span></a></li>
 <li class="toc-l2"><a href="#5-resolved-%E9%BB%98%E8%AE%A4%E5%80%BC" title="5. Resolved 默认值"><span class="toc-label">5. Resolved 默认值</span></a></li>
-<li class="toc-l3"><a href="#ui--%E4%B8%BB%E9%A2%98%E8%AF%AD%E8%A8%80hook-%E8%BE%93%E5%87%BA%E7%9A%84%E6%98%BE%E7%A4%BA%E5%BC%80%E5%85%B3" title="[ui] — 主题、语言、hook 输出的显示开关"><span class="toc-label">[ui] — 主题、语言、hook 输出的显示开关</span></a></li>
+<li class="toc-l3"><a href="#ui--%E4%B8%BB%E9%A2%98%E8%AF%AD%E8%A8%80%E6%98%BE%E7%A4%BA%E5%BC%80%E5%85%B3%E4%B8%8E%E5%BF%99%E6%97%B6%E9%98%9F%E5%88%97" title="[ui] — 主题、语言、显示开关与忙时队列"><span class="toc-label">[ui] — 主题、语言、显示开关与忙时队列</span></a></li>
 <li class="toc-l3"><a href="#agent--skill-%E6%A0%B9%E7%9B%AE%E5%BD%95%E6%8C%87%E4%BB%A4%E6%96%87%E4%BB%B6%E7%9B%AE%E5%BD%95%E9%A2%84%E7%AE%97%E5%85%A8%E6%96%87%E6%B3%A8%E5%85%A5" title="[agent] — skill 根目录、指令文件、目录预算、全文注入"><span class="toc-label">[agent] — skill 根目录、指令文件、目录预算、全文注入</span></a></li>
 <li class="toc-l3"><a href="#agentsubagent--%E7%BB%99-spawn_subagent-%E5%8D%95%E7%8B%AC%E7%9A%84-provider%E6%A8%A1%E5%9E%8B" title="[agent.subagent] — 给 spawn_subagent 单独的 provider/模型"><span class="toc-label">[agent.subagent] — 给 spawn_subagent 单独的 provider/模型</span></a></li>
 <li class="toc-l3"><a href="#voice--%E8%AF%AD%E9%9F%B3%E8%BD%AC%E6%96%87%E5%AD%97%E8%BE%93%E5%85%A5macos-%E4%BC%98%E5%85%88" title="[voice] — 语音转文字输入（macOS 优先）"><span class="toc-label">[voice] — 语音转文字输入（macOS 优先）</span></a></li>
@@ -451,6 +451,11 @@ href="./23_chapter_tui_zh.html">Ch 23 TUI</a></td>
 <tr>
 <td>回合中叙述的折叠开关</td>
 <td><code>ui.fold_commentary</code></td>
+<td><a href="./23_chapter_tui_zh.html">Ch 23 TUI</a></td>
+</tr>
+<tr>
+<td>忙时 Enter 策略</td>
+<td><code>ui.prompt_queue</code></td>
 <td><a href="./23_chapter_tui_zh.html">Ch 23 TUI</a></td>
 </tr>
 <tr>
@@ -695,6 +700,10 @@ theme = &quot;ink&quot;
 # vision_image.compress = true
 # vision_image.max_edge = 1280
 # vision_image.jpeg_quality = 80
+# 忙时 Enter 策略（默认 "follow"）：
+# follow = 排队，当前任务结束后自动提交；steer = 直接引导当前运行。
+# 运行时可随时用 /prompt-queue 切换并写回本键。
+prompt_queue = "follow"
 
 [voice]
 # 独立于 [llm.providers.*]；默认关闭。
@@ -932,6 +941,11 @@ OpenAI-compatible 代理入口同时提供能读图与不能读图的 id"这种�
 <td>—（是否把回合中的叙述折进活动区的摘要行；<strong>只影响显示</strong>，见下）</td>
 </tr>
 <tr>
+<td><code>ui.prompt_queue</code></td>
+<td><code>"follow"</code></td>
+<td>—（<code>follow</code> / <code>steer</code>；忙时 Enter 的语义，见下）</td>
+</tr>
+<tr>
 <td><code>ui.vision_image.compress</code></td>
 <td><code>true</code></td>
 <td>—（仅 token 体积；不启用 vision）</td>
@@ -990,8 +1004,8 @@ OpenAI-compatible 代理入口同时提供能读图与不能读图的 id"这种�
 </tr>
 </tbody>
 </table>
-<h3 id="ui--主题语言hook-输出的显示开关"><code>[ui]</code> —
-主题、语言、hook 输出的显示开关</h3>
+<h3 id="ui--主题语言显示开关与忙时队列"><code>[ui]</code> —
+主题、语言、显示开关与忙时队列</h3>
 <p><code>ui.theme</code> / <code>ui.language</code> 见 <a
 href="./23_chapter_tui_zh.html">Ch
 23</a>；两者都能在运行时改（<code>/theme</code>、<code>Ctrl+T</code>、<code>/lang</code>、<code>Ctrl+L</code>），写回同一个
@@ -1016,6 +1030,14 @@ transcript 同形；关闭时每条「我先查一下」都保留自己的行。
 <code>/fold-commentary</code> 翻转，也可直接写文件。</p>
 <p><strong>只影响显示，且永不折答案。</strong> 被折的只有
 <code>Commentary</code> 阶段的正文；最终的<strong>回答</strong>始终单独成段。模型的输出不受影响，关掉它只是把已经收起的行重新铺开。</p>
+<p><code>ui.prompt_queue</code>（默认 <code>"follow"</code>）决定 agent 处于
+<code>Planning</code>/<code>Executing</code> 时按 Enter 的行为：
+<code>follow</code> 保持 Codex 风格排队（消息进入
+<code>App.pending_messages</code>，任务结束后自动提交）；<code>steer</code>
+不排队，而是把消息以 <code>UserCommand::SteerTask</code> 直接注入当前运行（不等新一轮、
+不计用户回合数）。两种模式都能在运行时用 <code>/prompt-queue</code> 切换——与
+<code>/hook-output</code> 同一形状：翻转、写 <code>[ui] prompt_queue</code>、
+一条消息报「新模式 + 是否写入配置」。未知取值在解析阶段报错，不会静默回落。</p>
 <h3
 id="agent--skill-根目录指令文件目录预算全文注入"><code>[agent]</code> —
 skill 根目录、指令文件、目录预算、全文注入</h3>

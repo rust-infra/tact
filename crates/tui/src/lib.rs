@@ -201,6 +201,8 @@ pub struct TuiConfig {
     /// Configured `[ui] fold_commentary`: whether mid-turn assistant narration
     /// folds into the activity region. Display only.
     pub fold_commentary: bool,
+    /// Configured `[ui] prompt_queue`: what Enter does while the agent is busy.
+    pub prompt_queue: tact::config::PromptQueueMode,
     pub model_context_window: usize,
     /// Configured model name, shown in the bottom bar before the first LLM call.
     pub model_name: String,
@@ -242,6 +244,7 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
         ui_config_path,
         hook_output,
         fold_commentary,
+        prompt_queue,
         model_context_window,
         model_name,
         model_max_tokens,
@@ -294,6 +297,7 @@ pub async fn run_tui(cfg: TuiConfig) -> Result<()> {
     app.set_ui_config_path(ui_config_path);
     app.set_hook_output(hook_output);
     app.set_fold_commentary(fold_commentary);
+    app.set_prompt_queue(prompt_queue);
     app.set_pending_ui(pending_ui);
     app.skill_registry = skill_registry;
     app.session_store = Some(session_store);

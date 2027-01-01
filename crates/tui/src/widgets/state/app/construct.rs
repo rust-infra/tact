@@ -148,6 +148,7 @@ impl App {
             // narration: a fresh install (and every test) reads one summary
             // row per stretch of work.
             fold_commentary: true,
+            prompt_queue: tact::config::PromptQueueMode::Follow,
             streaming_message_start: None,
             flash_msg: None,
             copy_flash_at: None,

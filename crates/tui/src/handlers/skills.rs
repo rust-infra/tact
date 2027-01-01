@@ -60,12 +60,25 @@ pub(crate) fn submit_user_task(app: &mut App, display_text: String, agent_task: 
         return false;
     }
     if matches!(app.status, Status::Planning | Status::Executing { .. }) {
-        // The agent is busy: queue the message instead of rejecting it. It is
-        // auto-submitted when the current task finishes (or immediately on Esc).
-        app.queue_pending_message(display_text, agent_task);
+        // The agent is busy: follow queues for after the task; steer injects
+        // the message into the active run.
+        submit_while_busy(app, display_text, agent_task);
         return true;
     }
     dispatch_user_task(app, display_text, agent_task)
+}
+
+/// Route a prompt submitted while the agent is busy according to
+/// `[ui] prompt_queue` / `/prompt-queue`.
+pub(crate) fn submit_while_busy(app: &mut App, display_text: String, agent_task: String) {
+    match app.prompt_queue {
+        tact::config::PromptQueueMode::Follow => {
+            app.queue_pending_message(display_text, agent_task);
+        }
+        tact::config::PromptQueueMode::Steer => {
+            dispatch_steer_task(app, display_text, agent_task);
+        }
+    }
 }
 
 /// Char-limit validation shared by the direct and queued submit paths.
@@ -118,6 +131,22 @@ fn dispatch_user_task(app: &mut App, display_text: String, agent_task: String) -
     app.status_bar_mut().turn_llm = 0;
     app.status_bar_mut().turn_llm_cap = None;
     let _ = app.user_cmd_tx.send(UserCommand::SubmitTask(agent_task));
+    true
+}
+
+/// Send one message into the active run as `SteerTask`, echoing it locally
+/// without advancing the user-turn counters or starting a new workflow.
+fn dispatch_steer_task(app: &mut App, display_text: String, agent_task: String) -> bool {
+    if app.input_history.entries.last() != Some(&display_text) {
+        app.input_history.entries.push(display_text.clone());
+        app.save_history(&display_text);
+    }
+    app.input_history.index = None;
+    app.input_history.saved.clear();
+    app.record_trajectory_steer(&display_text);
+    app.add_user_message(display_text);
+    app.prompt_suggestions.clear();
+    let _ = app.user_cmd_tx.send(UserCommand::SteerTask(agent_task));
     true
 }
 
@@ -591,6 +620,25 @@ mod tests {
             matches!(app.status, Status::Executing { .. }),
             "busy status must be preserved while queued"
         );
+    }
+
+    #[test]
+    fn submit_user_task_steers_when_busy_in_steer_mode() {
+        let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
+        app.prompt_queue = tact::config::PromptQueueMode::Steer;
+        app.status = Status::Executing {
+            current_step: 0,
+            total: 1,
+        };
+
+        let ok = submit_user_task(&mut app, "hi".into(), "hi".into());
+
+        assert!(ok);
+        assert!(app.pending_messages.is_empty(), "steer mode never queues");
+        match user_cmd_rx.try_recv().expect("SteerTask") {
+            UserCommand::SteerTask(task) => assert_eq!(task, "hi"),
+            other => panic!("expected SteerTask, got {other:?}"),
+        }
     }
 
     #[test]

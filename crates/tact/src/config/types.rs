@@ -22,6 +22,27 @@ pub enum PromptSuggestionMode {
     Off,
 }
 
+/// What Enter does while a turn is already running.
+///
+/// `Follow` (the default) queues the message and submits it after the current
+/// task finishes. `Steer` injects it into the active run as `SteerTask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptQueueMode {
+    #[default]
+    Follow,
+    Steer,
+}
+
+impl PromptQueueMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Follow => "follow",
+            Self::Steer => "steer",
+        }
+    }
+}
+
 /// Top-level TOML config (`.tact/config.toml` or `config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -343,6 +364,13 @@ pub struct UiTomlConfig {
     /// shape, where every "let me check that" line kept its own rows. The
     /// final answer is never folded either way.
     pub fold_commentary: Option<bool>,
+
+    /// What Enter does while the agent is busy (`"follow"` | `"steer"`).
+    ///
+    /// `follow` keeps the Codex-style queue: submit after the current task.
+    /// `steer` sends the message into the active turn with `SteerTask`.
+    /// Written by `/prompt-queue`; absent means `follow`.
+    pub prompt_queue: Option<PromptQueueMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -646,11 +674,14 @@ pub struct UiSettings {
     /// Whether mid-turn assistant narration folds into the activity region.
     /// See `UiTomlConfig::fold_commentary`.
     pub fold_commentary: bool,
+    /// Busy-time Enter behavior. See `UiTomlConfig::prompt_queue`.
+    pub prompt_queue: PromptQueueMode,
 }
 
 impl UiSettings {
     pub const DEFAULT_HOOK_OUTPUT: bool = true;
     pub const DEFAULT_FOLD_COMMENTARY: bool = true;
+    pub const DEFAULT_PROMPT_QUEUE: PromptQueueMode = PromptQueueMode::Follow;
 }
 
 #[derive(Debug, Clone)]
@@ -764,6 +795,7 @@ max_token_usage_bodies = 3
 
 [ui]
 theme = "nord"
+prompt_queue = "steer"
 vision_image.compress = false
 vision_image.max_edge = 1024
 vision_image.jpeg_quality = 75
@@ -786,6 +818,7 @@ vision_image.jpeg_quality = 75
         assert_eq!(cfg.agent.memory_enabled, Some(false));
         assert_eq!(cfg.agent.max_token_usage_bodies, Some(3));
         assert_eq!(cfg.ui.theme.as_deref(), Some("nord"));
+        assert_eq!(cfg.ui.prompt_queue, Some(PromptQueueMode::Steer));
         assert_eq!(cfg.ui.vision_image.compress, Some(false));
         assert_eq!(cfg.ui.vision_image.max_edge, Some(1024));
         assert_eq!(cfg.ui.vision_image.jpeg_quality, Some(75));

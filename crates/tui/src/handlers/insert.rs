@@ -5,7 +5,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::{
     cursor_line_col, end_of_line, execute_palette_command, exit_history, line_col_to_cursor,
     line_length, next_char_boundary, next_word_boundary, prev_char_boundary, prev_word_boundary,
-    skills::submit_user_task, start_of_line,
+    skills::submit_user_task, start_of_line, submit_while_busy,
 };
 use crate::widgets::state::{App, InputMode, Status};
 
@@ -140,11 +140,10 @@ fn handle_enter_submit(app: &mut App, key: &KeyEvent, _user_cmd_tx: &UnboundedSe
         app.input_cursor = 0;
 
         if matches!(app.status, Status::Planning | Status::Executing { .. }) {
-            // Codex-style: while the agent is busy, Enter queues the message
-            // (hint shown above the input box) instead of rejecting it. It is
-            // auto-submitted after the current task finishes, or immediately
-            // when the user presses Esc.
-            app.queue_pending_message(display.clone(), display);
+            // While the agent is busy, Enter follows `[ui] prompt_queue`:
+            // follow queues for after the task (Codex-style), steer injects
+            // the message into the active run.
+            submit_while_busy(app, display.clone(), display);
             return;
         }
         let _ = submit_user_task(app, display.clone(), display);
@@ -929,6 +928,82 @@ mod tests {
             app.flash_msg.is_none(),
             "queuing must not flash the old busy message"
         );
+    }
+
+    #[test]
+    fn submit_steers_while_agent_busy_when_prompt_queue_is_steer() {
+        let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
+        let user_cmd_tx = app.user_cmd_tx.clone();
+        app.prompt_queue = tact::config::PromptQueueMode::Steer;
+        app.status = Status::Executing {
+            current_step: 1,
+            total: 2,
+        };
+        app.input = "change direction".to_string();
+        app.input_cursor = app.input.len();
+        let turns_before = app.status_bar_mut().turn_user;
+
+        handle_insert_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &user_cmd_tx,
+        );
+
+        match user_cmd_rx
+            .try_recv()
+            .expect("steer mode must dispatch SteerTask immediately")
+        {
+            UserCommand::SteerTask(text) => assert_eq!(text, "change direction"),
+            other => panic!("expected SteerTask, got {other:?}"),
+        }
+        assert!(
+            user_cmd_rx.try_recv().is_err(),
+            "steer mode must not also submit a queued task"
+        );
+        assert!(app.pending_messages.is_empty(), "steer never queues");
+        assert!(app.input.is_empty(), "steered input is cleared");
+        assert!(
+            matches!(app.status, Status::Executing { .. }),
+            "steer joins the active run without changing busy state"
+        );
+        assert_eq!(
+            app.status_bar_mut().turn_user,
+            turns_before,
+            "steer is not a new user turn"
+        );
+        assert_eq!(
+            app.prompt_suggestions.len(),
+            0,
+            "a steer withdraws the previous turn's stale suggestions"
+        );
+        assert!(
+            app.log
+                .items
+                .iter()
+                .any(|item| item.raw.contains("change direction")),
+            "the steer must still be echoed in the log: {:?}",
+            app.log.items
+        );
+    }
+
+    #[test]
+    fn submit_still_queues_while_busy_in_follow_mode() {
+        let (mut app, mut user_cmd_rx) = TestApp::new().into_commands();
+        let user_cmd_tx = app.user_cmd_tx.clone();
+        app.prompt_queue = tact::config::PromptQueueMode::Follow;
+        app.status = Status::Planning;
+        app.input = "later".to_string();
+        app.input_cursor = app.input.len();
+
+        handle_insert_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &user_cmd_tx,
+        );
+
+        assert!(user_cmd_rx.try_recv().is_err(), "follow must not send yet");
+        assert_eq!(app.pending_messages.len(), 1);
+        assert_eq!(app.pending_messages[0].display, "later");
     }
 
     /// `esc` is a ladder of "back out of the current view state", and a log

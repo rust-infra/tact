@@ -20,7 +20,7 @@ pub(crate) use normal::handle_normal_mode;
 pub(crate) use overlay::handle_overlay_key;
 pub(crate) use palette::handle_palette_mode;
 pub(crate) use select::handle_select_mode;
-pub(crate) use skills::flush_pending_when_idle;
+pub(crate) use skills::{flush_pending_when_idle, submit_while_busy};
 use tact_protocol::{PermissionMode, UserCommand};
 
 use crate::widgets::state::{App, InputMode, SelectKind, SlashCommand, Status};
@@ -429,6 +429,10 @@ fn run_command(app: &mut App, command: SlashCommand) -> CommandExecOutcome {
         }
         C::FoldCommentary => {
             app.toggle_fold_commentary();
+            CommandExecOutcome::handled()
+        }
+        C::PromptQueue => {
+            app.toggle_prompt_queue();
             CommandExecOutcome::handled()
         }
         C::Cancel => {
@@ -2140,6 +2144,28 @@ mod tests {
             user_cmd_rx.try_recv().is_err(),
             "must not SubmitTask skill body"
         );
+    }
+
+    #[test]
+    fn slash_prompt_queue_toggles_the_busy_input_policy() {
+        let (mut app, _rx) = TestApp::new().into_commands();
+        assert_eq!(app.prompt_queue, tact::config::PromptQueueMode::Follow);
+
+        let outcome = execute_palette_command(&mut app, "prompt-queue");
+
+        assert!(outcome.handled);
+        assert_eq!(app.prompt_queue, tact::config::PromptQueueMode::Steer);
+        assert!(
+            app.log
+                .items
+                .iter()
+                .any(|item| item.raw.contains("Prompt queue") || item.raw.contains("提示队列")),
+            "/prompt-queue must report the new mode: {:?}",
+            app.log.items
+        );
+
+        execute_palette_command(&mut app, "prompt-queue");
+        assert_eq!(app.prompt_queue, tact::config::PromptQueueMode::Follow);
     }
 
     #[test]

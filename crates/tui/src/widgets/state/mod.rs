@@ -330,6 +330,10 @@ pub struct App {
     /// Off restores the old shape: narration keeps its own rows, so a reader can
     /// watch the model think out loud between calls.
     pub(crate) fold_commentary: bool,
+    /// Busy-time Enter policy, seeded from `[ui] prompt_queue` and toggled by
+    /// `/prompt-queue`. `Follow` keeps the pending-message queue; `Steer`
+    /// sends `UserCommand::SteerTask` into the active run.
+    pub(crate) prompt_queue: tact::config::PromptQueueMode,
     /// First physical log row of the assistant message currently streaming.
     ///
     /// `MessageStarted` opens it and `MessageFinished` closes it; the range is

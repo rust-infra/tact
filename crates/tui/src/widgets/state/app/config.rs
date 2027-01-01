@@ -161,6 +161,45 @@ impl App {
         self.hook_output = enabled;
     }
 
+    /// Flip busy-time Enter between queueing (`follow`) and steering (`steer`),
+    /// write the choice to `[ui] prompt_queue`, and report both halves — the
+    /// same shape as [`Self::toggle_hook_output`].
+    pub(crate) fn toggle_prompt_queue(&mut self) {
+        self.prompt_queue = match self.prompt_queue {
+            tact::config::PromptQueueMode::Follow => tact::config::PromptQueueMode::Steer,
+            tact::config::PromptQueueMode::Steer => tact::config::PromptQueueMode::Follow,
+        };
+        self.persist_prompt_queue_choice(self.prompt_queue);
+    }
+
+    fn persist_prompt_queue_choice(&mut self, mode: tact::config::PromptQueueMode) {
+        let msgs = self.msgs();
+        let outcome = if !self.ui_config_available() {
+            msgs.prompt_queue_session_only
+        } else {
+            match tact::config::persist_prompt_queue(mode) {
+                Ok(()) => msgs.prompt_queue_persisted,
+                Err(error) => {
+                    let message = msgs
+                        .prompt_queue_persist_failed_tmpl
+                        .replace("{}", &error.to_string());
+                    self.add_system_message(message);
+                    return;
+                }
+            }
+        };
+        let template = match mode {
+            tact::config::PromptQueueMode::Follow => msgs.prompt_queue_follow_tmpl,
+            tact::config::PromptQueueMode::Steer => msgs.prompt_queue_steer_tmpl,
+        };
+        self.add_system_message(template.replace("{}", outcome));
+    }
+
+    /// Adopt the configured `[ui] prompt_queue` at startup.
+    pub(crate) fn set_prompt_queue(&mut self, mode: tact::config::PromptQueueMode) {
+        self.prompt_queue = mode;
+    }
+
     /// Switch the theme silently, then report the change and the write in one
     /// message.
     ///
@@ -446,6 +485,60 @@ mod tests {
         assert!(
             app.log.items.iter().any(|item| item.raw == expected),
             "{:?}",
+            app.log.items
+        );
+    }
+
+    #[test]
+    fn toggle_prompt_queue_flips_and_reports_without_a_file() {
+        let mut app = make_app();
+        assert_eq!(
+            app.prompt_queue,
+            tact::config::PromptQueueMode::Follow,
+            "follow is the default busy-Enter policy"
+        );
+        assert!(!app.ui_config_available(), "the test default is no file");
+
+        app.toggle_prompt_queue();
+
+        assert_eq!(app.prompt_queue, tact::config::PromptQueueMode::Steer);
+        let expected = app
+            .msgs()
+            .prompt_queue_steer_tmpl
+            .replace("{}", app.msgs().prompt_queue_session_only);
+        assert!(
+            app.log.items.iter().any(|item| item.raw == expected),
+            "the toggle must report steer mode and the write outcome: {:?}",
+            app.log.items
+        );
+
+        app.toggle_prompt_queue();
+
+        assert_eq!(app.prompt_queue, tact::config::PromptQueueMode::Follow);
+        let expected = app
+            .msgs()
+            .prompt_queue_follow_tmpl
+            .replace("{}", app.msgs().prompt_queue_session_only);
+        assert!(
+            app.log.items.iter().any(|item| item.raw == expected),
+            "{:?}",
+            app.log.items
+        );
+    }
+
+    #[test]
+    fn prompt_queue_messages_are_localized_in_chinese() {
+        let mut app = make_app();
+        app.apply_language(Language::Chinese);
+
+        app.toggle_prompt_queue();
+
+        assert!(
+            app.log
+                .items
+                .iter()
+                .any(|item| item.raw.contains("提示队列") && item.raw.contains("steer")),
+            "Chinese message must announce the new mode: {:?}",
             app.log.items
         );
     }

@@ -15,7 +15,8 @@ full Tact product.
 `run_tui()` in `crates/tui/src/lib.rs` owns the event loop:
 
 1. Drain `AgentUpdate`, account, plugin, and voice events.
-2. Flush queued prompts when the agent becomes idle.
+2. Flush queued prompts when the agent becomes idle (in `follow` mode; `steer`
+   mode submits busy input immediately as `UserCommand::SteerTask`).
 3. Repaint only when state is dirty, a timed state needs cleanup, or an
    animation is active.
 4. Split the terminal into status bar, main area, input, and two-row bottom
@@ -80,6 +81,7 @@ Used for `Palette` mode:
 - Renders a rounded-border input box in `Insert` mode.
 - **No approval banner**: an agent permission prompt arrives as `AgentUpdate::RequestSelect`, which fills the select popup (`popups/select.rs`) and switches to `InputMode::Select`; the prompt is rendered by the popup overlay, not by the input box.
 - Cursor is computed by character width (supports CJK full-width characters) and mapped through the soft-wrapped rows (`caret_in_wrapped`) so it lands on the visible text.
+- While the agent is busy, Enter follows `[ui] prompt_queue` (toggled by `/prompt-queue`): `follow` (default) queues into the pending block above the box and flushes when idle; `steer` sends `UserCommand::SteerTask` into the active run and draws no pending block.
 
 ---
 

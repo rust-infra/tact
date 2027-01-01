@@ -65,6 +65,7 @@ fn tiny_context_config() -> tact::config::ResolvedConfig {
             },
             hook_output: tact::config::UiSettings::DEFAULT_HOOK_OUTPUT,
             fold_commentary: true,
+            prompt_queue: tact::config::PromptQueueMode::Follow,
         },
         tools: tact::config::ToolSettings {
             bash_timeout_secs: tact::config::ToolSettings::DEFAULT_BASH_TIMEOUT_SECS,

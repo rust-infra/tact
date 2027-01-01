@@ -41,6 +41,8 @@ pub enum BuiltinCommand {
     HookOutput,
     #[strum(serialize = "fold-commentary")]
     FoldCommentary,
+    #[strum(serialize = "prompt-queue")]
+    PromptQueue,
     #[strum(serialize = "balance")]
     Balance,
     #[strum(serialize = "lang")]
@@ -159,6 +161,7 @@ impl BuiltinCommand {
         Self::Hooks,
         Self::HookOutput,
         Self::FoldCommentary,
+        Self::PromptQueue,
         Self::Balance,
         Self::Lang,
         Self::Stats,
@@ -258,6 +261,10 @@ impl BuiltinCommand {
                 "Fold mid-turn assistant narration into one row",
                 "把回合中的助手叙述折叠成一行",
             ),
+            Self::PromptQueue => LocalizedText::new(
+                "Toggle busy Enter: queue until the task finishes (follow) or steer the active run (steer)",
+                "切换忙时 Enter：排队等待任务结束（follow）或引导当前运行（steer）",
+            ),
             Self::Lang => LocalizedText::new("Toggle language (EN/中文)", "切换语言 (EN/中文)"),
             Self::Stats => LocalizedText::new("Show session statistics", "显示会话统计"),
             Self::TasksDag => LocalizedText::new("Show task dependency DAG", "显示任务依赖 DAG"),
@@ -298,6 +305,7 @@ impl BuiltinCommand {
             Self::Hooks => "hooks",
             Self::HookOutput => "hook-output",
             Self::FoldCommentary => "fold-commentary",
+            Self::PromptQueue => "prompt-queue",
             Self::Balance => "balance",
             Self::Lang => "lang",
             Self::Stats => "stats",

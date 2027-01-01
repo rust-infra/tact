@@ -394,6 +394,12 @@ theme = "ink"     # ink | ink-light | claude | claude-dark | retro | brutal | no
 # The commented line shows the default, like every other switch in this file.
 # fold_commentary = true
 
+# What Enter does while a turn is already running:
+#   "follow" (default) queues the message and submits it after the current task
+#   "steer"  injects the message into the active run via SteerTask
+# Toggle at runtime with /prompt-queue.
+prompt_queue = "follow"
+
 # ---------------------------------------------------------------------------
 # Voice input (macOS-first; independent of LLM providers)
 # ---------------------------------------------------------------------------

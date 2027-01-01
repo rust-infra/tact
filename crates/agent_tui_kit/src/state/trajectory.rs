@@ -395,6 +395,21 @@ impl TrajectoryLog {
         id
     }
 
+    /// Record a steer injected into the active turn.
+    ///
+    /// A steer does not open a new turn (no new user dispatch), but it is still
+    /// an input record; close any open thinking/assistant block first so the
+    /// row lands in transcript order.
+    pub fn push_steer(
+        &mut self,
+        text: impl Into<String>,
+        at: Option<String>,
+    ) -> TrajectoryRecordId {
+        self.close_open_thinking(None);
+        self.close_open_assistant();
+        self.push_user(text, at)
+    }
+
     /// Close a reasoning block, stamping the elapsed time the caller measured.
     ///
     /// The update stream does not carry a thinking duration: `Finished` is a
