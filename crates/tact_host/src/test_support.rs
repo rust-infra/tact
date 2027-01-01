@@ -70,6 +70,7 @@ pub(crate) fn default_test_config() -> tact::config::ResolvedConfig {
             },
             hook_output: tact::config::UiSettings::DEFAULT_HOOK_OUTPUT,
             fold_commentary: tact::config::UiSettings::DEFAULT_FOLD_COMMENTARY,
+            prompt_queue: tact::config::UiSettings::DEFAULT_PROMPT_QUEUE,
         },
         tools: tact::config::ToolSettings {
             bash_timeout_secs: tact::config::ToolSettings::DEFAULT_BASH_TIMEOUT_SECS,

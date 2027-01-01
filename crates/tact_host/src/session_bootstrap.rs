@@ -197,9 +197,14 @@ pub async fn open_session_selected(
                     search: None,
                 })
                 .await?;
+            // A row locked by a live host cannot be resumed here: taking its
+            // lock would fail, and the newest row is exactly the one another
+            // window (or this process's own parked host) still holds. Take
+            // the newest unlocked row, and mint a fresh id when every row is
+            // locked rather than refusing to start.
             let id = sessions
                 .into_iter()
-                .next()
+                .find(|session| !session.locked)
                 .map(|session| session.id)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             validate_session_id(&id)?
@@ -621,5 +626,74 @@ mod session_open_tests {
                 .expect("resume last");
         assert_eq!(id, "active-older");
         lock.release().await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn resume_last_skips_a_session_locked_by_a_live_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tact_path = TactPath::new(tmp.path());
+        let store = tact::store::open_sqlite_session_store(&tact_path.session_db_path())
+            .await
+            .expect("session store");
+        let registry = SessionLockRegistry::new();
+        let root = tact_path.workdir().display().to_string();
+        for id in ["locked-newest", "free-older"] {
+            store
+                .ensure_session_row(id, &root, "")
+                .await
+                .expect("session row");
+        }
+        // The newest active row is locked by another live process — the same
+        // state another window (or a parked host) leaves behind, because
+        // taking the lock touches `updated_at`.
+        let held = store
+            .try_lock_session("locked-newest", std::process::id())
+            .await
+            .expect("lock newest");
+
+        let (id, lock) =
+            open_session_selected(SessionSelection::ResumeLast, &tact_path, &store, &registry)
+                .await
+                .expect("resume last must not pick the locked row");
+        assert_eq!(id, "free-older");
+        lock.release().await.expect("release");
+        store
+            .release_session_lock("locked-newest", std::process::id(), &held)
+            .await
+            .expect("release held");
+    }
+
+    #[tokio::test]
+    async fn resume_last_mints_a_fresh_session_when_every_row_is_locked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tact_path = TactPath::new(tmp.path());
+        let store = tact::store::open_sqlite_session_store(&tact_path.session_db_path())
+            .await
+            .expect("session store");
+        let registry = SessionLockRegistry::new();
+        let root = tact_path.workdir().display().to_string();
+        store
+            .ensure_session_row("only-row", &root, "")
+            .await
+            .expect("session row");
+        let held = store
+            .try_lock_session("only-row", std::process::id())
+            .await
+            .expect("lock row");
+
+        let (id, lock) =
+            open_session_selected(SessionSelection::ResumeLast, &tact_path, &store, &registry)
+                .await
+                .expect("resume last must start a new session rather than fail");
+        assert_ne!(id, "only-row");
+        assert!(
+            uuid::Uuid::parse_str(&id).is_ok(),
+            "expected fresh id: {id}"
+        );
+        lock.release().await.expect("release");
+        store
+            .release_session_lock("only-row", std::process::id(), &held)
+            .await
+            .expect("release held");
     }
 }

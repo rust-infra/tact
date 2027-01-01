@@ -843,6 +843,7 @@
 <li class="toc-l2"><a href="#108-2026-12-14--sticky-%E5%BE%85%E5%A4%84%E7%90%86%E4%BB%BB%E5%8A%A1%E6%8C%89-id-%E5%8D%87%E5%BA%8F" title="108. 2026-12-14 — sticky 待处理任务按 id 升序"><span class="toc-label">108. 2026-12-14 — sticky 待处理任务按 id 升序</span></a></li>
 <li class="toc-l2"><a href="#109-2026-12-28--deepseek-responses-%E7%9A%84-thinking-%E5%AD%98%E6%88%90%E7%A9%BA%E5%AD%97%E7%AC%A6%E4%B8%B2" title="109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串"><span class="toc-label">109. 2026-12-28 — DeepSeek Responses 的 thinking 存成空字符串</span></a></li>
 <li class="toc-l2"><a href="#110-2026-12-28--tui-%E5%BF%99%E6%97%B6-enter-%E6%94%AF%E6%8C%81-followsteer-%E4%B8%A4%E7%A7%8D%E7%AD%96%E7%95%A5" title="110. 2026-12-28 — TUI 忙时 Enter 支持 follow/steer 两种策略"><span class="toc-label">110. 2026-12-28 — TUI 忙时 Enter 支持 follow/steer 两种策略</span></a></li>
+<li class="toc-l2"><a href="#111-2026-12-30--%E6%A1%8C%E9%9D%A2%E5%88%87%E6%8D%A2%E9%A1%B9%E7%9B%AE%E6%8A%8A%E5%B7%B2%E4%B8%8A%E9%94%81%E7%9A%84%E4%BC%9A%E8%AF%9D%E5%BD%93-resume-last" title="111. 2026-12-30 — 桌面切换项目把已上锁的会话当 ResumeLast"><span class="toc-label">111. 2026-12-30 — 桌面切换项目把已上锁的会话当 ResumeLast</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25792,6 +25793,46 @@ OpenAI Responses 协议时，tact-acp 发给客户端的 thinking 块内容为�
 <code>crates/tui/src/handlers/insert.rs</code>、<code>crates/tui/src/lib.rs</code>、<code>crates/tact-ui/src/interactive.rs</code>；
 Ch 21 §5、Ch 23 §6.6。</p>
 <hr />
+<h2 id="111-2026-12-30--桌面切换项目把已上锁的会话当-resume-last">111. 2026-12-30 — 桌面切换项目把已上锁的会话当 ResumeLast</h2>
+<p><strong>现象：</strong>Desktop 刚切到一个新项目时，底部红条报
+<code>Runtime("Session is locked by another Tact process. Open another session or close the other window.")</code>。
+<code>DesktopIntent::OpenProject</code> 走 <code>InitialSession::ResumeLast</code>，而
+Host 侧的 <code>ResumeLast</code> 取 <code>list_sessions_filtered(root_dir, Active)</code>
+的第一行——也就是 <code>updated_at</code> 最新的一行。<code>open_session_selected</code>
+在持锁后 <code>touch_session</code>，所以「最新的活跃行」恰恰是本进程（可见会话或暖池中
+parked 的会话）或另一个窗口刚刚持锁的那一行；把它交给新 Host 抢锁，必然
+<code>HostStartError::Lock</code>。项目越有历史，开项目越必炸。</p>
+<p><strong>决策：</strong>把 <code>ResumeLast</code> 的落点改到实际知道锁状态的层：</p>
+<ul>
+<li>Host 侧 <code>session_bootstrap::open_session_selected</code> 的
+<code>ResumeLast</code> 在按 <code>updated_at</code> 倒序的结果里跳过
+<code>locked</code> 的行，取最新的未锁行；全部被锁时新建 UUID，而不是拒绝启动。
+<code>locked</code> 由 <code>is_active_lock_holder</code> 投影而来（已死亡或 epoch
+不匹配的陈旧锁不算锁）。</li>
+<li>Desktop 侧 <code>DesktopActor::open_project</code> 在 <code>refresh_sessions_inner</code>
+之后用 <code>resolve_project_selection</code> 解析 <code>ResumeLast</code>：在
+已加载的 rail 列表里按同一倒序找第一个该项目的行——若它是当前会话或
+<code>hosts</code> 暖池里 own 的会话则 <code>adopt</code>（避免自己抢自己的锁），
+否则若 <code>!item.locked</code> 则以
+<code>InitialSession::Resume(id)</code> 启动 Host，否则继续跳过；
+没有可用行时原样交给 Host 新建。<code>start_session</code> 也走同一解析，
+并沿用 <code>ResumeSession</code> 已有的「同一会话已在窗口且 Ready/Running
+则放弃重建」守卫。</li>
+</ul>
+<p><strong>行为变化：</strong>在已有会话的项目上「打开项目」不再弹锁冲突红条：
+优先把本进程 parked 的会话带回窗口，其次恢复最新未锁会话，跳过其他窗口
+持有的会话；项目首次打开行为不变（macOS 恢复的 UUID 新会话）。</p>
+<p><strong>验证：</strong><code>cargo test -p tact_host --lib session_open_tests</code>
+（新增 <code>resume_last_skips_a_session_locked_by_a_live_host</code>、
+<code>resume_last_mints_a_fresh_session_when_every_row_is_locked</code>）；
+<code>cargo test -p tact_desktop_core --lib</code>（新增
+<code>open_project_resumes_the_newest_session_not_locked_elsewhere</code>、
+<code>open_project_again_adopts_its_own_parked_session</code>；260 passed）。</p>
+<p><strong>Pointers：</strong>
+<code>crates/tact_host/src/session_bootstrap.rs</code>（<code>open_session_selected</code> 的
+<code>ResumeLast</code> 分支）、
+<code>crates/desktop_core/src/controller.rs</code>（<code>ProjectSelection</code>、
+<code>resolve_project_selection</code>、<code>open_project</code>、<code>start_session</code>）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>
