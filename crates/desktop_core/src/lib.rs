@@ -60,6 +60,7 @@ pub fn thought_tiers(model: &str) -> Option<tact_host::ThoughtTiers> {
     tact::config::try_settings().map(|settings| tact_host::thought_tiers(&settings, model))
 }
 
+pub use tact::config::PromptQueueMode;
 pub use tact::store::ArchiveFilter;
 pub use tact::voice::{VoiceCommand, VoiceEvent};
 pub use tact_agent_api::MessagePhase;

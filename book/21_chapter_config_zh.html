@@ -1037,7 +1037,11 @@ transcript 同形；关闭时每条「我先查一下」都保留自己的行。
 不排队，而是把消息以 <code>UserCommand::SteerTask</code> 直接注入当前运行（不等新一轮、
 不计用户回合数）。两种模式都能在运行时用 <code>/prompt-queue</code> 切换——与
 <code>/hook-output</code> 同一形状：翻转、写 <code>[ui] prompt_queue</code>、
-一条消息报「新模式 + 是否写入配置」。未知取值在解析阶段报错，不会静默回落。</p>
+一条消息报「新模式 + 是否写入配置」。未知取值在解析阶段报错，不会静默回落。
+桌面端同样读取这个开关：控制器按模式路由 <code>Submit</code>（<code>steer</code>
+走 <code>SteerTask</code>，host 不支持时回退排队；显式 <code>Queue</code> 始终排队），
+<code>/prompt-queue</code> 在桌面端也翻转并写回；运行中的 composer 占位符与底栏文案会
+指出 Enter 是引导还是排队。</p>
 <h3
 id="agent--skill-根目录指令文件目录预算全文注入"><code>[agent]</code> —
 skill 根目录、指令文件、目录预算、全文注入</h3>

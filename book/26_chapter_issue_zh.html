@@ -851,6 +851,7 @@
 <li class="toc-l2"><a href="#116-2027-01-01--tool%E5%90%8E%E5%8F%B0%E4%BB%BB%E5%8A%A1%E5%BC%B9%E7%AA%97%E5%86%85%E5%AE%B9%E8%A2%AB%E8%A3%81%E5%88%87%E5%BC%B9%E7%AA%97%E4%BD%93%E5%86%85%E6%94%AF%E6%8C%81%E6%BB%9A%E5%8A%A8%E9%A2%84%E8%A7%88%E5%85%A8%E9%83%A8" title="116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部"><span class="toc-label">116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部</span></a></li>
 <li class="toc-l2"><a href="#117-2027-01-01--%E7%AD%94%E6%A1%88%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%9A%84%E5%9B%BE%E6%A0%87%E6%8C%89%E9%92%AE%E6%82%AC%E5%81%9C%E6%98%BE%E7%A4%BA%E5%8A%9F%E8%83%BD%E5%90%8D" title="117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名"><span class="toc-label">117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名</span></a></li>
 <li class="toc-l2"><a href="#118-2027-01-01--queued-%E6%8F%90%E7%A4%BA%E6%8E%A5%E7%AE%A1%E5%93%8D%E5%BA%94%E6%97%B6%E5%81%9C%E6%AD%A2%E6%8C%89%E9%92%AE%E7%9A%84%E8%BD%AC%E5%9C%88%E5%9B%BE%E6%A0%87%E4%BF%9D%E6%8C%81%E8%BD%AC%E5%8A%A8" title="118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动"><span class="toc-label">118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动</span></a></li>
+<li class="toc-l2"><a href="#119-2027-01-01--%E6%A1%8C%E9%9D%A2%E7%AB%AF%E6%8E%A5%E5%85%A5-ui-prompt_queue%E5%BF%99%E6%97%B6-enter-%E6%94%AF%E6%8C%81-steer" title="119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer"><span class="toc-label">119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -26006,6 +26007,41 @@ Ready 提交与 flush 提交落在同一帧里，<code>ProgressState</code> 从 
 <p><strong>Pointers：</strong><code>crates/desktop/src/ui/prompt_bar.rs</code>
 （<code>SPIN_PERIOD</code>、<code>set_progress</code>、<code>start_spin_clock</code>、
 停止控件）。</p>
+<h2 id="119-2027-01-01--桌面端接入-ui-prompt_queue忙时-enter-支持-steer">119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer</h2>
+<p><strong>现象：</strong>TUI 有 <code>[ui] prompt_queue = "follow" | "steer"</code> 与
+<code>/prompt-queue</code>，桌面端此前没接：运行中 Enter 一律排队，<code>/prompt-queue</code>
+只当作 shell no-op，两边行为不一致。</p>
+<p><strong>决策：</strong></p>
+<ul>
+<li><strong>配置</strong>：<code>DesktopState</code> 与 <code>DesktopSnapshot</code> 增加
+<code>prompt_queue</code>（<code>desktop_core</code> 重导出
+<code>tact::config::PromptQueueMode</code>），启动时从
+<code>tact::config::try_settings().ui.prompt_queue</code> 读取，缺省 <code>follow</code>。</li>
+<li><strong>路由</strong>：<code>DesktopIntent::Submit</code> 在控制器按模式分流——
+<code>steer</code> 走 <code>steer()</code>（host 支持 steer 且运行活跃时发
+<code>UserCommand::SteerTask</code>、写输入历史并 push 用户行；否则回退排队），
+<code>follow</code> 走 <code>submit()</code>；显式 <code>DesktopIntent::Queue</code> 始终排队。</li>
+<li><strong>命令</strong>：<code>BuiltinCommand::PromptQueue</code> 在桌面端翻转模式，
+用 <code>tact::config::persist_prompt_queue</code> 写回 <code>[ui] prompt_queue</code>
+（无配置文件时只改本次会话），发 <code>DesktopEffect::Notify</code> 报告「模式 + 是否写入配置」。</li>
+<li><strong>界面</strong>：运行中且 steer 模式时，composer 占位符改用此前闲置的
+<code>TextKey::SteerPlaceholder</code>（<code>Steer the run or queue a follow-up…</code> /
+<code>引导运行或排队后续消息…</code>），底栏提示改用新 key
+<code>RunningSteersEscInterrupts</code>（<code>Running · Enter steers · Esc interrupts</code> /
+<code>运行中 · Enter 引导 · Esc 中断</code>）；follow 模式保持原样。</li>
+</ul>
+<p><strong>验证：</strong><code>cargo test -p tact_desktop_core</code>（新增
+<code>steer_mode_makes_a_busy_submission_steer_and_prompt_queue_toggles_it</code>：默认
+follow、<code>/prompt-queue</code> 翻到 steer、忙碌时 <code>Submit</code> 发
+<code>SteerTask</code> 且队列为空、再翻回 follow 后 <code>Submit</code> 进队列；261 passed）；
+<code>cargo test -p tact-desktop --lib</code>（新增
+<code>steer_mode_rewrites_the_composer_hint_while_running</code>：占位符与底栏文案随模式切换；
+371 passed）。book/21 同步说明。</p>
+<p><strong>Pointers：</strong><code>crates/desktop_core/src/controller.rs</code>
+（<code>toggle_prompt_queue</code>、<code>Submit</code> 分流）、
+<code>crates/desktop_core/src/state.rs</code>、<code>crates/desktop_core/src/snapshot.rs</code>、
+<code>crates/desktop/src/root.rs</code>（<code>render_composer</code>、
+<code>sync_prompt_state</code>）、<code>crates/desktop/src/i18n.rs</code>。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

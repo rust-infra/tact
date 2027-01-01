@@ -584,6 +584,19 @@ impl PromptBar {
         }
     }
 
+    /// The editor's placeholder as currently pushed down, for tests that
+    /// assert the busy-mode hint.
+    #[cfg(test)]
+    pub(crate) fn placeholder_text(&self) -> SharedString {
+        self.labels.placeholder.clone()
+    }
+
+    /// The footer status line as currently pushed down.
+    #[cfg(test)]
+    pub(crate) fn footer_status_text(&self) -> Option<String> {
+        self.footer_status.as_ref().map(|status| status.to_string())
+    }
+
     pub fn set_progress(&mut self, progress: ProgressState, cx: &mut Context<Self>) {
         if self.progress == progress {
             return;

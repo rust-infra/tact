@@ -327,6 +327,10 @@ pub struct DesktopSnapshot {
     pub account_supported: bool,
     pub show_hook_output: bool,
     pub notifications: bool,
+    /// `[ui] prompt_queue`: what a prompt sent while a run is live does —
+    /// `follow` queues it for the next turn, `steer` injects it into the
+    /// active run. Mirrors the TUI's busy-Enter setting.
+    pub prompt_queue: tact::config::PromptQueueMode,
     /// Voice input is configured and its worker may be started.
     pub voice_enabled: bool,
     /// Voice is configured but the provider has no credential.
@@ -425,6 +429,9 @@ impl DesktopSnapshot {
             account_supported: false,
             show_hook_output: true,
             notifications: true,
+            prompt_queue: tact::config::try_settings()
+                .map(|settings| settings.ui.prompt_queue)
+                .unwrap_or_default(),
             voice_enabled: false,
             voice_missing_api_key: false,
             failure: None,

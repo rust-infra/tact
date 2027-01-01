@@ -747,7 +747,19 @@ impl DesktopActor {
                 }
                 self.start_session(InitialSession::ResumeLast).await?;
             }
-            DesktopIntent::Submit(submission) | DesktopIntent::Queue(submission) => {
+            // `[ui] prompt_queue` decides what a prompt sent while a run is
+            // live does: follow queues it for the next turn, steer injects it
+            // into the active run. `steer` falls back to the queue when the
+            // host cannot steer, so an unsupported backend behaves as follow.
+            // The explicit `Queue` intent stays a queue in either mode.
+            DesktopIntent::Submit(submission) => {
+                if self.state.prompt_queue == tact::config::PromptQueueMode::Steer {
+                    self.steer(submission)?;
+                } else {
+                    self.submit(submission)?;
+                }
+            }
+            DesktopIntent::Queue(submission) => {
                 self.submit(submission)?;
             }
             DesktopIntent::Steer(submission) => {
@@ -1805,6 +1817,68 @@ impl DesktopActor {
         Ok(())
     }
 
+    /// Flips busy-time Enter between queueing (`follow`) and steering
+    /// (`steer`), persists the choice to `[ui] prompt_queue` when a config
+    /// file exists, and reports both halves — the same contract as the TUI's
+    /// `/prompt-queue`.
+    fn toggle_prompt_queue(&mut self) {
+        use tact::config::PromptQueueMode;
+        let next = match self.state.prompt_queue {
+            PromptQueueMode::Follow => PromptQueueMode::Steer,
+            PromptQueueMode::Steer => PromptQueueMode::Follow,
+        };
+        self.state.prompt_queue = next;
+        let language = self.state.language;
+        let outcome =
+            if tact::config::try_settings().is_none_or(|settings| settings.config_path.is_none()) {
+                localized(language, "this session only", "仅本次会话").to_string()
+            } else {
+                match tact::config::persist_prompt_queue(next) {
+                    Ok(()) => localized(language, "saved to config", "已写入配置").to_string(),
+                    Err(error) => {
+                        let _ =
+                            self.events
+                                .urgent
+                                .send(DesktopEvent::Effect(DesktopEffect::Notify {
+                                    title: localized(language, "Prompt queue", "提示队列").into(),
+                                    body: format!(
+                                        "{} {error}",
+                                        localized(
+                                            language,
+                                            "Failed to save the prompt queue mode:",
+                                            "保存提示队列模式失败：",
+                                        )
+                                    ),
+                                }));
+                        self.publish(false);
+                        return;
+                    }
+                }
+            };
+        let body = match (language, next) {
+            (CatalogLocale::Zh, PromptQueueMode::Follow) => {
+                format!("提示队列：follow — 忙时输入等待当前任务结束（{outcome}）")
+            }
+            (CatalogLocale::Zh, PromptQueueMode::Steer) => {
+                format!("提示队列：steer — 忙时输入直接注入当前运行（{outcome}）")
+            }
+            (_, PromptQueueMode::Follow) => {
+                format!("Prompt queue: follow — busy input waits for the current task ({outcome})")
+            }
+            (_, PromptQueueMode::Steer) => {
+                format!("Prompt queue: steer — busy input joins the running task ({outcome})")
+            }
+        };
+        let _ = self
+            .events
+            .urgent
+            .send(DesktopEvent::Effect(DesktopEffect::Notify {
+                title: localized(language, "Prompt queue", "提示队列").into(),
+                body,
+            }));
+        self.publish(false);
+    }
+
     fn submit_now(&mut self, submission: Submission) -> Result<(), String> {
         if let Some(model) = submission.model.as_ref() {
             self.send_command(UserCommand::SetModel(model.clone()))?;
@@ -2066,7 +2140,7 @@ impl DesktopActor {
                 self.publish(false);
             }
             CommandId::Builtin(tact_catalog::BuiltinCommand::PromptQueue) => {
-                self.publish(false);
+                self.toggle_prompt_queue();
             }
             CommandId::Builtin(tact_catalog::BuiltinCommand::ModelSubagent) => {
                 let _ = self
@@ -3495,6 +3569,100 @@ mod tests {
         let queue = controller.snapshot().composer.queue.clone();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].text.as_ref(), "queued instead");
+        controller.shutdown().await.unwrap();
+    }
+
+    /// `[ui] prompt_queue` decides what a prompt sent while a run is live
+    /// does, the same switch the TUI carries: follow queues, steer injects.
+    /// `/prompt-queue` flips it at runtime.
+    #[tokio::test]
+    async fn steer_mode_makes_a_busy_submission_steer_and_prompt_queue_toggles_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let factory = FakeFactory::new().with_steer_support();
+        let (controller, _events) =
+            DesktopController::start_with_factory(config(tmp.path()), factory.clone()).unwrap();
+        wait_ready(&controller).await;
+        assert_eq!(
+            controller.snapshot().prompt_queue,
+            tact::config::PromptQueueMode::Follow,
+            "follow is the default busy-Enter policy"
+        );
+
+        controller
+            .dispatch(DesktopIntent::InvokeCommand {
+                id: CommandId::Builtin(tact_catalog::BuiltinCommand::PromptQueue),
+                args: CommandArguments::default(),
+            })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(
+            controller.snapshot().prompt_queue,
+            tact::config::PromptQueueMode::Steer,
+            "/prompt-queue flips the policy"
+        );
+
+        // Start a run, then submit while busy: in steer mode the submission
+        // reaches the live host instead of parking in the queue.
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "long task".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "change direction".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert!(
+            factory
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    UserCommand::SteerTask(text) if text == "change direction"
+                )),
+            "steer mode must route busy input into the active run"
+        );
+        assert!(
+            controller.snapshot().composer.queue.is_empty(),
+            "steer mode must not queue the prompt it steered"
+        );
+
+        // Flip back to follow: busy input queues again.
+        controller
+            .dispatch(DesktopIntent::InvokeCommand {
+                id: CommandId::Builtin(tact_catalog::BuiltinCommand::PromptQueue),
+                args: CommandArguments::default(),
+            })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(
+            controller.snapshot().prompt_queue,
+            tact::config::PromptQueueMode::Follow
+        );
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "follow up".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        let queue = controller.snapshot().composer.queue.clone();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text.as_ref(), "follow up");
         controller.shutdown().await.unwrap();
     }
 

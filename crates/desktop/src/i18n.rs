@@ -272,6 +272,8 @@ pub enum TextKey {
     Queued,
     PermissionRequired,
     RunningEscInterrupts,
+    /// Footer hint while running in steering mode: Enter steers the run.
+    RunningSteersEscInterrupts,
     SteerPlaceholder,
     You,
     ChatTab,
@@ -579,6 +581,7 @@ pub const ALL: &[TextKey] = &[
     TextKey::Queued,
     TextKey::PermissionRequired,
     TextKey::RunningEscInterrupts,
+    TextKey::RunningSteersEscInterrupts,
     TextKey::SteerPlaceholder,
     TextKey::You,
     TextKey::ChatTab,
@@ -1196,6 +1199,12 @@ pub fn text(locale: CatalogLocale, key: TextKey) -> &'static str {
         (CatalogLocale::Zh, TextKey::PermissionRequired) => "需要权限",
         (CatalogLocale::En, TextKey::RunningEscInterrupts) => "Running · Esc interrupts",
         (CatalogLocale::Zh, TextKey::RunningEscInterrupts) => "运行中 · Esc 中断",
+        (CatalogLocale::En, TextKey::RunningSteersEscInterrupts) => {
+            "Running · Enter steers · Esc interrupts"
+        }
+        (CatalogLocale::Zh, TextKey::RunningSteersEscInterrupts) => {
+            "运行中 · Enter 引导 · Esc 中断"
+        }
         (CatalogLocale::En, TextKey::SteerPlaceholder) => "Steer the run or queue a follow-up…",
         (CatalogLocale::Zh, TextKey::SteerPlaceholder) => "引导运行或排队后续消息…",
         (CatalogLocale::En, TextKey::You) => "You",

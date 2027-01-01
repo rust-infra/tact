@@ -895,3 +895,64 @@ fn the_running_spinner_keeps_turning_when_a_queued_prompt_takes_over(cx: &mut Te
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);
 }
+
+/// In steer mode a busy Enter injects the prompt into the live run, so the
+/// composer says so: the placeholder invites steering and the footer explains
+/// what Enter does. Follow mode keeps the plain running hint.
+#[gpui::test]
+fn steer_mode_rewrites_the_composer_hint_while_running(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    let language = window.update(|_, cx| root.read(cx).snapshot.language);
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.session.phase = SessionPhase::Running;
+            snapshot.prompt_queue = tact_desktop_core::PromptQueueMode::Steer;
+            this.snapshot = Arc::new(snapshot);
+            this.sync_prompt_state(cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let (placeholder, footer) = window.update(|_, cx| {
+        let prompt = root.read(cx).prompt.read(cx);
+        (prompt.placeholder_text(), prompt.footer_status_text())
+    });
+    assert_eq!(
+        placeholder.as_ref(),
+        i18n::text(language, TextKey::SteerPlaceholder),
+        "steer mode invites steering in the placeholder"
+    );
+    assert_eq!(
+        footer.as_deref(),
+        Some(i18n::text(language, TextKey::RunningSteersEscInterrupts)),
+        "the footer names what Enter does in steer mode"
+    );
+
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.prompt_queue = tact_desktop_core::PromptQueueMode::Follow;
+            this.snapshot = Arc::new(snapshot);
+            this.sync_prompt_state(cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let (placeholder, footer) = window.update(|_, cx| {
+        let prompt = root.read(cx).prompt.read(cx);
+        (prompt.placeholder_text(), prompt.footer_status_text())
+    });
+    assert_eq!(
+        placeholder.as_ref(),
+        prompt_bar_labels(language).placeholder.as_ref(),
+        "follow mode keeps the default placeholder"
+    );
+    assert_eq!(
+        footer.as_deref(),
+        Some(i18n::text(language, TextKey::RunningEscInterrupts)),
+        "follow mode keeps the plain running hint"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}

@@ -61,8 +61,9 @@ fn route_builtin(command: tact_catalog::BuiltinCommand, args: &CommandArguments)
         // The desktop transcript folds narration unconditionally; the verb
         // exists for the TUI, so the desktop answers it as a shell no-op.
         B::FoldCommentary => CommandRoute::Shell(CommandId::Builtin(command)),
-        // The desktop composer has explicit Queue/Steer actions; `/prompt-queue`
-        // is the TUI's busy-Enter switch, accepted as a shell no-op.
+        // `/prompt-queue` flips `[ui] prompt_queue` for both frontends: the
+        // desktop controller toggles the busy-Enter policy and persists it the
+        // same way the TUI does.
         B::PromptQueue => CommandRoute::Shell(CommandId::Builtin(command)),
         B::Balance => CommandRoute::User(UserCommand::QueryBalance),
         B::Stats => CommandRoute::Surface(SurfaceQuery::Stats),

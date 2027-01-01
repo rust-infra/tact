@@ -31,6 +31,8 @@ pub struct DesktopState {
     pub account_supported: bool,
     pub show_hook_output: bool,
     pub notifications: bool,
+    /// `[ui] prompt_queue` as last read or toggled in this session.
+    pub prompt_queue: tact::config::PromptQueueMode,
     pub voice_enabled: bool,
     pub voice_missing_api_key: bool,
     pub appearance: Appearance,
@@ -196,6 +198,10 @@ impl DesktopState {
             account_supported: settings.is_some() && tact_host::account::is_supported(),
             show_hook_output: config.show_hook_output,
             notifications: config.notifications,
+            prompt_queue: settings
+                .as_ref()
+                .map(|settings| settings.ui.prompt_queue)
+                .unwrap_or_default(),
             voice_enabled: settings
                 .as_ref()
                 .is_some_and(|settings| settings.voice.enabled),
@@ -645,6 +651,7 @@ impl DesktopState {
             account_supported: self.account_supported,
             show_hook_output: self.show_hook_output,
             notifications: self.notifications,
+            prompt_queue: self.prompt_queue,
             voice_enabled: self.voice_enabled,
             voice_missing_api_key: self.voice_missing_api_key,
             failure: self.failure.clone(),

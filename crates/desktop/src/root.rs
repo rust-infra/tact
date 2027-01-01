@@ -2659,8 +2659,16 @@ impl DesktopRoot {
             self.snapshot.session.phase,
             SessionPhase::Running | SessionPhase::Starting | SessionPhase::Opening
         );
-        let footer_status: Option<SharedString> =
-            running.then(|| SharedString::from(self.text(TextKey::RunningEscInterrupts)));
+        // In steer mode Enter injects the prompt into the live run, so the
+        // footer says what Enter does instead of only how to stop.
+        let steer = self.snapshot.prompt_queue == tact_desktop_core::PromptQueueMode::Steer;
+        let footer_status: Option<SharedString> = running.then(|| {
+            SharedString::from(self.text(if steer {
+                TextKey::RunningSteersEscInterrupts
+            } else {
+                TextKey::RunningEscInterrupts
+            }))
+        });
         let follow_ups = self
             .snapshot
             .composer
@@ -9646,7 +9654,16 @@ impl DesktopRoot {
         );
         self.prompt
             .update(cx, |prompt, cx| prompt.set_docked(docked, cx));
-        let labels = prompt_bar_labels(self.snapshot.language);
+        let mut labels = prompt_bar_labels(self.snapshot.language);
+        // While a run is live in steering mode, Enter steers instead of
+        // queueing; the placeholder says so before the reader types.
+        let running = matches!(
+            self.snapshot.session.phase,
+            SessionPhase::Running | SessionPhase::Starting | SessionPhase::Opening
+        );
+        if running && self.snapshot.prompt_queue == tact_desktop_core::PromptQueueMode::Steer {
+            labels.placeholder = SharedString::from(self.text(TextKey::SteerPlaceholder));
+        }
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_labels(labels, window, cx);
         });
