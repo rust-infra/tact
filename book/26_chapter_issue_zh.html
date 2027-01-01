@@ -853,6 +853,7 @@
 <li class="toc-l2"><a href="#118-2027-01-01--queued-%E6%8F%90%E7%A4%BA%E6%8E%A5%E7%AE%A1%E5%93%8D%E5%BA%94%E6%97%B6%E5%81%9C%E6%AD%A2%E6%8C%89%E9%92%AE%E7%9A%84%E8%BD%AC%E5%9C%88%E5%9B%BE%E6%A0%87%E4%BF%9D%E6%8C%81%E8%BD%AC%E5%8A%A8" title="118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动"><span class="toc-label">118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动</span></a></li>
 <li class="toc-l2"><a href="#119-2027-01-01--%E6%A1%8C%E9%9D%A2%E7%AB%AF%E6%8E%A5%E5%85%A5-ui-prompt_queue%E5%BF%99%E6%97%B6-enter-%E6%94%AF%E6%8C%81-steer" title="119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer"><span class="toc-label">119. 2027-01-01 — 桌面端接入 `[ui] prompt_queue`，忙时 Enter 支持 steer</span></a></li>
 <li class="toc-l2"><a href="#120-2027-01-01--acp-%E5%AE%A2%E6%88%B7%E7%AB%AF%E9%87%8C%E5%87%BA%E7%8E%B0%E7%A9%BA-thinking-%E8%A1%8C%E7%A9%BA%E6%88%96%E7%BA%AF%E7%A9%BA%E7%99%BD%E6%80%9D%E8%80%83%E5%9D%97%E4%B8%8D%E5%86%8D%E4%B8%8B%E5%8F%91" title="120. 2027-01-01 — ACP 客户端里出现空 thinking 行，空或纯空白思考块不再下发"><span class="toc-label">120. 2027-01-01 — ACP 客户端里出现空 thinking 行，空或纯空白思考块不再下发</span></a></li>
+<li class="toc-l2"><a href="#121-2027-01-01--%E5%8D%A0%E4%BD%8D-quote-space-reasoning-%E4%BB%8D%E6%89%93%E5%BC%80%E7%A9%BA-thinking-%E8%A1%8C" title="121. 2027-01-01 — 占位 &quot; &quot; reasoning 仍打开空 thinking 行"><span class="toc-label">121. 2027-01-01 — 占位 &quot; &quot; reasoning 仍打开空 thinking 行</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -26066,6 +26067,34 @@ thought 块；<code>finalize_thought</code> 虽然会跳过空文本的 <code>Ag
 <p><strong>Pointers：</strong><code>crates/tact-acp/src/lib.rs</code>
 （<code>should_forward_thought</code>、<code>ThinkingChunk::Delta</code> 分支、子代理
 <code>Thinking</code> 条目、resume 回放）。</p>
+<h2 id="121-2027-01-01--占位-quote-space-reasoning-仍打开空-thinking-行">121. 2027-01-01 — 占位 <code>" "</code> reasoning 仍打开空 thinking 行</h2>
+<p><strong>现象：</strong>第 120 条过滤了纯空白 reasoning 后，T3 Code 里仍出现
+<code>🧠 ""</code> 空 thinking 行。</p>
+<p><strong>根因：</strong>DeepSeek V4.1 Flash（经 OpenCode 网关）在部分工具调用步骤会把
+<code>reasoning_content</code> 流成字面量 <code>" "</code>（两个 token：<code>"</code> 与
+<code> "</code>，<code>reasoning_tokens = 2</code>）。引号不是空白，
+<code>trim().is_empty()</code> 判为有内容；OpenAI-compatible 适配器照常发出
+<code>ThinkingChunk</code>，<code>tact-acp</code> 再转成 <code>agent_thought_chunk</code>，
+客户端就画出空 thinking 行。有时该占位串还会作为真实思考的前缀出现。</p>
+<p><strong>决策：</strong><code>tact_llm::reasoning_has_words</code> 把空白与
+<code>"</code> 都视为“没有文字”。OpenAI-compatible 的
+<code>ThinkingStreamState</code> 在出现真实文字前丢弃这类占位 chunk（流式事件与最终
+<code>Thinking</code> block 都不再产生）；词间空格 / 换行仍保留。
+<code>tact-acp</code> 的 <code>should_forward_thought</code>、<code>finalize_thought</code>、
+子代理 thinking 与 <code>session/load</code> 回放改用同一谓词，旧会话重载也会跳过
+<code>" "</code> 占位块。</p>
+<p><strong>验证：</strong><code>cargo test -p tact_llm --features openai --lib</code>
+（新增 <code>openai_delta_drops_quote_space_placeholders_until_words</code>、
+<code>placeholder_reasoning_never_opens_a_thinking_block</code> 等）+ 
+<code>cargo test -p tact-acp --lib</code>（更新
+<code>blank_reasoning_chunks_do_not_open_a_thought</code>）+ 
+<code>cargo test -p tact-acp --test acp_session</code>。</p>
+<p><strong>Pointers：</strong><code>crates/tact_llm/src/content.rs</code>
+（<code>reasoning_has_words</code>）、
+<code>crates/tact_llm/src/openai/compatible/mod.rs</code>
+（<code>ThinkingStreamState</code>）、
+<code>crates/tact-acp/src/lib.rs</code>（thought 过滤路径）。</p>
+<hr />
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

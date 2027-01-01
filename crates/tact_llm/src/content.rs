@@ -195,6 +195,17 @@ pub struct StreamUsage {
     pub output_tokens: u32,
 }
 
+/// Whether reasoning text carries any visible words.
+///
+/// Some upstreams answer a tool-call step with a placeholder reasoning string
+/// made only of quote marks and spaces (DeepSeek V4.1 Flash behind the OpenCode
+/// gateway streams `" "` as two tokens). That is not reasoning: forwarding or
+/// persisting it leaves clients drawing an empty thinking row. Any character
+/// other than whitespace and `"` counts as a word.
+pub fn reasoning_has_words(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && c != '"')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

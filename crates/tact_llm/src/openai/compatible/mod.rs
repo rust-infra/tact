@@ -43,41 +43,66 @@ use secrecy::{ExposeSecret, Secret};
 use serde::{Deserialize, Serialize};
 use tact_agent_api::MessagePhase;
 
+/// Stream state for one OpenAI-compatible reasoning segment.
+///
+/// Some upstreams stream placeholder reasoning made only of quote marks and
+/// spaces (`" "`) before a tool call, sometimes as a prefix to real words.
+/// Those chunks are dropped until the thought has words, so they neither open
+/// a thinking row in a client nor get persisted as a thinking block. Once the
+/// thought has words, spacing inside it is forwarded verbatim.
+#[derive(Default)]
+struct ThinkingStreamState {
+    open: bool,
+    has_words: bool,
+}
+
+impl ThinkingStreamState {
+    fn delta(&mut self, reasoning: Option<&str>) -> Vec<ProviderProgress> {
+        let Some(reasoning) = reasoning.filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        if !self.has_words && !crate::reasoning_has_words(reasoning) {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(2);
+        if !self.open {
+            self.open = true;
+            events.push(ProviderProgress::Thinking(ThinkingChunk::Started));
+        }
+        self.has_words = true;
+        events.push(ProviderProgress::Thinking(ThinkingChunk::Delta(
+            reasoning.to_string(),
+        )));
+        events
+    }
+
+    fn finish(&mut self) -> Option<ProviderProgress> {
+        self.has_words = false;
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        Some(ProviderProgress::Thinking(ThinkingChunk::Finished))
+    }
+}
+
 /// Build UI events for one OpenAI-compatible stream delta.
 ///
 /// Reasoning is always emitted before content so a single SSE chunk that carries
 /// both fields still renders thinking above the answer.
 fn openai_delta_ui_events(
-    thinking_open: &mut bool,
+    thinking: &mut ThinkingStreamState,
     reasoning: Option<&str>,
     content: Option<&str>,
 ) -> Vec<ProviderProgress> {
-    let mut events = Vec::new();
-    if let Some(reasoning) = reasoning.filter(|s| !s.is_empty()) {
-        if !*thinking_open {
-            *thinking_open = true;
-            events.push(ProviderProgress::Thinking(ThinkingChunk::Started));
-        }
-        events.push(ProviderProgress::Thinking(ThinkingChunk::Delta(
-            reasoning.to_string(),
-        )));
-    }
+    let mut events = thinking.delta(reasoning);
     if let Some(content) = content.filter(|s| !s.is_empty()) {
-        if *thinking_open {
-            *thinking_open = false;
-            events.push(ProviderProgress::Thinking(ThinkingChunk::Finished));
+        if let Some(finished) = thinking.finish() {
+            events.push(finished);
         }
         events.push(ProviderProgress::TextDelta(content.to_string()));
     }
     events
-}
-
-fn finish_thinking_event(thinking_open: &mut bool) -> Option<ProviderProgress> {
-    if !*thinking_open {
-        return None;
-    }
-    *thinking_open = false;
-    Some(ProviderProgress::Thinking(ThinkingChunk::Finished))
 }
 
 /// Convert a `u64` token count to `u32`, saturating rather than truncating.
@@ -532,7 +557,7 @@ impl OpenAiAdapter {
         let mut token_usage: Option<TokenUsageInfo> = None;
         // OpenAI-compatible streams only expose reasoning deltas — synthesize
         // Started / Finished around the first and last reasoning fragment.
-        let mut thinking_open = false;
+        let mut thinking = ThinkingStreamState::default();
         // Whether the byte stream said it was finished. `[DONE]` is the
         // documented sentinel; compatible endpoints that omit it still send a
         // `finish_reason`, so either one counts.
@@ -562,7 +587,7 @@ impl OpenAiAdapter {
                         let delta = &choice.delta;
 
                         for event in openai_delta_ui_events(
-                            &mut thinking_open,
+                            &mut thinking,
                             delta.reasoning_content.as_deref(),
                             delta.content.as_deref(),
                         ) {
@@ -581,7 +606,7 @@ impl OpenAiAdapter {
 
                         // tool_calls
                         if !delta.tool_calls.is_empty()
-                            && let Some(finished) = finish_thinking_event(&mut thinking_open)
+                            && let Some(finished) = thinking.finish()
                         {
                             events.send(finished);
                         }
@@ -643,7 +668,7 @@ impl OpenAiAdapter {
             }
         }
 
-        if let Some(finished) = finish_thinking_event(&mut thinking_open) {
+        if let Some(finished) = thinking.finish() {
             events.send(finished);
         }
 
@@ -751,7 +776,7 @@ impl OpenAiAdapter {
         if let Some(msg) = message {
             // reasoning_content
             if let Some(reasoning) = msg.get("reasoning_content").and_then(|v| v.as_str())
-                && !reasoning.is_empty()
+                && crate::reasoning_has_words(reasoning)
             {
                 blocks.push(ContentBlock::Thinking {
                     thinking: reasoning.to_string(),
@@ -881,8 +906,8 @@ mod tests {
 
     #[test]
     fn openai_delta_emits_started_delta_then_finished_before_content() {
-        let mut open = false;
-        let events = openai_delta_ui_events(&mut open, Some("reason"), Some("answer"));
+        let mut thinking = ThinkingStreamState::default();
+        let events = openai_delta_ui_events(&mut thinking, Some("reason"), Some("answer"));
         assert!(matches!(
             events.as_slice(),
             [
@@ -892,13 +917,13 @@ mod tests {
                 ProviderProgress::TextDelta(c),
             ] if r == "reason" && c == "answer"
         ));
-        assert!(!open);
+        assert!(!thinking.open);
     }
 
     #[test]
     fn openai_delta_reasoning_only_leaves_thinking_open() {
-        let mut open = false;
-        let events = openai_delta_ui_events(&mut open, Some("think"), None);
+        let mut thinking = ThinkingStreamState::default();
+        let events = openai_delta_ui_events(&mut thinking, Some("think"), None);
         assert!(matches!(
             events.as_slice(),
             [
@@ -906,20 +931,23 @@ mod tests {
                 ProviderProgress::Thinking(ThinkingChunk::Delta(r)),
             ] if r == "think"
         ));
-        assert!(open);
-        let finished = finish_thinking_event(&mut open);
+        assert!(thinking.open);
+        let finished = thinking.finish();
         assert!(matches!(
             finished,
             Some(ProviderProgress::Thinking(ThinkingChunk::Finished))
         ));
-        assert!(!open);
-        assert!(finish_thinking_event(&mut open).is_none());
+        assert!(!thinking.open);
+        assert!(thinking.finish().is_none());
     }
 
     #[test]
     fn openai_delta_content_after_open_thinking_finishes_once() {
-        let mut open = true;
-        let events = openai_delta_ui_events(&mut open, None, Some("done"));
+        let mut thinking = ThinkingStreamState {
+            open: true,
+            has_words: true,
+        };
+        let events = openai_delta_ui_events(&mut thinking, None, Some("done"));
         assert!(matches!(
             events.as_slice(),
             [
@@ -927,15 +955,41 @@ mod tests {
                 ProviderProgress::TextDelta(c),
             ] if c == "done"
         ));
-        assert!(!open);
+        assert!(!thinking.open);
     }
 
     #[test]
     fn openai_delta_skips_empty_fields() {
-        let mut open = false;
-        let events = openai_delta_ui_events(&mut open, Some(""), Some(""));
+        let mut thinking = ThinkingStreamState::default();
+        let events = openai_delta_ui_events(&mut thinking, Some(""), Some(""));
         assert!(events.is_empty());
-        assert!(!open);
+        assert!(!thinking.open);
+    }
+
+    /// DeepSeek V4.1 Flash behind the OpenCode gateway streams `" "` as two
+    /// reasoning tokens for a tool-call step. Dropping those placeholder chunks
+    /// must leave no thinking event (and no open block) before the tool call.
+    #[test]
+    fn openai_delta_drops_placeholder_thoughts_before_tool_calls() {
+        let mut thinking = ThinkingStreamState::default();
+        assert!(openai_delta_ui_events(&mut thinking, Some("\""), None).is_empty());
+        assert!(openai_delta_ui_events(&mut thinking, Some(" \""), None).is_empty());
+        assert!(openai_delta_ui_events(&mut thinking, Some(" "), None).is_empty());
+        assert!(!thinking.open);
+        assert!(!thinking.has_words);
+        assert!(thinking.finish().is_none());
+
+        // Whitespace-only chunks between segments are dropped too.
+        let mut thinking = ThinkingStreamState::default();
+        assert!(openai_delta_ui_events(&mut thinking, Some("\n\n"), None).is_empty());
+        assert!(openai_delta_ui_events(&mut thinking, Some("hello"), None).len() == 2);
+        assert!(thinking.open);
+        // Once the thought has words, spacing after it is preserved.
+        let events = openai_delta_ui_events(&mut thinking, Some(" "), None);
+        assert!(matches!(
+            events.as_slice(),
+            [ProviderProgress::Thinking(ThinkingChunk::Delta(delta))] if delta == " "
+        ));
     }
 
     #[tokio::test]
@@ -1098,6 +1152,82 @@ mod truncated_stream_tests {
                 .any(|block| matches!(block, ContentBlock::Text { text } if text == "an answer")),
             "the streamed text must survive, got: {:?}",
             response.blocks
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<ProviderProgress>>);
+
+    impl ProviderProgressSink for RecordingSink {
+        fn send(&self, progress: ProviderProgress) {
+            self.0.lock().expect("sink lock").push(progress);
+        }
+    }
+
+    /// DeepSeek V4.1 Flash behind the OpenCode gateway streams `" "` as two
+    /// reasoning tokens (`"` then ` "`) before a tool call. That placeholder
+    /// must produce no thinking progress and no thinking block, or T3 Code
+    /// draws an empty `""` thinking row.
+    #[tokio::test]
+    async fn placeholder_reasoning_does_not_reach_the_response_or_progress() {
+        let server = MockServer::start().await;
+        let chunk = |value: serde_json::Value| format!("data: {value}\n\n");
+        let sse = [
+            chunk(serde_json::json!({
+                "choices": [{"delta": {"reasoning_content": "\""}}]
+            })),
+            chunk(serde_json::json!({
+                "choices": [{"delta": {"reasoning_content": " \""}}]
+            })),
+            chunk(serde_json::json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}
+                }]}}]
+            })),
+            chunk(serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let sink = RecordingSink::default();
+        let response = OpenAiAdapter::with_auth(
+            server.uri(),
+            SharedHttpClient::default(),
+            Arc::new(ApiKeyProvider::new("sk-test")),
+        )
+        .stream_completion(&body(), None, &sink)
+        .await
+        .expect("placeholder reasoning stream completes");
+        assert!(
+            !response
+                .blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Thinking { .. })),
+            "placeholder reasoning must not persist as a thinking block, got: {:?}",
+            response.blocks
+        );
+        assert!(
+            response
+                .blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. })),
+            "the tool call must survive, got: {:?}",
+            response.blocks
+        );
+        let progress = sink.0.lock().expect("sink lock");
+        assert!(
+            !progress
+                .iter()
+                .any(|event| matches!(event, ProviderProgress::Thinking(_))),
+            "placeholder reasoning must not emit thinking progress, got: {progress:?}"
         );
     }
 }

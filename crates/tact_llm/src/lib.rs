@@ -126,13 +126,13 @@ pub use client::{LlmClient, LlmProvider, LlmRequestBody, LlmResponse};
 #[cfg(feature = "legacy-tact")]
 pub use content::{
     ContentBlock, ContentBlockDelta, ImageSource, Message, MessageContent, MessageKind, Role,
-    StreamUsage,
+    StreamUsage, reasoning_has_words,
 };
 #[cfg(not(feature = "legacy-tact"))]
 #[allow(unused_imports)]
 pub(crate) use content::{
     ContentBlock, ContentBlockDelta, ImageSource, Message, MessageContent, MessageKind, Role,
-    StreamUsage,
+    StreamUsage, reasoning_has_words,
 };
 pub use endpoint::{Endpoint, EndpointError};
 #[cfg(feature = "legacy-tact")]

@@ -2293,11 +2293,12 @@ impl SessionActor {
                     .turn
                     .thought
                     .as_ref()
-                    .is_some_and(|thought| !thought.text.trim().is_empty());
-                // Blank reasoning chunks (providers stream a bare "\n" between
-                // segments) must not reach the client: they open an ACP thought
-                // block with no words in it, which clients like T3 Code draw as
-                // an empty `""` thinking row. Once the thought has words, keep
+                    .is_some_and(|thought| tact_llm::reasoning_has_words(&thought.text));
+                // Blank reasoning chunks (providers stream a bare "\n" or a
+                // quoted-space placeholder `" "` between segments) must not
+                // reach the client: they open an ACP thought block with no
+                // words in it, which clients like T3 Code draw as an empty
+                // `""` thinking row. Once the thought has words, keep
                 // forwarding so spacing and newlines survive.
                 if should_forward_thought(has_words, &text) {
                     let id = self.ensure_thought();
@@ -3785,7 +3786,7 @@ impl SessionActor {
             tact_protocol::SubagentTranscriptEntry::Thinking { text, .. } => {
                 // A blank thought would paint an empty thinking row in the
                 // client; skip it and keep the message id for the next one.
-                if !text.trim().is_empty() {
+                if tact_llm::reasoning_has_words(&text) {
                     self.send_on(
                         &child,
                         schema::SessionUpdate::AgentThought(
@@ -4021,7 +4022,7 @@ impl SessionActor {
         let Some(thought) = self.turn.thought.take() else {
             return;
         };
-        if thought.text.trim().is_empty() {
+        if !tact_llm::reasoning_has_words(&thought.text) {
             return;
         }
         self.send(schema::SessionUpdate::AgentThought(
@@ -4609,9 +4610,10 @@ fn permission_kind(label: &str) -> schema::PermissionOptionKind {
 ///
 /// A chunk with no words of its own is dropped until the thought has
 /// something to say; after that every non-empty chunk is kept so the
-/// spacing between words is preserved.
+/// spacing between words is preserved. Quote-only placeholders (`" "`) count
+/// as having no words, same as whitespace.
 fn should_forward_thought(has_words: bool, delta: &str) -> bool {
-    !delta.is_empty() && (has_words || !delta.trim().is_empty())
+    !delta.is_empty() && (has_words || tact_llm::reasoning_has_words(delta))
 }
 
 fn first_line(text: &str, max_chars: usize) -> String {
@@ -5127,7 +5129,7 @@ async fn replay_history(
                     schema::ImageContent::new(source.data.clone(), source.media_type.clone()),
                 )),
                 AgentContentBlock::Thinking { thinking, .. } => {
-                    if !thinking.trim().is_empty() {
+                    if tact_llm::reasoning_has_words(thinking) {
                         let id =
                             schema::MessageId::new(format!("replay-{index}-thought-{block_index}"));
                         send_update(
@@ -5214,20 +5216,22 @@ mod tests {
         }
     }
 
-    /// Providers stream reasoning as whitespace-only chunks between
-    /// segments. Forwarding one before any words arrive opens an ACP thought
-    /// block with nothing in it — T3 Code draws those as empty `""` thinking
-    /// rows. Leading blanks stay dropped; once the thought has words, spacing
-    /// inside it is preserved.
+    /// Providers stream reasoning as whitespace-only chunks between segments,
+    /// and DeepSeek V4.1 Flash can answer a tool step with a quote-space
+    /// placeholder streamed as `"` + ` "`. Forwarding any of those before
+    /// words arrive opens an ACP thought block with nothing in it — T3 Code
+    /// draws those as empty `""` thinking rows. Leading blanks/placeholders
+    /// stay dropped; once the thought has words, spacing inside it is
+    /// preserved.
     #[test]
     fn blank_reasoning_chunks_do_not_open_a_thought() {
-        let chunks = ["\n", "  ", "hello", " ", "world", "", "\n"];
+        let chunks = ["\n", "  ", "\"", " \"", "hello", " ", "world", "", "\n"];
         let mut has_words = false;
         let mut forwarded = Vec::new();
         for chunk in chunks {
             if should_forward_thought(has_words, chunk) {
                 forwarded.push(chunk);
-                if !chunk.trim().is_empty() {
+                if tact_llm::reasoning_has_words(chunk) {
                     has_words = true;
                 }
             }
@@ -5235,7 +5239,10 @@ mod tests {
         assert_eq!(forwarded, vec!["hello", " ", "world", "\n"]);
         assert!(!should_forward_thought(false, "\n\n"));
         assert!(!should_forward_thought(false, ""));
+        assert!(!should_forward_thought(false, "\" \""));
+        assert!(!should_forward_thought(false, "\""));
         assert!(should_forward_thought(true, " "));
+        assert!(should_forward_thought(true, "\""));
         assert!(!should_forward_thought(true, ""));
     }
 
