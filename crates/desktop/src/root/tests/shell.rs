@@ -174,13 +174,13 @@ fn desktop_root_renders_accessible_landmarks_with_nonzero_geometry(cx: &mut Test
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
-/// The Fork action lives under a finished answer and only appears when the
-/// pointer is over it: the transcript reads as prose until the reader points
-/// at one answer, and the button reserves no width until then.
+/// A finished final answer ends with its action bar: Fork, Copy and the two
+/// thumbs side by side at the bottom of the answer, always visible rather
+/// than hover-revealed.
 #[gpui::test]
-fn a_final_answer_reveals_fork_on_hover(cx: &mut TestAppContext) {
+fn a_final_answer_ends_with_fork_copy_and_feedback(cx: &mut TestAppContext) {
     let (root, window, shutdown, data_dir) = probe_root(cx);
-    // The row must be tall enough to paint, and tall enough to point at.
+    // The row must be tall enough to paint, and tall enough to click.
     window.simulate_resize(size(px(1280.), px(1200.)));
     let view = tact_desktop_core::TranscriptView::from_rows(vec![std::sync::Arc::new(
         tact_desktop_core::TranscriptRow {
@@ -211,34 +211,208 @@ fn a_final_answer_reveals_fork_on_hover(cx: &mut TestAppContext) {
     let row = window
         .debug_bounds("transcript-row-assistant-0")
         .expect("the answer is painted");
+    let bar = window
+        .debug_bounds("answer-actions-0")
+        .expect("the answer carries an action bar");
     let fork = window
         .debug_bounds("fork-from-answer-0")
         .expect("the answer carries a fork action");
+    let copy = window
+        .debug_bounds("copy-answer-0")
+        .expect("the answer carries a copy action");
+    let up = window
+        .debug_bounds("feedback-up-0")
+        .expect("the answer carries a thumbs-up action");
+    let down = window
+        .debug_bounds("feedback-down-0")
+        .expect("the answer carries a thumbs-down action");
 
-    // The row opted into hover at all, which is what decides whether the
-    // action is even built.
-    let offers = window.update(|_, cx| root.update(cx, |this, cx| this.row_offers_fork(1, cx)));
-    assert_eq!(offers, Some(true), "a finished answer offers Fork");
-
-    // Away from the row, the action is invisible.
-    let hidden = window.update(|_, cx| root.update(cx, |this, cx| this.hover_reveals_row(1, cx)));
-    assert_eq!(hidden, Some(false), "the action starts hidden");
-
-    // Pointing at the row reveals it.
-    window.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
-    window.update(|window, cx| window.draw(cx).clear(cx));
-    let revealed = window.update(|_, cx| root.update(cx, |this, cx| this.hover_reveals_row(1, cx)));
-    assert_eq!(
-        revealed,
-        Some(true),
-        "hovering the answer must reveal its fork action"
-    );
-
-    // And it sits inside the row, so it follows the answer it belongs to.
+    // The bar sits at the bottom of the answer: inside the row and after the
+    // prose, not up on the header line where Fork used to live.
     assert!(
-        fork.origin.y >= row.origin.y && fork.origin.y <= row.origin.y + row.size.height,
-        "the action belongs to its row: action={fork:?}, row={row:?}"
+        bar.origin.y > row.origin.y + px(20.),
+        "the action bar belongs to the bottom of the answer: bar={bar:?}, row={row:?}"
     );
+    assert!(
+        bar.origin.y + bar.size.height <= row.origin.y + row.size.height + px(1.),
+        "the action bar stays inside the answer's row: bar={bar:?}, row={row:?}"
+    );
+    // The four actions are laid out in one row, in reading order.
+    for (label, bounds) in [("fork", fork), ("copy", copy), ("up", up), ("down", down)] {
+        assert!(
+            (bounds.origin.y + bounds.size.height / 2. - (bar.origin.y + bar.size.height / 2.))
+                .abs()
+                <= px(2.),
+            "{label} sits on the bar's line: {label}={bounds:?}, bar={bar:?}"
+        );
+    }
+    assert!(fork.origin.x < copy.origin.x);
+    assert!(copy.origin.x < up.origin.x);
+    assert!(up.origin.x < down.origin.x);
+
+    // Copy writes the answer's markdown to the clipboard and flips the glyph
+    // to a check mark.
+    window.simulate_click(copy.center(), gpui::Modifiers::default());
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    let clipboard = window.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(
+        clipboard.as_deref(),
+        Some("the answer"),
+        "Copy copies the answer"
+    );
+    let copied = window.update(|_, cx| {
+        root.update(cx, |this, cx| {
+            this.transcript_cache
+                .rows_ref()
+                .values()
+                .find(|view| view.read(cx).row.id.value() == 1)
+                .map(|view| view.read(cx).copied)
+        })
+    });
+    assert_eq!(copied, Some(true), "Copy confirms itself with a check mark");
+
+    // The thumbs toggle on the row: the same thumb again clears it, the other
+    // thumb replaces it.
+    let up = window.debug_bounds("feedback-up-0").expect("thumbs-up");
+    window.simulate_click(up.center(), gpui::Modifiers::default());
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    let feedback = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            root.update(cx, |this, cx| {
+                this.transcript_cache
+                    .rows_ref()
+                    .values()
+                    .find(|view| view.read(cx).row.id.value() == 1)
+                    .map(|view| view.read(cx).feedback)
+            })
+        })
+    };
+    assert_eq!(
+        feedback(window),
+        Some(Some(AnswerFeedback::Up)),
+        "the thumbs-up records the mark on the row"
+    );
+    let down = window.debug_bounds("feedback-down-0").expect("thumbs-down");
+    window.simulate_click(down.center(), gpui::Modifiers::default());
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        feedback(window),
+        Some(Some(AnswerFeedback::Down)),
+        "the other thumb replaces the first"
+    );
+    let down = window
+        .debug_bounds("feedback-down-0")
+        .expect("thumbs-down again");
+    window.simulate_click(down.center(), gpui::Modifiers::default());
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        feedback(window),
+        Some(None),
+        "clicking the active thumb again clears it"
+    );
+
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// Fork, Copy and the two thumbs are icon-only, so hovering one shows a small
+/// hint naming the action — "Copy message" / "复制消息" on the copy glyph.
+#[gpui::test]
+fn answer_actions_name_themselves_on_hover(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.simulate_resize(size(px(1280.), px(1200.)));
+    let view = tact_desktop_core::TranscriptView::from_rows(vec![std::sync::Arc::new(
+        tact_desktop_core::TranscriptRow {
+            id: tact_desktop_core::RowId::new(1),
+            ordinal: 0,
+            loop_id: None,
+            time: None,
+            message_ordinal: Some(2),
+            body: tact_desktop_core::RowBody::Assistant(
+                tact_desktop_core::transcript::AssistantRow {
+                    markdown: "the answer".into(),
+                    status: tact_desktop_core::RowStatus::Success,
+                    suggestions: [].into(),
+                    phase: Some(MessagePhase::FinalAnswer),
+                },
+            ),
+        },
+    )]);
+    window.update(|_, cx| {
+        root.update(cx, |this, cx| {
+            set_transcript_session(this, "hover-hint-test", 1, &view, cx);
+        });
+    });
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    let language = window.update(|_, cx| root.read(cx).snapshot.language);
+
+    let actions = [
+        (
+            "fork-from-answer-0",
+            "answer-action-hint-fork",
+            TextKey::ForkFromHere,
+        ),
+        (
+            "copy-answer-0",
+            "answer-action-hint-copy",
+            TextKey::CopyMessage,
+        ),
+        (
+            "feedback-up-0",
+            "answer-action-hint-feedback-up",
+            TextKey::Helpful,
+        ),
+        (
+            "feedback-down-0",
+            "answer-action-hint-feedback-down",
+            TextKey::NotHelpful,
+        ),
+    ];
+    for (button_selector, hint_selector, key) in actions {
+        let button = match window.debug_bounds(button_selector) {
+            Some(bounds) => bounds,
+            None => panic!("{button_selector} is painted"),
+        };
+        // Nothing is shown while the pointer is away from the bar.
+        assert!(
+            window.debug_bounds(hint_selector).is_none(),
+            "{hint_selector} is a hover hint, not a permanent label"
+        );
+
+        // Resting the pointer on the button schedules the hint; it shows once
+        // the tooltip delay elapses.
+        window.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            window.debug_bounds(hint_selector).is_none(),
+            "{hint_selector} waits for the pointer to rest"
+        );
+        window
+            .cx
+            .background_executor
+            .advance_clock(Duration::from_millis(700));
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+
+        let label = i18n::text(language, key);
+        let hint = window
+            .debug_bounds(hint_selector)
+            .unwrap_or_else(|| panic!("{button_selector} must name itself \"{label}\" on hover"));
+        assert!(
+            hint.size.width > px(0.) && hint.size.height > px(0.),
+            "{hint_selector} paints a real label"
+        );
+
+        // Move the pointer off the bar so the next action starts a fresh hover.
+        window.simulate_mouse_move(point(px(8.), px(8.)), None, gpui::Modifiers::default());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window
+            .cx
+            .background_executor
+            .advance_clock(Duration::from_millis(700));
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    }
 
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);

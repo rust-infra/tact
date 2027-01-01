@@ -23,10 +23,10 @@ pub use cli::{
 pub use instruction_sources::{InstructionSource, InstructionSources};
 pub use types::{
     AgentSettings, AgentTomlConfig, GoalSettings, GoalTomlConfig, LlmSettings, LlmTomlConfig,
-    McpSettings, McpTomlConfig, ModelProfileToml, PermissionTomlConfig, PromptSuggestionMode,
-    ResolvedConfig, SubagentSettings, SubagentTomlConfig, TactTomlConfig, ToolSettings,
-    ToolsTomlConfig, UiSettings, UiTomlConfig, VisionImageSettings, VisionImageTomlConfig,
-    VoiceProvider, VoiceSettings, VoiceTomlConfig,
+    McpSettings, McpTomlConfig, ModelProfileToml, PermissionTomlConfig, PromptQueueMode,
+    PromptSuggestionMode, ResolvedConfig, SubagentSettings, SubagentTomlConfig, TactTomlConfig,
+    ToolSettings, ToolsTomlConfig, UiSettings, UiTomlConfig, VisionImageSettings,
+    VisionImageTomlConfig, VoiceProvider, VoiceSettings, VoiceTomlConfig,
 };
 
 use crate::utils::RwLockExt;
@@ -397,6 +397,19 @@ pub fn persist_fold_commentary(enabled: bool) -> anyhow::Result<()> {
     persist::update_ui_fold_commentary_in_toml(path, enabled)
 }
 
+/// Persist `ui.prompt_queue` to the loaded config file.
+///
+/// `mode` is written as its canonical snake_case name (`"follow"` /
+/// `"steer"`). Without a config file the choice stays session-only, reported
+/// as such by the caller — the same contract as [`persist_theme`].
+pub fn persist_prompt_queue(mode: PromptQueueMode) -> anyhow::Result<()> {
+    let settings = settings();
+    let path = settings.config_path.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("no config file to update (session-only prompt queue change)")
+    })?;
+    persist::update_ui_prompt_queue_in_toml(path, mode.as_str())
+}
+
 /// Persist `[agent].skill_disable` to the loaded config file.
 ///
 /// `names` is the complete set the catalog excludes, not a delta: the writer
@@ -614,6 +627,7 @@ pub(crate) mod test_support {
                 },
                 hook_output: super::types::UiSettings::DEFAULT_HOOK_OUTPUT,
                 fold_commentary: true,
+                prompt_queue: super::types::UiSettings::DEFAULT_PROMPT_QUEUE,
             },
             tools: super::types::ToolSettings {
                 bash_timeout_secs: super::types::ToolSettings::DEFAULT_BASH_TIMEOUT_SECS,

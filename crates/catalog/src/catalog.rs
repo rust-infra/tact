@@ -449,6 +449,7 @@ const fn group_for(command: BuiltinCommand) -> CommandGroup {
         | BuiltinCommand::Cancel
         | BuiltinCommand::SubagentCancel
         | BuiltinCommand::TryAgain
+        | BuiltinCommand::PromptQueue
         | BuiltinCommand::Balance => CommandGroup::Run,
         BuiltinCommand::Theme | BuiltinCommand::Lang => CommandGroup::Appearance,
         BuiltinCommand::Skill

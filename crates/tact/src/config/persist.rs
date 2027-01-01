@@ -105,6 +105,17 @@ pub(super) fn update_ui_fold_commentary_in_toml(path: &Path, enabled: bool) -> a
     })
 }
 
+/// Set `ui.prompt_queue` in `path` and rewrite the file.
+///
+/// `mode` is the canonical snake_case name (`follow` / `steer`), which is what
+/// `PromptQueueMode` deserializes back on the next launch.
+pub(super) fn update_ui_prompt_queue_in_toml(path: &Path, mode: &str) -> anyhow::Result<()> {
+    update_toml(path, &["ui"], |t| {
+        set_scalar(t, "prompt_queue", mode);
+        Ok(())
+    })
+}
+
 /// Set `agent.skill_disable` in `path` and rewrite the file.
 ///
 /// `names` is the whole list, not a delta — the key is replaced, so a partial
@@ -324,6 +335,39 @@ provider = "kimi"
 
         let cfg: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         assert_eq!(cfg["ui"]["hook_output"].as_bool(), Some(true));
+        assert_eq!(cfg["llm"]["provider"].as_str(), Some("kimi"));
+    }
+
+    #[test]
+    fn updates_ui_prompt_queue_keeping_the_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[ui]\ntheme = \"nord\"\nhook_output = false  # keep my comment\n",
+        )
+        .unwrap();
+
+        update_ui_prompt_queue_in_toml(&path, "steer").unwrap();
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        let cfg: toml::Value = updated.parse().unwrap();
+        assert_eq!(cfg["ui"]["prompt_queue"].as_str(), Some("steer"));
+        assert_eq!(cfg["ui"]["theme"].as_str(), Some("nord"));
+        assert_eq!(cfg["ui"]["hook_output"].as_bool(), Some(false));
+        assert!(updated.contains("# keep my comment"), "{updated}");
+    }
+
+    #[test]
+    fn ui_prompt_queue_is_created_when_the_table_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[llm]\nprovider = \"kimi\"\n").unwrap();
+
+        update_ui_prompt_queue_in_toml(&path, "follow").unwrap();
+
+        let cfg: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(cfg["ui"]["prompt_queue"].as_str(), Some("follow"));
         assert_eq!(cfg["llm"]["provider"].as_str(), Some("kimi"));
     }
 

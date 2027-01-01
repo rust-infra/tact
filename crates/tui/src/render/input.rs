@@ -452,6 +452,33 @@ mod render_tests {
     }
 
     #[test]
+    fn steer_mode_busy_submit_renders_no_pending_block() {
+        let mut app = make_app();
+        app.prompt_queue = tact::config::PromptQueueMode::Steer;
+        app.status = crate::widgets::state::Status::Planning;
+        app.queue_pending_message("should not be here".into(), "should not be here".into());
+        // Simulate a steer-mode submit dropping the legacy queue.
+        app.clear_pending_messages();
+        crate::handlers::submit_while_busy(&mut app, "steer now".into(), "steer now".into());
+
+        let backend = TestBackend::new(80, 5);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render_input_box(frame, Rect::new(0, 0, 80, 5), &mut app))
+            .expect("draw");
+
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            !text.contains(app.msgs().pending_submit_hint),
+            "steer mode must not show a queue hint: {text}"
+        );
+        assert!(
+            text.contains("Type a task"),
+            "input box still rendered: {text}"
+        );
+    }
+
+    #[test]
     fn input_box_pending_button_hidden_on_narrow_terminal() {
         let mut app = make_app();
         app.status = crate::widgets::state::Status::Planning;

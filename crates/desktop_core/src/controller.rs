@@ -399,6 +399,17 @@ struct PrefetchedSession {
     history: Option<Vec<String>>,
 }
 
+/// What an [`InitialSession`] resolves to against the loaded rail list.
+enum ProjectSelection {
+    /// A session this process already owns (visible or parked): bring it
+    /// back instead of starting a host, which would collide with its lock.
+    Adopt(String),
+    /// A concrete unlocked session to start a host for.
+    Resume(String),
+    /// Nothing concrete to pick; hand the selection to the host as-is.
+    Keep(InitialSession),
+}
+
 impl DesktopActor {
     async fn new(
         config: DesktopConfig,
@@ -736,7 +747,19 @@ impl DesktopActor {
                 }
                 self.start_session(InitialSession::ResumeLast).await?;
             }
-            DesktopIntent::Submit(submission) | DesktopIntent::Queue(submission) => {
+            // `[ui] prompt_queue` decides what a prompt sent while a run is
+            // live does: follow queues it for the next turn, steer injects it
+            // into the active run. `steer` falls back to the queue when the
+            // host cannot steer, so an unsupported backend behaves as follow.
+            // The explicit `Queue` intent stays a queue in either mode.
+            DesktopIntent::Submit(submission) => {
+                if self.state.prompt_queue == tact::config::PromptQueueMode::Steer {
+                    self.steer(submission)?;
+                } else {
+                    self.submit(submission)?;
+                }
+            }
+            DesktopIntent::Queue(submission) => {
                 self.submit(submission)?;
             }
             DesktopIntent::Steer(submission) => {
@@ -1162,9 +1185,65 @@ impl DesktopActor {
         // its transcript. Warm adoption above returns before this read, so a
         // repeated cross-project switch never pays for the store scan.
         self.refresh_sessions_inner().await?;
-        self.start_host(&project, initial).await?;
+        match self.resolve_project_selection(initial) {
+            ProjectSelection::Adopt(session_id) => {
+                if !self.adopt_session(&(project.id.clone(), session_id.clone())) {
+                    // The host was closed rather than parked (it never became
+                    // Ready); make a fresh one for the same row.
+                    self.start_host(&project, InitialSession::Resume(session_id))
+                        .await?;
+                }
+            }
+            ProjectSelection::Resume(session_id) => {
+                self.start_host(&project, InitialSession::Resume(session_id))
+                    .await?;
+            }
+            ProjectSelection::Keep(initial) => {
+                self.start_host(&project, initial).await?;
+            }
+        }
         self.publish(true);
         Ok(())
+    }
+
+    /// Pick the concrete session a project-open selection stands for.
+    ///
+    /// `ResumeLast` at the host is "newest active row", but taking a host lock
+    /// touches `updated_at`, so that row is very often one this process (the
+    /// visible session, or one the warm pool parks) or another window still
+    /// holds. Handing that id to a fresh host made "open project" fail with
+    /// "Session is locked by another Tact process" as soon as the project had
+    /// any history. The rail list has just been refreshed and already carries
+    /// both facts — rows locked by someone else are `locked`, rows this
+    /// process parks are in `hosts` — so resolve from it in the same
+    /// newest-first order: adopt a row we own, resume the newest free row,
+    /// and skip rows another process holds. With nothing usable, pass
+    /// `ResumeLast` through and let the host mint a fresh session.
+    fn resolve_project_selection(&self, initial: InitialSession) -> ProjectSelection {
+        if !matches!(initial, InitialSession::ResumeLast) {
+            return ProjectSelection::Keep(initial);
+        }
+        let Some(project_id) = self.project.as_ref().map(|project| project.id.clone()) else {
+            return ProjectSelection::Keep(initial);
+        };
+        let current = self.state.session.id.as_ref().map(|id| id.0.clone());
+        for item in self
+            .state
+            .sessions
+            .items
+            .iter()
+            .filter(|item| item.project_id == project_id)
+        {
+            if current.as_deref() == Some(item.id.as_str())
+                || self.hosts.contains(&(project_id.clone(), item.id.clone()))
+            {
+                return ProjectSelection::Adopt(item.id.clone());
+            }
+            if !item.locked {
+                return ProjectSelection::Resume(item.id.clone());
+            }
+        }
+        ProjectSelection::Keep(initial)
     }
 
     /// Whether a session start is still moving the window between hosts.
@@ -1195,6 +1274,16 @@ impl DesktopActor {
             .project
             .clone()
             .ok_or_else(|| "no project open".to_string())?;
+        // Resolve `ResumeLast` here, against the loaded rail list and this
+        // process's own hosts, so a row that is already owned (visible or
+        // parked) is brought back instead of being handed to a second host
+        // that would collide with its lock.
+        let initial = match self.resolve_project_selection(initial) {
+            ProjectSelection::Adopt(session_id) | ProjectSelection::Resume(session_id) => {
+                InitialSession::Resume(session_id)
+            }
+            ProjectSelection::Keep(initial) => initial,
+        };
         let parked_key = match &initial {
             InitialSession::Resume(session_id) => Some((project.id.clone(), session_id.clone())),
             _ => None,
@@ -1202,13 +1291,28 @@ impl DesktopActor {
         // Returning to a session that was left running restores it in place:
         // starting a second host for the same id would collide with the
         // session lock and lose the run.
-        if let Some(parked_key) = parked_key
-            && self.hosts.contains(&parked_key)
-        {
-            self.leave_current_session().await?;
-            self.adopt_session(&parked_key);
-            self.publish(true);
-            return Ok(());
+        if let Some(parked_key) = parked_key {
+            if self.hosts.contains(&parked_key) {
+                self.leave_current_session().await?;
+                self.adopt_session(&parked_key);
+                self.publish(true);
+                return Ok(());
+            }
+            // The same session is already in the window and healthy: there is
+            // nothing to resume, and tearing it down would only lose the run.
+            let visible = self
+                .state
+                .session
+                .id
+                .as_ref()
+                .is_some_and(|id| id.0 == parked_key.1)
+                && matches!(
+                    self.state.session.phase,
+                    SessionPhase::Ready | SessionPhase::Running
+                );
+            if visible && self.live.host.is_some() {
+                return Ok(());
+            }
         }
         self.leave_current_session().await?;
         self.state.begin_session_switch();
@@ -1713,6 +1817,68 @@ impl DesktopActor {
         Ok(())
     }
 
+    /// Flips busy-time Enter between queueing (`follow`) and steering
+    /// (`steer`), persists the choice to `[ui] prompt_queue` when a config
+    /// file exists, and reports both halves — the same contract as the TUI's
+    /// `/prompt-queue`.
+    fn toggle_prompt_queue(&mut self) {
+        use tact::config::PromptQueueMode;
+        let next = match self.state.prompt_queue {
+            PromptQueueMode::Follow => PromptQueueMode::Steer,
+            PromptQueueMode::Steer => PromptQueueMode::Follow,
+        };
+        self.state.prompt_queue = next;
+        let language = self.state.language;
+        let outcome =
+            if tact::config::try_settings().is_none_or(|settings| settings.config_path.is_none()) {
+                localized(language, "this session only", "仅本次会话").to_string()
+            } else {
+                match tact::config::persist_prompt_queue(next) {
+                    Ok(()) => localized(language, "saved to config", "已写入配置").to_string(),
+                    Err(error) => {
+                        let _ =
+                            self.events
+                                .urgent
+                                .send(DesktopEvent::Effect(DesktopEffect::Notify {
+                                    title: localized(language, "Prompt queue", "提示队列").into(),
+                                    body: format!(
+                                        "{} {error}",
+                                        localized(
+                                            language,
+                                            "Failed to save the prompt queue mode:",
+                                            "保存提示队列模式失败：",
+                                        )
+                                    ),
+                                }));
+                        self.publish(false);
+                        return;
+                    }
+                }
+            };
+        let body = match (language, next) {
+            (CatalogLocale::Zh, PromptQueueMode::Follow) => {
+                format!("提示队列：follow — 忙时输入等待当前任务结束（{outcome}）")
+            }
+            (CatalogLocale::Zh, PromptQueueMode::Steer) => {
+                format!("提示队列：steer — 忙时输入直接注入当前运行（{outcome}）")
+            }
+            (_, PromptQueueMode::Follow) => {
+                format!("Prompt queue: follow — busy input waits for the current task ({outcome})")
+            }
+            (_, PromptQueueMode::Steer) => {
+                format!("Prompt queue: steer — busy input joins the running task ({outcome})")
+            }
+        };
+        let _ = self
+            .events
+            .urgent
+            .send(DesktopEvent::Effect(DesktopEffect::Notify {
+                title: localized(language, "Prompt queue", "提示队列").into(),
+                body,
+            }));
+        self.publish(false);
+    }
+
     fn submit_now(&mut self, submission: Submission) -> Result<(), String> {
         if let Some(model) = submission.model.as_ref() {
             self.send_command(UserCommand::SetModel(model.clone()))?;
@@ -1972,6 +2138,9 @@ impl DesktopActor {
             // silently dropping the verb.
             CommandId::Builtin(tact_catalog::BuiltinCommand::FoldCommentary) => {
                 self.publish(false);
+            }
+            CommandId::Builtin(tact_catalog::BuiltinCommand::PromptQueue) => {
+                self.toggle_prompt_queue();
             }
             CommandId::Builtin(tact_catalog::BuiltinCommand::ModelSubagent) => {
                 let _ = self
@@ -3133,6 +3302,118 @@ mod tests {
         );
     }
 
+    /// Opening a project resolves `ResumeLast` against the rail list, not the
+    /// store's raw newest row.
+    ///
+    /// Taking a host lock touches `updated_at`, so the newest active row is
+    /// routinely one another window already holds. Handing that id to a fresh
+    /// host failed with "Session is locked by another Tact process" as soon as
+    /// the project had any history. The newest free session must win instead.
+    #[tokio::test]
+    async fn open_project_resumes_the_newest_session_not_locked_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let root = std::fs::canonicalize(tmp.path().join("project")).unwrap();
+        seed_sessions(&root, &["free-older", "locked-newest"]).await;
+        let store = open_sqlite_session_store(&root.join(".tact/tact.db"))
+            .await
+            .unwrap();
+        // The row inserted last is the newest; make that ordering explicit.
+        store
+            .touch_session("locked-newest", &root.display().to_string())
+            .await
+            .unwrap();
+        // A live lock held by another process, as a second Tact window leaves.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep helper");
+        let held = store
+            .try_lock_session("locked-newest", child.id())
+            .await
+            .expect("lock the newest row from another pid");
+
+        let factory = FakeFactory::new();
+        let config = DesktopConfig::load(tmp.path().join("app-data"))
+            .unwrap()
+            .with_initial_project(root)
+            .with_initial_session(InitialSession::ResumeLast);
+        let (controller, _events) =
+            DesktopController::start_with_factory(config, factory.clone()).unwrap();
+        wait_ready(&controller).await;
+        let snapshot = controller.snapshot();
+        assert!(
+            snapshot.failure.is_none(),
+            "opening a project must not report a lock failure: {:?}",
+            snapshot.failure
+        );
+        assert_eq!(
+            snapshot.session.id.as_ref().map(|id| id.0.as_str()),
+            Some("free-older"),
+            "the newest unlocked session must be resumed"
+        );
+        let log = factory.log.lock().unwrap().clone();
+        assert!(
+            log.iter().any(|entry| entry.ends_with(":free-older")),
+            "the host must open the free row: {log:?}"
+        );
+
+        controller.shutdown().await.unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        // The holder is gone, so the row is already stale and reclaimable;
+        // clear it explicitly so the temp database is left tidy.
+        store
+            .release_session_lock("locked-newest", child.id(), &held)
+            .await
+            .ok();
+    }
+
+    /// Opening the project that is already in the window brings its parked
+    /// session back instead of starting a second host for a row this process
+    /// still holds the lock on.
+    #[tokio::test]
+    async fn open_project_again_adopts_its_own_parked_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let root = std::fs::canonicalize(tmp.path().join("project")).unwrap();
+        seed_sessions(&root, &["s1"]).await;
+        let factory = FakeFactory::new();
+        let config = DesktopConfig::load(tmp.path().join("app-data"))
+            .unwrap()
+            .with_initial_project(root.clone())
+            .with_initial_session(InitialSession::Resume("s1".into()));
+        let (controller, _events) =
+            DesktopController::start_with_factory(config, factory.clone()).unwrap();
+        wait_ready(&controller).await;
+        let before = factory.log.lock().unwrap().len();
+
+        controller
+            .dispatch(DesktopIntent::OpenProject { root: root.clone() })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        wait_ready(&controller).await;
+
+        let snapshot = controller.snapshot();
+        assert!(
+            snapshot.failure.is_none(),
+            "re-opening the current project must not fail: {:?}",
+            snapshot.failure
+        );
+        assert_eq!(
+            snapshot.session.id.as_ref().map(|id| id.0.as_str()),
+            Some("s1"),
+            "the parked session must come back in the window"
+        );
+        let log = factory.log.lock().unwrap().clone();
+        assert_eq!(
+            log.len(),
+            before,
+            "the warm session must be adopted, not restarted: {log:?}"
+        );
+        controller.shutdown().await.unwrap();
+    }
+
     /// Forking opens the branch: the point of the command is to continue
     /// somewhere else, so landing back on the source would look like a no-op.
     /// A prompt queued behind a running turn keeps its attachments.
@@ -3288,6 +3569,100 @@ mod tests {
         let queue = controller.snapshot().composer.queue.clone();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].text.as_ref(), "queued instead");
+        controller.shutdown().await.unwrap();
+    }
+
+    /// `[ui] prompt_queue` decides what a prompt sent while a run is live
+    /// does, the same switch the TUI carries: follow queues, steer injects.
+    /// `/prompt-queue` flips it at runtime.
+    #[tokio::test]
+    async fn steer_mode_makes_a_busy_submission_steer_and_prompt_queue_toggles_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_project(tmp.path());
+        let factory = FakeFactory::new().with_steer_support();
+        let (controller, _events) =
+            DesktopController::start_with_factory(config(tmp.path()), factory.clone()).unwrap();
+        wait_ready(&controller).await;
+        assert_eq!(
+            controller.snapshot().prompt_queue,
+            tact::config::PromptQueueMode::Follow,
+            "follow is the default busy-Enter policy"
+        );
+
+        controller
+            .dispatch(DesktopIntent::InvokeCommand {
+                id: CommandId::Builtin(tact_catalog::BuiltinCommand::PromptQueue),
+                args: CommandArguments::default(),
+            })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(
+            controller.snapshot().prompt_queue,
+            tact::config::PromptQueueMode::Steer,
+            "/prompt-queue flips the policy"
+        );
+
+        // Start a run, then submit while busy: in steer mode the submission
+        // reaches the live host instead of parking in the queue.
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "long task".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "change direction".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert!(
+            factory
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    UserCommand::SteerTask(text) if text == "change direction"
+                )),
+            "steer mode must route busy input into the active run"
+        );
+        assert!(
+            controller.snapshot().composer.queue.is_empty(),
+            "steer mode must not queue the prompt it steered"
+        );
+
+        // Flip back to follow: busy input queues again.
+        controller
+            .dispatch(DesktopIntent::InvokeCommand {
+                id: CommandId::Builtin(tact_catalog::BuiltinCommand::PromptQueue),
+                args: CommandArguments::default(),
+            })
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        assert_eq!(
+            controller.snapshot().prompt_queue,
+            tact::config::PromptQueueMode::Follow
+        );
+        controller
+            .dispatch(DesktopIntent::Submit(Submission {
+                text: "follow up".into(),
+                attachments: Vec::new(),
+                model: None,
+                permission_mode: None,
+            }))
+            .unwrap();
+        controller.when_idle().await.unwrap();
+        let queue = controller.snapshot().composer.queue.clone();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text.as_ref(), "follow up");
         controller.shutdown().await.unwrap();
     }
 

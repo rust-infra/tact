@@ -43,6 +43,12 @@ pub enum TextKey {
     /// review action on a gate prompt.
     Verifying,
     CopyMessage,
+    /// Confirmation shown on an answer's Copy action after it fires.
+    Copied,
+    /// Thumbs-up label on a final answer.
+    Helpful,
+    /// Thumbs-down label on a final answer.
+    NotHelpful,
     Cancel,
     Confirm,
     Completed,
@@ -266,6 +272,8 @@ pub enum TextKey {
     Queued,
     PermissionRequired,
     RunningEscInterrupts,
+    /// Footer hint while running in steering mode: Enter steers the run.
+    RunningSteersEscInterrupts,
     SteerPlaceholder,
     You,
     ChatTab,
@@ -349,6 +357,9 @@ pub const ALL: &[TextKey] = &[
     TextKey::Review,
     TextKey::Verifying,
     TextKey::CopyMessage,
+    TextKey::Copied,
+    TextKey::Helpful,
+    TextKey::NotHelpful,
     TextKey::Cancel,
     TextKey::Confirm,
     TextKey::Completed,
@@ -570,6 +581,7 @@ pub const ALL: &[TextKey] = &[
     TextKey::Queued,
     TextKey::PermissionRequired,
     TextKey::RunningEscInterrupts,
+    TextKey::RunningSteersEscInterrupts,
     TextKey::SteerPlaceholder,
     TextKey::You,
     TextKey::ChatTab,
@@ -695,6 +707,12 @@ pub fn text(locale: CatalogLocale, key: TextKey) -> &'static str {
         (CatalogLocale::Zh, TextKey::Verifying) => "验收中",
         (CatalogLocale::En, TextKey::CopyMessage) => "Copy message",
         (CatalogLocale::Zh, TextKey::CopyMessage) => "复制消息",
+        (CatalogLocale::En, TextKey::Copied) => "Copied",
+        (CatalogLocale::Zh, TextKey::Copied) => "已复制",
+        (CatalogLocale::En, TextKey::Helpful) => "Helpful",
+        (CatalogLocale::Zh, TextKey::Helpful) => "有帮助",
+        (CatalogLocale::En, TextKey::NotHelpful) => "Not helpful",
+        (CatalogLocale::Zh, TextKey::NotHelpful) => "没帮助",
         (CatalogLocale::En, TextKey::Cancel) => "Cancel",
         (CatalogLocale::Zh, TextKey::Cancel) => "取消",
         (CatalogLocale::En, TextKey::Confirm) => "Confirm",
@@ -1181,6 +1199,12 @@ pub fn text(locale: CatalogLocale, key: TextKey) -> &'static str {
         (CatalogLocale::Zh, TextKey::PermissionRequired) => "需要权限",
         (CatalogLocale::En, TextKey::RunningEscInterrupts) => "Running · Esc interrupts",
         (CatalogLocale::Zh, TextKey::RunningEscInterrupts) => "运行中 · Esc 中断",
+        (CatalogLocale::En, TextKey::RunningSteersEscInterrupts) => {
+            "Running · Enter steers · Esc interrupts"
+        }
+        (CatalogLocale::Zh, TextKey::RunningSteersEscInterrupts) => {
+            "运行中 · Enter 引导 · Esc 中断"
+        }
         (CatalogLocale::En, TextKey::SteerPlaceholder) => "Steer the run or queue a follow-up…",
         (CatalogLocale::Zh, TextKey::SteerPlaceholder) => "引导运行或排队后续消息…",
         (CatalogLocale::En, TextKey::You) => "You",

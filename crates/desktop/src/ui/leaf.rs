@@ -12,9 +12,11 @@ use gpui::{
     Styled, StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, progress::ProgressCircle,
-    spinner::Spinner, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, spinner::Spinner,
+    v_flex,
 };
+
+use crate::theme;
 
 type EventHandler<E> = Rc<dyn Fn(&E, &mut Window, &mut App)>;
 
@@ -347,7 +349,9 @@ pub enum ContextCardEvent {
 #[derive(IntoElement)]
 pub struct ContextCard {
     id: SharedString,
+    name: Option<SharedString>,
     source: SharedString,
+    hook: bool,
     snippet: Option<SharedString>,
     relevance: Option<f32>,
     on_event: Option<EventHandler<ContextCardEvent>>,
@@ -357,11 +361,25 @@ impl ContextCard {
     pub fn new(id: impl Into<SharedString>, source: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
+            name: None,
             source: source.into(),
+            hook: false,
             snippet: None,
             relevance: None,
             on_event: None,
         }
+    }
+
+    /// The tool (or hook) name shown on the card's top row.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Whether this card is a hook context rather than a tool output.
+    pub fn hook(mut self, hook: bool) -> Self {
+        self.hook = hook;
+        self
     }
 
     pub fn snippet(mut self, snippet: impl Into<SharedString>) -> Self {
@@ -385,64 +403,121 @@ impl ContextCard {
 
 impl RenderOnce for ContextCard {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = theme::current(cx);
         let id = self.id.clone();
         let event = ContextCardEvent::Opened {
             id: self.id.clone(),
         };
         let handler = self.on_event;
+        let name = self.name.unwrap_or_else(|| self.source.clone());
+        let icon_bg = if self.hook {
+            cx.theme().success.opacity(0.14)
+        } else {
+            cx.theme().accent
+        };
+        let icon_fg = if self.hook {
+            cx.theme().success
+        } else {
+            cx.theme().primary
+        };
         let mut card = v_flex()
             .id(self.id)
             .debug_selector(move || format!("context-card-{id}"))
             .role(Role::Group)
             .aria_label(self.source.clone())
             .w_full()
-            .gap_1()
-            .rounded(px(8.))
+            .min_w_0()
+            .gap(px(7.))
+            .rounded(px(12.))
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
-            .p_2()
+            .shadow(crate::theme::floating_shadow(cx))
+            .p(px(12.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap(px(7.))
                     .child(
-                        Icon::new(IconName::File)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
+                        div()
+                            .flex_none()
+                            .size(px(20.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(icon_bg)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(icon_fg)
+                            .child(if self.hook { "H" } else { ">_" }),
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.source),
+                            .flex_none()
+                            .text_size(px(11.))
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(name),
                     )
                     .when_some(self.relevance, |row, relevance| {
                         row.child(
                             div()
                                 .flex_none()
-                                .text_xs()
+                                .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("{:.0}%", relevance * 100.0)),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(palette.faint)
+                            .child("↗"),
+                    ),
             )
+            .when(!self.source.is_empty(), |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(10.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.source),
+                )
+            })
             .when_some(self.snippet, |card, snippet| {
                 card.child(
                     div()
-                        .text_sm()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(6.))
+                        .bg(palette.code_bg)
+                        .px(px(8.))
+                        .py(px(7.))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(11.))
+                        .line_height(px(16.))
                         .text_color(cx.theme().foreground)
+                        .line_clamp(2)
                         .child(snippet),
                 )
             });
         if let Some(handler) = handler {
             card = card
                 .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().accent.opacity(0.6)))
+                .hover(|style| {
+                    style
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().secondary)
+                })
                 .on_click(move |_: &ClickEvent, window, cx| handler(&event, window, cx));
         }
         card
@@ -498,11 +573,26 @@ impl ContextUsage {
     }
 }
 
-/// A context-window meter with a token breakdown.
+/// `82806` -> `"82,806"` for token counts in the context card.
+pub(crate) fn format_tokens(tokens: u64) -> String {
+    let digits = tokens.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A context-window card: usage figure, bar, token breakdown, window line.
 #[derive(IntoElement)]
 pub struct ContextMeter {
     id: ElementId,
     label: SharedString,
+    window_label: SharedString,
+    stat_labels: [SharedString; 4],
     usage: ContextUsage,
 }
 
@@ -511,6 +601,13 @@ impl ContextMeter {
         Self {
             id: id.into(),
             label: "Context".into(),
+            window_label: "Context window".into(),
+            stat_labels: [
+                "Prompt".into(),
+                "Completion".into(),
+                "Cached".into(),
+                "Reasoning".into(),
+            ],
             usage: usage.clone(),
         }
     }
@@ -519,11 +616,37 @@ impl ContextMeter {
         self.label = label.into();
         self
     }
+
+    /// Label for the trailing window-limit row.
+    pub fn window_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.window_label = label.into();
+        self
+    }
+
+    /// Localized labels for the four token breakdown cells.
+    pub fn stat_labels(
+        mut self,
+        prompt: impl Into<SharedString>,
+        completion: impl Into<SharedString>,
+        cached: impl Into<SharedString>,
+        reasoning: impl Into<SharedString>,
+    ) -> Self {
+        self.stat_labels = [
+            prompt.into(),
+            completion.into(),
+            cached.into(),
+            reasoning.into(),
+        ];
+        self
+    }
 }
 
 impl RenderOnce for ContextMeter {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = theme::current(cx);
+        let known = self.usage.limit > 0;
         let ratio = self.usage.ratio();
+        let percent = (ratio * 100.0).round() as u32;
         let tone = if ratio >= 0.85 {
             cx.theme().danger
         } else if ratio >= 0.65 {
@@ -531,74 +654,174 @@ impl RenderOnce for ContextMeter {
         } else {
             cx.theme().primary
         };
-        let ring = ProgressCircle::new(ElementId::Name("context-usage".into()))
-            .value(ratio * 100.0)
-            .color(tone)
-            .xsmall();
+        let pill = if known {
+            div()
+                .flex_none()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(px(10.))
+                .font_semibold()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(tone.opacity(0.12))
+                .text_color(tone)
+                .child(format!("{percent}%"))
+        } else {
+            div()
+                .flex_none()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(px(10.))
+                .font_semibold()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(cx.theme().muted)
+                .text_color(cx.theme().muted_foreground)
+                .child("—")
+        };
+        let limit_suffix = if known {
+            format!("/ {}", format_tokens(self.usage.limit))
+        } else {
+            "tokens".to_string()
+        };
+        let stat = |label: SharedString, value: Option<u64>, cx: &App| {
+            let value = value.unwrap_or(0);
+            let zero = value == 0;
+            v_flex()
+                .min_w(px(0.))
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .when(zero, |value| {
+                            value
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.faint)
+                        })
+                        .when(!zero, |value| {
+                            value.font_semibold().text_color(cx.theme().foreground)
+                        })
+                        .child(format_tokens(value)),
+                )
+        };
+        let window_value = if known {
+            format_tokens(self.usage.limit)
+        } else {
+            "—".to_string()
+        };
         v_flex()
             .id(self.id)
             .role(Role::Group)
             .aria_label(self.label.clone())
             .w_full()
-            .gap_1()
+            .min_w(px(0.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow(crate::theme::floating_shadow(cx))
+            .p(px(14.))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
-                    .gap_2()
-                    .child(ring)
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(self.label),
-                            )
-                            .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} / {}", self.usage.used, self.usage.limit)),
-                            ),
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .text_color(palette.faint)
+                            .child(self.label),
+                    )
+                    .child(pill),
+            )
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .mt(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_semibold()
+                            .line_height(px(26.))
+                            .text_color(cx.theme().foreground)
+                            .child(format_tokens(self.usage.used)),
                     )
                     .child(
                         div()
-                            .flex_none()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(tone)
-                            .child(format!("{:.0}%", ratio * 100.0)),
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(limit_suffix),
                     ),
             )
-            .when(
-                self.usage.input.is_some()
-                    || self.usage.output.is_some()
-                    || self.usage.reasoning.is_some()
-                    || self.usage.cached.is_some(),
-                |meter| {
-                    meter.child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .text_xs()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(5.))
+                    .mt(px(12.))
+                    .rounded_full()
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ratio))
+                            .rounded_full()
+                            .bg(tone),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.))
+                    .mt(px(14.))
+                    .mb(px(12.))
+                    .bg(cx.theme().border),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(2)
+                    .gap_x(px(12.))
+                    .gap_y(px(10.))
+                    .child(stat(self.stat_labels[0].clone(), self.usage.input, cx))
+                    .child(stat(self.stat_labels[1].clone(), self.usage.output, cx))
+                    .child(stat(self.stat_labels[2].clone(), self.usage.cached, cx))
+                    .child(stat(self.stat_labels[3].clone(), self.usage.reasoning, cx)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .mt(px(12.))
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
-                            .when_some(self.usage.input, |row, tokens| {
-                                row.child(div().child(format!("in {tokens}")))
-                            })
-                            .when_some(self.usage.output, |row, tokens| {
-                                row.child(div().child(format!("out {tokens}")))
-                            })
-                            .when_some(self.usage.cached, |row, tokens| {
-                                row.child(div().child(format!("cached {tokens}")))
-                            })
-                            .when_some(self.usage.reasoning, |row, tokens| {
-                                row.child(div().child(format!("reasoning {tokens}")))
-                            }),
+                            .child(self.window_label),
                     )
-                },
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .text_color(cx.theme().foreground)
+                            .child(window_value),
+                    ),
             )
     }
 }

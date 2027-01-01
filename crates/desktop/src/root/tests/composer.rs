@@ -754,3 +754,205 @@ fn mention_suggestions_scroll_past_their_cap(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(data_dir);
     let _ = std::fs::remove_dir_all(project);
 }
+
+/// A multi-line draft — a quoted selection from Ask/Explain/Rewrite, a pasted
+/// paragraph — grows the editor through its auto-grow rows and takes the
+/// composer frame with it, instead of painting past the frame and over the
+/// footer. Past the row cap the editor scrolls inside the frame.
+#[gpui::test]
+fn a_multi_line_draft_stays_inside_the_composer_frame(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.simulate_resize(size(px(1280.), px(840.)));
+    window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let single_editor = window
+        .debug_bounds("prompt-bar-editor")
+        .expect("prompt editor");
+    let single_frame = window
+        .debug_bounds("composer-frame")
+        .expect("composer frame");
+
+    let long = "Ask: Advertising/soliciting: any domestic channel promoting a way to buy BTC is itself illegal, which is why you'll mostly encounter grey Telegram/O(K)OTC-style operators — a high-fraud, high-risk category.\n\
+                Legal retail way to obtain BTC exposure: none in mainland China.\n\
+                If you already hold BTC: self-custody is not itself a listed criminal offence.\n\
+                What is actually available\n\
+                line five\nline six\nline seven\nline eight";
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            this.prompt.update(cx, |prompt, cx| {
+                prompt.set_draft(long, window, cx);
+                prompt.focus(window, cx);
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let editor = window
+        .debug_bounds("prompt-bar-editor")
+        .expect("prompt editor");
+    let frame = window
+        .debug_bounds("composer-frame")
+        .expect("composer frame");
+    let send = window
+        .debug_bounds("prompt-bar-send-control")
+        .expect("send control");
+
+    assert!(
+        editor.size.height > single_editor.size.height,
+        "the editor grows with its rows: single={single_editor:?}, multi={editor:?}"
+    );
+    assert!(
+        frame.size.height > single_frame.size.height,
+        "the composer frame grows with the editor: single={single_frame:?}, multi={frame:?}"
+    );
+    assert!(
+        editor.origin.y + editor.size.height <= frame.origin.y + frame.size.height,
+        "the editor stays inside the composer frame: editor={editor:?}, frame={frame:?}"
+    );
+    assert!(
+        send.origin.y >= editor.origin.y + editor.size.height,
+        "the footer sits below the grown editor: editor={editor:?}, send={send:?}"
+    );
+    assert!(
+        editor.size.height <= px(5. * 30.),
+        "auto-grow caps at five rows so a long draft scrolls: editor={editor:?}"
+    );
+
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// The stop control's spinner keeps turning while a run is live, and a
+/// queued prompt taking over restarts it: the Ready commit and the queue-flush
+/// commit can land in the same frame, so the composer never paints a
+/// non-running frame between the two runs.
+#[gpui::test]
+fn the_running_spinner_keeps_turning_when_a_queued_prompt_takes_over(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.session.phase = SessionPhase::Running;
+            this.snapshot = Arc::new(snapshot);
+            this.prompt.update(cx, |prompt, cx| {
+                prompt.set_progress(ProgressState::Running, cx);
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        window.debug_bounds("prompt-bar-stop-spinner").is_some(),
+        "the running composer paints the stop spinner"
+    );
+    let start = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    window
+        .cx
+        .background_executor
+        .advance_clock(Duration::from_millis(40));
+    window.run_until_parked();
+    let after_tick = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    assert!(
+        after_tick > start,
+        "the spinner repaints while a run is live: {start} -> {after_tick}"
+    );
+
+    // The previous run ends and the queued prompt starts within one frame:
+    // the composer goes Pending -> Running without being drawn in between.
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.session.phase = SessionPhase::Running;
+            this.snapshot = Arc::new(snapshot);
+            this.prompt.update(cx, |prompt, cx| {
+                prompt.set_progress(ProgressState::Pending, cx);
+                prompt.set_progress(ProgressState::Running, cx);
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let restarted = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    assert_eq!(
+        restarted, 0,
+        "the queued prompt's run starts a fresh spinner clock"
+    );
+    window
+        .cx
+        .background_executor
+        .advance_clock(Duration::from_millis(40));
+    window.run_until_parked();
+    let after = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    assert!(
+        after > restarted,
+        "the queued prompt's spinner keeps turning: {restarted} -> {after}"
+    );
+    assert!(
+        window.debug_bounds("prompt-bar-stop-spinner").is_some(),
+        "the queued prompt still shows the spinner"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// In steer mode a busy Enter injects the prompt into the live run, so the
+/// composer says so: the placeholder invites steering and the footer explains
+/// what Enter does. Follow mode keeps the plain running hint.
+#[gpui::test]
+fn steer_mode_rewrites_the_composer_hint_while_running(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    let language = window.update(|_, cx| root.read(cx).snapshot.language);
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.session.phase = SessionPhase::Running;
+            snapshot.prompt_queue = tact_desktop_core::PromptQueueMode::Steer;
+            this.snapshot = Arc::new(snapshot);
+            this.sync_prompt_state(cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let (placeholder, footer) = window.update(|_, cx| {
+        let prompt = root.read(cx).prompt.read(cx);
+        (prompt.placeholder_text(), prompt.footer_status_text())
+    });
+    assert_eq!(
+        placeholder.as_ref(),
+        i18n::text(language, TextKey::SteerPlaceholder),
+        "steer mode invites steering in the placeholder"
+    );
+    assert_eq!(
+        footer.as_deref(),
+        Some(i18n::text(language, TextKey::RunningSteersEscInterrupts)),
+        "the footer names what Enter does in steer mode"
+    );
+
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.prompt_queue = tact_desktop_core::PromptQueueMode::Follow;
+            this.snapshot = Arc::new(snapshot);
+            this.sync_prompt_state(cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let (placeholder, footer) = window.update(|_, cx| {
+        let prompt = root.read(cx).prompt.read(cx);
+        (prompt.placeholder_text(), prompt.footer_status_text())
+    });
+    assert_eq!(
+        placeholder.as_ref(),
+        prompt_bar_labels(language).placeholder.as_ref(),
+        "follow mode keeps the default placeholder"
+    );
+    assert_eq!(
+        footer.as_deref(),
+        Some(i18n::text(language, TextKey::RunningEscInterrupts)),
+        "follow mode keeps the plain running hint"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}

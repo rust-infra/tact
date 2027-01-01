@@ -607,11 +607,17 @@ activation；写操作则在 driver 中与活动 Runner 串行化。</p>
 <tr>
 <td><strong><code>SubmitTask</code></strong></td>
 <td>Insert 模式 Enter、slash 命令、<code>@</code> 文件选择器提交 ——
-<strong>Planning/Executing 期间 Enter 改为排队</strong>（Codex
-风格"当前任务结束后提交"，见 §6.6）</td>
+<strong>Planning/Executing 期间 Enter 按 <code>[ui] prompt_queue</code> 处理</strong>：默认
+<code>follow</code> 排队（Codex 风格"当前任务结束后提交"，见 §6.6），
+<code>steer</code> 则改发 <code>SteerTask</code>（见 §6.6 的 steer 说明）</td>
 <td>重置 <code>tool_use_counter</code>、调用
 <code>begin_user_turn()</code> 轮换已取消 token、<code>build_user_message</code>、<code>agent_loop</code>；仅
 loop 成功且未取消时发出 <code>TaskComplete</code></td>
+</tr>
+<tr>
+<td><strong><code>SteerTask</code></strong></td>
+<td><code>[ui] prompt_queue = "steer"</code> 时的忙时 Enter（或外部客户端显式 steer）</td>
+<td>Host 侧 <code>try_handle_immediate</code> 把消息放入 steer inbox；当前请求完成后、下一次模型请求前由 context policy 注入。空闲时退化为下一轮 <code>SubmitTask</code></td>
 </tr>
 <tr>
 <td><strong><code>Cancel</code></strong></td>
@@ -1469,6 +1475,19 @@ noop 提示），与功能引入前完全一致；被 <code>/cancel</code>
 结束的任务同样会触发排队消息的自动提交（与任务自然结束相同）。字符长度校验在入队时执行，超长消息不会进入队列。排队状态位于
 <code>widgets/state/app/pending.rs</code>；排队块自行绘制背景（无残影，见
 Ch 26 2026-08-16 条目）。</p>
+<p><strong>忙时 Enter 的 <code>steer</code> 模式（2026-12-28）：</strong>
+<code>[ui] prompt_queue</code>（默认 <code>follow</code>）与 <code>/prompt-queue</code>
+共同决定忙时 Enter 的派发方式。<code>follow</code> 保持上面的
+<code>App.pending_messages</code> 队列；<code>steer</code> 下忙时提交不排队，而是由
+<code>handlers::skills::submit_while_busy</code> 走 <code>SteerTask</code> 路径：
+输入历史记录、用户气泡在本地回显、写入 trajectory（不开启新 turn，也不递增
+<code>⟳</code> 用户回合计数）、清掉上一回合的 prompt suggestions，然后发送
+<code>UserCommand::SteerTask</code>。Host 侧（<code>tact_host/src/driver.rs</code>）
+把 <code>SteerTask</code> 放进 agent 的 steer inbox，由 context policy 在下一次模型请求前
+注入；空闲时按下一轮 <code>SubmitTask</code> 处理。因为 steer 不走 pending 队列，输入框上方
+不会出现排队提示行。两种模式互斥切换，<code>/prompt-queue</code> 翻转后经
+<code>App::persist_prompt_queue_choice</code> 写回 <code>[ui] prompt_queue</code>
+（无配置文件时只在本会话生效），中英文各有一条播报。</p>
 <h3 id="67-markdown">6.7 Markdown</h3>
 <p><code>render/pulldown.rs</code> 经 <code>pulldown-cmark</code> 0.13
 事件循环（<code>TextWriter</code> 式状态机）转换 assistant

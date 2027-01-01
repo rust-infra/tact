@@ -301,6 +301,15 @@ impl App {
         }
     }
 
+    /// Record a steer in the active turn, without opening a new ledger turn.
+    pub(crate) fn record_trajectory_steer(&mut self, prompt: &str) {
+        self.trajectory
+            .push_steer(prompt.to_string(), Some(now_label()));
+        if self.on_trajectory_page() {
+            self.select_latest_trajectory_record();
+        }
+    }
+
     /// Open a turn while restoring, without claiming an arrival time.
     ///
     /// The transcript stores no timestamp, so this cannot reuse the live path's

@@ -6404,9 +6404,9 @@ dependencies = [
 
 [[package]]
 name = "pathfinder_simd"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4500030c302e4af1d423f36f3b958d1aecb6c04184356ed5a833bf6b60435777"
+checksum = "866282e66a5609f51217181eecb81cf4f2bf78c79d41b662f9cf711e0fcb60ff"
 dependencies = [
  "rustc_version",
 ]
@@ -9234,7 +9234,7 @@ dependencies = [
 
 [[package]]
 name = "tact"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9284,7 +9284,7 @@ dependencies = [
 
 [[package]]
 name = "tact-acp"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -9307,7 +9307,7 @@ dependencies = [
 
 [[package]]
 name = "tact-desktop"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9332,7 +9332,7 @@ dependencies = [
 
 [[package]]
 name = "tact-ui"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9352,7 +9352,7 @@ dependencies = [
 
 [[package]]
 name = "tact_agent_api"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -9364,7 +9364,7 @@ dependencies = [
 
 [[package]]
 name = "tact_agent_core"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -9376,7 +9376,7 @@ dependencies = [
 
 [[package]]
 name = "tact_agent_sdk"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -9392,14 +9392,14 @@ dependencies = [
 
 [[package]]
 name = "tact_catalog"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "strum 0.27.2",
 ]
 
 [[package]]
 name = "tact_desktop_core"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -9426,7 +9426,7 @@ dependencies = [
 
 [[package]]
 name = "tact_eval"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9451,7 +9451,7 @@ dependencies = [
 
 [[package]]
 name = "tact_host"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9469,7 +9469,7 @@ dependencies = [
 
 [[package]]
 name = "tact_llm"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "anyhow",
  "async-openai 0.20.0",
@@ -10058,7 +10058,7 @@ dependencies = [
 
 [[package]]
 name = "tool_refactor_macros"
-version = "2.0.10"
+version = "2.0.11"
 dependencies = [
  "proc-macro2",
  "quote",

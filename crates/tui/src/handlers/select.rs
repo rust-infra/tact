@@ -1121,6 +1121,25 @@ mod tests {
     /// draws, but the resolver reads `zh` back — a label in the file would be a
     /// silent no-op on the next launch.
     #[tokio::test(flavor = "multi_thread")]
+    async fn prompt_queue_toggle_writes_ui_prompt_queue() {
+        let _lock = MODELS_TEST_LOCK.lock().await;
+        let (_temp_dir, path) = install_models_config_with_path(vec![], "kimi-k2.5", 0);
+        let mut app = make_app();
+        app.set_ui_config_path(Some(path.clone()));
+
+        let outcome = crate::handlers::execute_palette_command(&mut app, "prompt-queue");
+
+        assert!(outcome.handled);
+        assert_eq!(app.prompt_queue, tact::config::PromptQueueMode::Steer);
+        let config = std::fs::read_to_string(&path).unwrap();
+        assert!(config.contains("prompt_queue = \"steer\""), "{config}");
+        assert!(
+            config.contains("[llm.providers.kimi]"),
+            "a [ui] write must not disturb the tables around it:\n{config}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn confirming_save_writes_the_locale_tag_and_leaves_the_other_tables() {
         let _lock = MODELS_TEST_LOCK.lock().await;
         let (_temp_dir, path) = install_models_config_with_path(vec![], "kimi-k2.5", 0);
@@ -1215,6 +1234,7 @@ mod tests {
                 },
                 hook_output: true,
                 fold_commentary: true,
+                prompt_queue: tact::config::PromptQueueMode::Follow,
             },
             tools: tact::config::ToolSettings {
                 bash_timeout_secs: tact::config::ToolSettings::DEFAULT_BASH_TIMEOUT_SECS,

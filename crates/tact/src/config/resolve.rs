@@ -6,9 +6,9 @@ use super::{
     cli::CliArgs,
     instruction_sources::InstructionSources,
     types::{
-        AgentSettings, GoalSettings, LlmSettings, McpSettings, PromptSuggestionMode,
-        ProviderEntryToml, ResolvedConfig, SubagentSettings, TactTomlConfig, ToolSettings,
-        UiSettings, VisionImageSettings, VoiceProvider, VoiceSettings,
+        AgentSettings, GoalSettings, LlmSettings, McpSettings, PromptQueueMode,
+        PromptSuggestionMode, ProviderEntryToml, ResolvedConfig, SubagentSettings, TactTomlConfig,
+        ToolSettings, UiSettings, VisionImageSettings, VoiceProvider, VoiceSettings,
     },
 };
 use crate::permission::PermissionMode;
@@ -592,6 +592,7 @@ struct NonLlmSettings {
     vision_image: VisionImageSettings,
     hook_output: bool,
     fold_commentary: bool,
+    prompt_queue: PromptQueueMode,
     bash_timeout_secs: u64,
     bash_nice: i32,
     rtk_filter: bool,
@@ -713,6 +714,13 @@ fn resolve_non_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<
         .fold_commentary
         .unwrap_or(UiSettings::DEFAULT_FOLD_COMMENTARY);
 
+    // Busy-time Enter behavior: absent means the existing submit-after-task
+    // queue, so a config that predates the key keeps its behavior.
+    let prompt_queue = toml_cfg
+        .ui
+        .prompt_queue
+        .unwrap_or(UiSettings::DEFAULT_PROMPT_QUEUE);
+
     let bash_timeout_secs = toml_cfg
         .tools
         .bash_timeout_secs
@@ -752,6 +760,7 @@ fn resolve_non_llm(args: &CliArgs, toml_cfg: &TactTomlConfig) -> anyhow::Result<
         vision_image,
         hook_output,
         fold_commentary,
+        prompt_queue,
         bash_timeout_secs,
         bash_nice,
         rtk_filter,
@@ -810,6 +819,7 @@ pub(super) fn resolve_non_llm_settings(
             vision_image: non_llm.vision_image,
             hook_output: non_llm.hook_output,
             fold_commentary: non_llm.fold_commentary,
+            prompt_queue: non_llm.prompt_queue,
         },
         tools: ToolSettings {
             bash_timeout_secs: non_llm.bash_timeout_secs,
@@ -1176,6 +1186,7 @@ pub(super) fn resolve_config(
             vision_image: non_llm.vision_image,
             hook_output: non_llm.hook_output,
             fold_commentary: non_llm.fold_commentary,
+            prompt_queue: non_llm.prompt_queue,
         },
         tools: ToolSettings {
             bash_timeout_secs: non_llm.bash_timeout_secs,
@@ -2171,6 +2182,8 @@ model = "gpt-4o"
         // config that predates it keeps the behaviour it had.
         assert_eq!(resolved.ui.hook_output, UiSettings::DEFAULT_HOOK_OUTPUT);
         assert!(resolved.ui.hook_output);
+        assert_eq!(resolved.ui.prompt_queue, UiSettings::DEFAULT_PROMPT_QUEUE);
+        assert_eq!(resolved.ui.prompt_queue, PromptQueueMode::Follow);
         assert_eq!(
             resolved.ui.vision_image.compress,
             VisionImageSettings::DEFAULT_COMPRESS
@@ -2284,6 +2297,31 @@ model = "gpt-4o"
         assert_eq!(
             resolved.agent.prompt_suggestions_mode,
             PromptSuggestionMode::Off
+        );
+    }
+
+    #[test]
+    fn prompt_queue_defaults_to_follow_and_parses_steer() {
+        let resolved = resolve_config(&empty_cli_args(), &openai_toml_config(), None).unwrap();
+        assert_eq!(resolved.ui.prompt_queue, PromptQueueMode::Follow);
+
+        let mut toml_cfg = openai_toml_config();
+        toml_cfg.ui.prompt_queue = Some(PromptQueueMode::Steer);
+        let resolved = resolve_config(&empty_cli_args(), &toml_cfg, None).unwrap();
+        assert_eq!(resolved.ui.prompt_queue, PromptQueueMode::Steer);
+    }
+
+    #[test]
+    fn prompt_queue_rejects_unknown_values_at_parse_time() {
+        let toml_cfg: Result<TactTomlConfig, _> = toml::from_str(
+            r#"
+[ui]
+prompt_queue = "interrupt"
+"#,
+        );
+        assert!(
+            toml_cfg.is_err(),
+            "an unknown mode must not silently default"
         );
     }
 

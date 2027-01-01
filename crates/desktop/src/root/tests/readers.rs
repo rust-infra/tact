@@ -460,3 +460,96 @@ fn a_queued_prompt_shows_its_image_attachment(cx: &mut TestAppContext) {
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);
 }
+
+/// The background-task modal scrolls its whole body: a long output tail is
+/// reachable to the last line, while the header and the footer stay put and
+/// the footer is never pushed past the rounded frame.
+#[gpui::test]
+fn the_background_reader_modal_scrolls_its_whole_body(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.simulate_resize(size(px(1280.), px(900.)));
+    let mut long = String::new();
+    for line in 1..=120 {
+        long.push_str(&format!(
+            "line {line}: output the task wrote before it finished\n"
+        ));
+    }
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.inspector.background = Arc::from([tact_desktop_core::BackgroundTaskView {
+                id: Arc::from("long-background"),
+                command: Arc::from("cargo test --workspace"),
+                status: tact_desktop_core::BackgroundTaskStatusSnapshot::Completed,
+                started_at: 0,
+                finished_at: Some(1),
+                output_tail: Arc::from(long.as_str()),
+                output_path: Some(Arc::from("/tmp/long-background.log")),
+            }]);
+            this.snapshot = Arc::new(snapshot);
+            this.open_transcript_reader_for_test(
+                ReaderRef::Background("long-background".into()),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    let modal = window.debug_bounds("reader-overlay").expect("reader modal");
+    let header = window.debug_bounds("reader-header").expect("reader header");
+    let body = window
+        .debug_bounds("background-reader-body")
+        .expect("scrollable body");
+    let footer = window
+        .debug_bounds("background-reader-footer")
+        .expect("reader footer");
+    let output = window
+        .debug_bounds("background-output-scroll")
+        .expect("output block");
+
+    // The scroll viewport is the strip between the header and the footer.
+    let viewport_top = header.origin.y + header.size.height;
+    let viewport_height = footer.origin.y - viewport_top;
+    assert!(
+        body.size.height > viewport_height,
+        "the fixture really is taller than the viewport: viewport={viewport_height:?}, body={body:?}"
+    );
+    assert!(
+        body.origin.y >= viewport_top - px(1.),
+        "the body starts under the header: header={header:?}, body={body:?}"
+    );
+    assert!(
+        footer.origin.y + footer.size.height <= modal.origin.y + modal.size.height + px(1.),
+        "the footer stays inside the modal: footer={footer:?}, modal={modal:?}"
+    );
+
+    // A wheel tick over the body scrolls the output while the footer stays.
+    let at = gpui::point(modal.center().x, viewport_top + viewport_height / 2.);
+    window.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    window.simulate_event(gpui::ScrollWheelEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-700.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    window.run_until_parked();
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    let output_after = window
+        .debug_bounds("background-output-scroll")
+        .expect("output block after scroll");
+    let footer_after = window
+        .debug_bounds("background-reader-footer")
+        .expect("footer after scroll");
+    assert!(
+        output.origin.y - output_after.origin.y > px(100.),
+        "the wheel must scroll the modal body: before={output:?}, after={output_after:?}"
+    );
+    assert!(
+        (footer.origin.y - footer_after.origin.y).abs() <= px(1.),
+        "the footer stays put while the body scrolls: before={footer:?}, after={footer_after:?}"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
