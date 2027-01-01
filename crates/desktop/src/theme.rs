@@ -1,5 +1,5 @@
-use gpui::{Hsla, px, rgba};
-use gpui_component::{Theme, ThemeMode};
+use gpui::{App, BoxShadow, Hsla, hsla, px, rgba};
+use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
 use tact_desktop_core::{Appearance, DesktopTheme};
 
 use std::sync::OnceLock;
@@ -53,6 +53,36 @@ pub struct Palette {
     pub caret: Hsla,
     pub group_box: Hsla,
     pub group_box_foreground: Hsla,
+    /// Lowest-contrast text: hints, zero values, decorative metadata.
+    pub faint: Hsla,
+    /// Background for code blocks and inline snippets.
+    pub code_bg: Hsla,
+    /// Raised tile background inside a card.
+    pub tile: Hsla,
+}
+
+/// The palette installed by the last [`apply`], so components can read the
+/// tokens `gpui-component`'s `Theme` does not carry (`faint`, `code_bg`,
+/// `tile`) without duplicating the family decision.
+static ACTIVE_PALETTE: OnceLock<std::sync::Mutex<Option<Palette>>> = OnceLock::new();
+
+fn active_slot() -> &'static std::sync::Mutex<Option<Palette>> {
+    ACTIVE_PALETTE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// The palette the running window is painted with.
+///
+/// Falls back to the Tact family matching the current `Theme` mode when no
+/// window has applied a palette yet (component tests render standalone).
+pub fn current(cx: &App) -> Palette {
+    if let Some(palette) = active_slot().lock().ok().and_then(|slot| *slot) {
+        return palette;
+    }
+    let appearance = match cx.theme().mode {
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::Dark => Appearance::Dark,
+    };
+    palette(DesktopTheme::Tact, appearance)
 }
 
 pub fn palette(theme: DesktopTheme, appearance: Appearance) -> Palette {
@@ -81,15 +111,49 @@ pub fn apply(
         cx,
     );
     let theme = Theme::global_mut(cx);
-    theme.font_family = "IBM Plex Sans".into();
+    theme.font_family = "PingFang SC".into();
     theme.mono_font_family = MONO_FONT_FAMILY.into();
     theme.font_size = px(14.);
     theme.mono_font_size = px(12.5);
     theme.radius = px(10.);
     theme.radius_lg = px(14.);
     theme.shadow = true;
-    apply_palette(theme, &palette(theme_family, appearance));
+    let palette = palette(theme_family, appearance);
+    if let Ok(mut slot) = active_slot().lock() {
+        *slot = Some(palette);
+    }
+    apply_palette(theme, &palette);
     Theme::sync_base(cx);
+}
+
+/// The lift under a card that floats on the canvas rather than sitting flush
+/// in it.
+///
+/// Two layers, the way paper floats: a tight contact shadow that seats the
+/// card, and a wide, low-alpha ambient one that separates it from the surface
+/// behind. Dark surfaces take deeper ink — a black shadow over a near-black
+/// canvas needs the extra weight to read at all.
+pub fn floating_shadow(cx: &App) -> Vec<BoxShadow> {
+    let appearance = match cx.theme().mode {
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::Dark => Appearance::Dark,
+    };
+    floating_shadow_for(appearance)
+}
+
+/// [`floating_shadow`] for callers that carry the appearance instead of the
+/// app — the transcript's gate cards render from a snapshot.
+pub fn floating_shadow_for(appearance: Appearance) -> Vec<BoxShadow> {
+    let ink = match appearance {
+        Appearance::Light => 0.07,
+        Appearance::Dark => 0.38,
+    };
+    vec![
+        BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., ink)).blur_radius(px(2.)),
+        BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., ink))
+            .blur_radius(px(14.))
+            .spread_radius(px(-4.)),
+    ]
 }
 
 fn apply_palette(theme: &mut Theme, palette: &Palette) {
@@ -134,97 +198,111 @@ fn apply_palette(theme: &mut Theme, palette: &Palette) {
     theme.caret = palette.caret;
     theme.group_box = palette.group_box;
     theme.group_box_foreground = palette.group_box_foreground;
+    // The brand accent owns "running/active" too; gpui-component's default
+    // info blue would clash with the teal primary.
+    theme.info = palette.primary;
+    theme.info_hover = palette.primary_hover;
+    theme.info_active = palette.primary_active;
+    theme.info_foreground = palette.primary_foreground;
 }
 
 fn tact_light() -> Palette {
+    // WorkBuddy design language: neutral canvas, white cards, #ebebeb
+    // hairlines, brand teal accent.
     Palette {
-        background: color(0xf5f5f7),
+        background: color(0xf2f2f2),
         foreground: color(0x1d1d1f),
-        border: alpha(0x3c3c43, 0.14),
-        input: alpha(0x3c3c43, 0.20),
-        muted: color(0xececf1),
-        muted_foreground: color(0x6e6e73),
+        border: color(0xebebeb),
+        input: color(0xdedede),
+        muted: color(0xebebeb),
+        muted_foreground: color(0x777777),
         popover: color(0xffffff),
         popover_foreground: color(0x1d1d1f),
-        accent: alpha(0x007aff, 0.12),
+        accent: alpha(0x00c29a, 0.10),
         accent_foreground: color(0x1d1d1f),
-        primary: color(0x007aff),
-        primary_hover: color(0x3395ff),
-        primary_active: color(0x0063ce),
+        primary: color(0x00c29a),
+        primary_hover: color(0x17cfaa),
+        primary_active: color(0x009e7e),
         primary_foreground: color(0xffffff),
-        secondary: color(0xececf1),
-        secondary_hover: color(0xe2e2e8),
-        secondary_active: color(0xd7d7de),
+        secondary: color(0xf2f2f2),
+        secondary_hover: color(0xebebeb),
+        secondary_active: color(0xe2e2e2),
         secondary_foreground: color(0x1d1d1f),
-        selection: alpha(0x007aff, 0.16),
-        ring: alpha(0x007aff, 0.45),
-        sidebar: color(0xf2f2f7),
+        selection: alpha(0x00c29a, 0.18),
+        ring: alpha(0x00c29a, 0.45),
+        sidebar: color(0xf2f2f2),
         sidebar_foreground: color(0x1d1d1f),
-        sidebar_border: alpha(0x3c3c43, 0.12),
-        sidebar_accent: alpha(0x007aff, 0.12),
+        sidebar_border: color(0xebebeb),
+        sidebar_accent: alpha(0x00c29a, 0.10),
         sidebar_accent_foreground: color(0x1d1d1f),
-        sidebar_primary: color(0x007aff),
+        sidebar_primary: color(0x00c29a),
         sidebar_primary_foreground: color(0xffffff),
-        title_bar: color(0xf5f5f7),
-        title_bar_border: alpha(0x3c3c43, 0.14),
-        link: color(0x007aff),
-        link_hover: color(0x0063ce),
-        link_active: color(0x004999),
-        success: color(0x34c759),
+        title_bar: color(0xf2f2f2),
+        title_bar_border: color(0xebebeb),
+        link: color(0x00c29a),
+        link_hover: color(0x17cfaa),
+        link_active: color(0x009e7e),
+        success: color(0x0cbf5b),
         success_foreground: color(0xffffff),
-        warning: color(0xff9f0a),
-        warning_foreground: color(0x1d1d1f),
-        danger: color(0xff453a),
+        warning: color(0xff7800),
+        warning_foreground: color(0xffffff),
+        danger: color(0xf64041),
         danger_foreground: color(0xffffff),
-        caret: color(0x007aff),
+        caret: color(0x00c29a),
         group_box: color(0xffffff),
         group_box_foreground: color(0x1d1d1f),
+        faint: color(0x8a9099),
+        code_bg: color(0xf7f7f7),
+        tile: color(0xfafafa),
     }
 }
 
 fn tact_dark() -> Palette {
     Palette {
-        background: color(0x1c1c1e),
-        foreground: color(0xf5f5f7),
-        border: alpha(0xffffff, 0.10),
-        input: alpha(0xffffff, 0.16),
-        muted: color(0x2c2c2e),
-        muted_foreground: color(0x98989d),
-        popover: color(0x2c2c2e),
-        popover_foreground: color(0xf5f5f7),
-        accent: alpha(0x0a84ff, 0.18),
-        accent_foreground: color(0xf5f5f7),
-        primary: color(0x0a84ff),
-        primary_hover: color(0x409cff),
-        primary_active: color(0x0063ce),
-        primary_foreground: color(0xffffff),
-        secondary: color(0x3a3a3c),
-        secondary_hover: color(0x48484a),
-        secondary_active: color(0x2c2c2e),
-        secondary_foreground: color(0xf5f5f7),
-        selection: alpha(0x0a84ff, 0.28),
-        ring: alpha(0x0a84ff, 0.55),
-        sidebar: alpha(0x1c1c1e, 0.82),
-        sidebar_foreground: color(0xf5f5f7),
-        sidebar_border: alpha(0xffffff, 0.08),
-        sidebar_accent: alpha(0x0a84ff, 0.22),
-        sidebar_accent_foreground: color(0xf5f5f7),
-        sidebar_primary: color(0x0a84ff),
-        sidebar_primary_foreground: color(0xffffff),
-        title_bar: color(0x1c1c1e),
-        title_bar_border: alpha(0xffffff, 0.10),
-        link: color(0x409cff),
-        link_hover: color(0x64b5ff),
-        link_active: color(0x0a84ff),
-        success: color(0x30d158),
-        success_foreground: color(0xffffff),
-        warning: color(0xff9f0a),
-        warning_foreground: color(0x1c1c1e),
-        danger: color(0xff453a),
-        danger_foreground: color(0xffffff),
-        caret: color(0x0a84ff),
-        group_box: color(0x242426),
-        group_box_foreground: color(0xf5f5f7),
+        background: color(0x1a1a1a),
+        foreground: color(0xf5f5f5),
+        border: color(0x333333),
+        input: color(0x3d3d3d),
+        muted: color(0x333333),
+        muted_foreground: color(0xa6a6a6),
+        popover: color(0x262626),
+        popover_foreground: color(0xf5f5f5),
+        accent: alpha(0x40d1b3, 0.16),
+        accent_foreground: color(0xf5f5f5),
+        primary: color(0x40d1b3),
+        primary_hover: color(0x5adbbf),
+        primary_active: color(0x2fb99d),
+        primary_foreground: color(0x1a1a1a),
+        secondary: color(0x2e2e2e),
+        secondary_hover: color(0x383838),
+        secondary_active: color(0x333333),
+        secondary_foreground: color(0xf5f5f5),
+        selection: alpha(0x40d1b3, 0.28),
+        ring: alpha(0x40d1b3, 0.55),
+        sidebar: color(0x1a1a1a),
+        sidebar_foreground: color(0xf5f5f5),
+        sidebar_border: color(0x333333),
+        sidebar_accent: alpha(0x40d1b3, 0.16),
+        sidebar_accent_foreground: color(0xf5f5f5),
+        sidebar_primary: color(0x40d1b3),
+        sidebar_primary_foreground: color(0x1a1a1a),
+        title_bar: color(0x1a1a1a),
+        title_bar_border: color(0x333333),
+        link: color(0x40d1b3),
+        link_hover: color(0x5adbbf),
+        link_active: color(0x2fb99d),
+        success: color(0x47cf84),
+        success_foreground: color(0x1a1a1a),
+        warning: color(0xff9540),
+        warning_foreground: color(0x1a1a1a),
+        danger: color(0xec7474),
+        danger_foreground: color(0x1a1a1a),
+        caret: color(0x40d1b3),
+        group_box: color(0x262626),
+        group_box_foreground: color(0xf5f5f5),
+        faint: color(0x727882),
+        code_bg: color(0x1f1f1f),
+        tile: color(0x2a2a2a),
     }
 }
 
@@ -271,6 +349,9 @@ fn claude_light() -> Palette {
         caret: color(0xb85535),
         group_box: color(0xffffff),
         group_box_foreground: color(0x1f1e1d),
+        faint: color(0x8a8579),
+        code_bg: color(0xf5f3ec),
+        tile: color(0xf7f5ef),
     }
 }
 
@@ -317,6 +398,9 @@ fn claude_dark() -> Palette {
         caret: color(0xd97757),
         group_box: color(0x30302e),
         group_box_foreground: color(0xf0eee6),
+        faint: color(0x8f8d84),
+        code_bg: color(0x1f1e1d),
+        tile: color(0x2c2c2a),
     }
 }
 
@@ -363,6 +447,9 @@ fn cursor_light() -> Palette {
         caret: color(0x005fb8),
         group_box: color(0xffffff),
         group_box_foreground: color(0x1f1f1f),
+        faint: color(0x8a8a8a),
+        code_bg: color(0xf7f7f7),
+        tile: color(0xfafafa),
     }
 }
 
@@ -409,6 +496,9 @@ fn cursor_dark() -> Palette {
         caret: color(0x3794ff),
         group_box: color(0x1f1f1f),
         group_box_foreground: color(0xd4d4d4),
+        faint: color(0x7d7d7d),
+        code_bg: color(0x141414),
+        tile: color(0x1a1a1a),
     }
 }
 
@@ -448,7 +538,7 @@ pub const MONO_FONT_FAMILY: &str = "Lilex";
 
 /// The display family for run titles and section headlines.
 ///
-/// Separate from `Theme::font_family` (`IBM Plex Sans`, the body face) and from
+/// Separate from `Theme::font_family` (`PingFang SC`, the body face) and from
 /// [`MONO_FONT_FAMILY`]: a headline at 18–23px wants a display cut. Same reason
 /// as the mono constant — one owner, so a font change is one edit rather than
 /// a grep with survivors.
@@ -457,7 +547,7 @@ pub const DISPLAY_FONT_FAMILY: &str = "SF Pro Display";
 pub const fn native_font_family() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "SF Pro Text"
+        "PingFang SC"
     }
     #[cfg(target_os = "windows")]
     {
@@ -544,14 +634,18 @@ mod tests {
     }
 
     #[test]
-    fn tact_palette_keeps_the_existing_apple_primary() {
+    fn tact_palette_uses_the_workbuddy_teal_and_neutral_canvas() {
         let light = palette(DesktopTheme::Tact, Appearance::Light);
-        assert_eq!(light.primary, color(0x007aff));
-        assert_eq!(light.background, color(0xf5f5f7));
+        assert_eq!(light.primary, color(0x00c29a));
+        assert_eq!(light.background, color(0xf2f2f2));
+        assert_eq!(light.popover, color(0xffffff));
+        assert_eq!(light.border, color(0xebebeb));
 
         let dark = palette(DesktopTheme::Tact, Appearance::Dark);
-        assert_eq!(dark.primary, color(0x0a84ff));
-        assert_eq!(dark.background, color(0x1c1c1e));
+        assert_eq!(dark.primary, color(0x40d1b3));
+        assert_eq!(dark.background, color(0x1a1a1a));
+        assert_eq!(dark.popover, color(0x262626));
+        assert_eq!(dark.border, color(0x333333));
     }
 
     #[test]

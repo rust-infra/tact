@@ -254,6 +254,40 @@ fn a_multiline_gate_prompt_keeps_the_banner_one_line(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
+/// The pending-decision strip docks onto the task card below it: one shell,
+/// hairline seam, no gutter between the two.
+#[gpui::test]
+fn the_gate_banner_docks_onto_the_task_card(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.simulate_resize(size(px(1280.), px(840.)));
+    let gate = tact_desktop_core::fixtures::demo_gate();
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.inspector = tact_desktop_core::fixtures::demo_inspector();
+            snapshot.pending_gates = Arc::from([gate.clone()]);
+            this.set_snapshot_for_capture(Arc::new(snapshot), cx);
+            this.sticky_tasks_collapsed = false;
+        });
+        window.draw(cx).clear(cx);
+    });
+    let banner = window.debug_bounds("gate-banner").expect("gate banner");
+    let card = window
+        .debug_bounds("sticky-task-card")
+        .expect("sticky task card");
+    assert_eq!(
+        card.origin.y,
+        banner.bottom(),
+        "the strip must dock flush onto the task card: banner={banner:?}, card={card:?}"
+    );
+    assert_eq!(
+        card.origin.x, banner.origin.x,
+        "both fill the composer's column: banner={banner:?}, card={card:?}"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
 #[gpui::test]
 fn gate_review_focuses_the_primary_allow_option(cx: &mut TestAppContext) {
     let (root, window, shutdown, data_dir) = probe_root(cx);

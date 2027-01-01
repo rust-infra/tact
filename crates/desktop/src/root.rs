@@ -55,9 +55,8 @@ use crate::ui::filter_table::{FilterColumn, FilterDefinition, FilterTable, Filte
 use crate::ui::leaf::{
     AttachmentItem, AttachmentStrip, ContextCard, ContextCardEvent, ContextMeter, ContextUsage,
     LoadingState, Orbs, Suggestion, Suggestions, SuggestionsEvent, Toggle, ToggleEvent,
-    ToggleShape, ToolChip, ToolStatus, is_image_path,
+    ToggleShape, format_tokens, is_image_path,
 };
-use crate::ui::plan_card::{PlanCard, PlanCardLabels, PlanState, PlanStep, PlanStepStatus};
 use crate::ui::process::{
     ProcessGroup, ProcessLayout, ProcessRowRole, answers_only_visible, build_process_layout,
     is_process_row, process_summary_text, row_starts_at_message_column, yielded_plans_of,
@@ -1128,6 +1127,11 @@ pub(crate) struct DesktopRoot {
     toast_epoch: u64,
     rail_width: f32,
     inspector_width: f32,
+    /// How the inspector crossfades when the strip's selection changes: the
+    /// direction the incoming page slides from (`+1` toward later tabs, `-1`
+    /// back), and an epoch that restarts the transition on every switch.
+    inspector_tab_shift: f32,
+    inspector_tab_epoch: u64,
     divider_drag: Option<DividerDrag>,
     focus_restore: crate::ui::shell::FocusRestoration<gpui::FocusHandle>,
     last_surface_revision: Option<String>,
@@ -1630,6 +1634,8 @@ impl DesktopRoot {
             toast_epoch: 0,
             rail_width: crate::ui::layout::RAIL_WIDTH,
             inspector_width: crate::ui::layout::INSPECTOR_WIDTH,
+            inspector_tab_shift: 1.0,
+            inspector_tab_epoch: 0,
             divider_drag: None,
             focus_restore: crate::ui::shell::FocusRestoration::default(),
             last_surface_revision: None,
@@ -1697,6 +1703,14 @@ impl DesktopRoot {
     fn select_inspector(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.right_visible = true;
         if self.snapshot.inspector.tab != tab {
+            let from = inspector_tab_position(self.snapshot.inspector.tab);
+            let to = inspector_tab_position(tab);
+            // Moving toward a later tab slides the new page in from the right,
+            // moving back slides it in from the left, so the transition points
+            // the way the user is travelling. The epoch restarts the curve on
+            // every switch, including a return to a tab already visited.
+            self.inspector_tab_shift = if to >= from { 1.0 } else { -1.0 };
+            self.inspector_tab_epoch = self.inspector_tab_epoch.wrapping_add(1);
             let mut snapshot = (*self.snapshot).clone();
             snapshot.inspector.tab = tab;
             self.snapshot = Arc::new(snapshot);
@@ -6129,91 +6143,97 @@ impl DesktopRoot {
                 | SessionPhase::Opening
                 | SessionPhase::Switching
         );
-        let column = v_flex()
-            .id("transcript-column")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .w_full()
-            .max_w(px(crate::ui::layout::COMPOSER_WIDTH))
-            .mx_auto()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .gap_1()
-                    .px_0()
-                    .pt(px(14.))
-                    .pb(px(18.))
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .debug_selector(|| "transcript-run-meta".into())
-                            .gap_2()
-                            .items_center()
-                            .text_size(px(10.))
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(div().size(px(6.)).rounded_full().bg(if running {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            }))
-                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
-                                "{} {session_label}",
-                                self.text(TextKey::RunLabel).to_uppercase()
-                            )))
-                            .child(div().h(px(1.)).w(px(16.)).bg(cx.theme().border))
-                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
-                                "{elapsed} {}",
-                                self.text(TextKey::ElapsedLabel).to_uppercase()
-                            )))
-                            .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
-                                "{} {turns}",
-                                self.text(TextKey::TurnLabel).to_uppercase()
-                            ))),
-                    )
-                    .child({
-                        // Keep the run title subordinate to the conversation:
-                        // compact at `clamp(18px, 1.6vw, 23px)`.
-                        let cjk_title = is_cjk_title(self.snapshot.language, &title);
-                        let headline = (f32::from(window.viewport_size().width) * 0.016)
-                            .clamp(18., 23.)
-                            * self.snapshot.text_scale;
-                        div()
-                            .max_w(px(900.))
-                            .font_family(theme::DISPLAY_FONT_FAMILY)
-                            .font_semibold()
-                            .when(cjk_title, |title| {
-                                title
-                                    .max_w(px(840. * self.snapshot.text_scale))
-                                    .text_size(px(headline))
-                                    .line_height(px(headline * 1.15))
-                            })
-                            .when(!cjk_title, |title| {
-                                title
-                                    .text_size(px(headline))
-                                    .line_height(px(headline * 1.2))
-                            })
-                            .child(title)
-                    })
-                    .when_some(subtitle, |column, subtitle| {
-                        column.child(
+        let column =
+            v_flex()
+                .id("transcript-column")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .w_full()
+                .max_w(px(crate::ui::layout::COMPOSER_WIDTH))
+                .mx_auto()
+                .child(
+                    v_flex()
+                        .flex_none()
+                        .gap(px(3.))
+                        .px_0()
+                        .pt(px(10.))
+                        .pb(px(14.))
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            // Sentence case, regular weight, one muted ink: the
+                            // meta line orients, it does not compete with the
+                            // title underneath it.
+                            h_flex()
+                                .debug_selector(|| "transcript-run-meta".into())
+                                .gap(px(7.))
+                                .items_center()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(div().size(px(5.)).rounded_full().bg(if running {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().muted_foreground
+                                }))
+                                .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
+                                    "{} {session_label}",
+                                    self.text(TextKey::RunLabel)
+                                )))
+                                .child(div().h(px(10.)).w(px(1.)).bg(cx.theme().border))
+                                .child(div().font_family(theme::MONO_FONT_FAMILY).child(format!(
+                                    "{elapsed} {}",
+                                    self.text(TextKey::ElapsedLabel)
+                                )))
+                                .child(
+                                    div().font_family(theme::MONO_FONT_FAMILY).child(format!(
+                                        "{} {turns}",
+                                        self.text(TextKey::TurnLabel)
+                                    )),
+                                ),
+                        )
+                        .child({
+                            // Keep the run title subordinate to the conversation:
+                            // it is a header, not a headline — `clamp(15px, 1.3vw,
+                            // 18px)`, a step down from the 18–23px it used to take.
+                            let cjk_title = is_cjk_title(self.snapshot.language, &title);
+                            let headline = (f32::from(window.viewport_size().width) * 0.013)
+                                .clamp(15., 18.)
+                                * self.snapshot.text_scale;
                             div()
                                 .max_w(px(900.))
-                                .text_size(px(13.))
-                                .line_height(px(20.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.transcript_scroller.clone()),
-            );
+                                .font_family(theme::DISPLAY_FONT_FAMILY)
+                                .font_semibold()
+                                .when(cjk_title, |title| {
+                                    title
+                                        .max_w(px(840. * self.snapshot.text_scale))
+                                        .text_size(px(headline))
+                                        .line_height(px(headline * 1.3))
+                                })
+                                .when(!cjk_title, |title| {
+                                    title
+                                        .text_size(px(headline))
+                                        .line_height(px(headline * 1.25))
+                                })
+                                .child(title)
+                        })
+                        .when_some(subtitle, |column, subtitle| {
+                            column.child(
+                                div()
+                                    .max_w(px(900.))
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(subtitle),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.transcript_scroller.clone()),
+                );
         // A session switch replaces the whole row set in one frame; a short
         // settle keeps that swap from reading as a flash.
         if cx.reduce_motion() {
@@ -6329,31 +6349,37 @@ impl DesktopRoot {
         width: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let direct_motion = crate::ui::shell::motion_policy(self.snapshot.motion)
+            .direct_state_changes
+            || cx.reduce_motion();
+        let epoch = self.inspector_tab_epoch;
+        let shift = self.inspector_tab_shift;
         // Labels are bare: the counts already sit in the sticky strip and the
         // rail on the same screen, and duplicating them costs the width the
-        // fifth tab needs.
+        // fifth tab needs. Context sits right after Run: both answer "what is
+        // this run doing now", and the strip reads in the order the digit
+        // shortcuts pick.
         let tabs = [
             (InspectorTab::Run, self.text(TextKey::Run)),
+            (InspectorTab::Context, self.text(TextKey::Context)),
             (InspectorTab::Goals, self.text(TextKey::Goals)),
             (InspectorTab::Subagents, self.text(TextKey::Subagents)),
-            (InspectorTab::Context, self.text(TextKey::Context)),
-            // Appended last so the digit shortcuts keep their existing
-            // meanings: Ctrl+4 still opens Context, Ctrl+5 opens Background.
             (InspectorTab::Background, self.text(TextKey::Background)),
         ]
         .into_iter()
         .enumerate()
         .map(|(index, (tab, label))| {
             let selected = self.snapshot.inspector.tab == tab;
-            div()
+            let button = div()
                 .id(SharedString::from(format!("inspector-tab-{index}")))
                 .debug_selector(move || format!("inspector-tab-{index}"))
                 .role(Role::Tab)
                 .focusable()
                 .tab_stop(true)
-                .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
+                .focus_visible(|style| style.bg(cx.theme().accent))
                 .aria_selected(selected)
                 .aria_label(label)
+                .relative()
                 .flex_none()
                 .cursor_pointer()
                 .px(px(6.))
@@ -6362,14 +6388,37 @@ impl DesktopRoot {
                 .text_size(px(11.))
                 .when(selected, |tab| {
                     tab.text_color(cx.theme().foreground)
-                        .border_b_2()
-                        .border_color(cx.theme().primary)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                 })
                 .when(!selected, |tab| tab.text_color(cx.theme().muted_foreground))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.select_inspector(tab, cx);
-                }))
+                }));
+            if !selected {
+                return button;
+            }
+            // The active underline wipes in from the left instead of appearing
+            // whole, so the eye follows the tab the selection moved to.
+            let underline = div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .h(px(2.))
+                .rounded_full()
+                .bg(cx.theme().primary);
+            let underline = if direct_motion {
+                underline.w_full().into_any_element()
+            } else {
+                underline
+                    .with_animation(
+                        ("inspector-tab-underline", epoch),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_cubic),
+                        |bar, delta| bar.w(gpui::relative(delta)),
+                    )
+                    .into_any_element()
+            };
+            button.child(underline)
         })
         .collect::<Vec<_>>();
         let tab_buttons = tabs;
@@ -6380,28 +6429,26 @@ impl DesktopRoot {
             InspectorTab::Context => self.render_context_inspector(cx),
             InspectorTab::Background => self.render_background_inspector(cx),
         };
-        let tab_index = match self.snapshot.inspector.tab {
-            InspectorTab::Run => 0,
-            InspectorTab::Goals => 1,
-            InspectorTab::Subagents => 2,
-            InspectorTab::Context => 3,
-            InspectorTab::Background => 4,
-        };
-        let direct_motion = crate::ui::shell::motion_policy(self.snapshot.motion)
-            .direct_state_changes
-            || cx.reduce_motion();
         let content = if direct_motion {
             div().child(content).into_any_element()
         } else {
+            // The new page settles in from the side the user is travelling
+            // toward: 10px out, easing to rest while it fades up, so a tab
+            // switch reads as one motion rather than a hard cut.
             div()
                 .child(content)
                 .with_animation(
-                    ("inspector-tab-content", tab_index as u64),
-                    Animation::new(Duration::from_millis(160)),
-                    |body, delta| body.opacity(delta).relative().left(px((1.0 - delta) * 6.0)),
+                    ("inspector-tab-content", epoch),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_cubic),
+                    move |body, delta| {
+                        body.opacity(delta)
+                            .relative()
+                            .left(px((1.0 - delta) * 10.0 * shift))
+                    },
                 )
                 .into_any_element()
         };
+        let palette = theme::current(cx);
         v_flex()
             .id("run-inspector")
             .debug_selector(|| "run-inspector".into())
@@ -6418,20 +6465,24 @@ impl DesktopRoot {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .font_family(theme::MONO_FONT_FAMILY)
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(px(10.5))
+                            .font_semibold()
+                            .text_color(palette.faint)
                             .child(match self.snapshot.language {
                                 tact_catalog::CatalogLocale::En => "INSPECTOR",
                                 tact_catalog::CatalogLocale::Zh => "检查器",
                             }),
                     )
-                    .child(div().text_size(px(24.)).font_semibold().child(
-                        match self.snapshot.language {
-                            tact_catalog::CatalogLocale::En => "Run map",
-                            tact_catalog::CatalogLocale::Zh => "运行图",
-                        },
-                    )),
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .font_semibold()
+                            .line_height(px(29.))
+                            .child(match self.snapshot.language {
+                                tact_catalog::CatalogLocale::En => "Run map",
+                                tact_catalog::CatalogLocale::Zh => "运行图",
+                            }),
+                    ),
             )
             .child(
                 h_flex()
@@ -6462,25 +6513,12 @@ impl DesktopRoot {
     }
 
     fn kicker(text: impl Into<SharedString>, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
+        let palette = theme::current(cx);
         div()
-            .text_size(px(10.))
-            .font_family(theme::MONO_FONT_FAMILY)
-            .text_color(cx.theme().muted_foreground)
+            .text_size(px(10.5))
+            .font_semibold()
+            .text_color(palette.faint)
             .child(text.into())
-    }
-
-    fn activity_line(
-        text: String,
-        accent: bool,
-        cx: &mut Context<DesktopRoot>,
-    ) -> impl IntoElement {
-        div()
-            .text_size(px(11.))
-            .font_family(theme::MONO_FONT_FAMILY)
-            .when(accent, |line| line.text_color(cx.theme().primary))
-            .when(!accent, |line| line.text_color(cx.theme().muted_foreground))
-            .truncate()
-            .child(text)
     }
 
     fn context_gauge(ratio: f32, percent: u32, cx: &mut Context<DesktopRoot>) -> AnyElement {
@@ -6548,6 +6586,7 @@ impl DesktopRoot {
     }
 
     fn render_run_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = theme::current(cx);
         let runtime = &self.snapshot.runtime;
         let phase = run_phase_label(runtime.current_phase, self.snapshot.language);
         let total = runtime.usage.total_tokens;
@@ -6571,28 +6610,241 @@ impl DesktopRoot {
         });
         let agents = self.snapshot.inspector.subagents.len();
         let background = &self.snapshot.inspector.background;
-
+        let model = runtime
+            .model
+            .clone()
+            .unwrap_or_else(|| self.snapshot.composer.model.clone());
+        let run_meta = if runtime.turns_taken > 0 {
+            match self.snapshot.language {
+                tact_catalog::CatalogLocale::En => {
+                    format!("Turn {} · {model}", runtime.turns_taken)
+                }
+                tact_catalog::CatalogLocale::Zh => {
+                    format!("第 {} 轮 · {model}", runtime.turns_taken)
+                }
+            }
+        } else {
+            model.to_string()
+        };
+        let (status_text, status_tone) = if pending > 0 {
+            (
+                match self.snapshot.language {
+                    tact_catalog::CatalogLocale::En => "Waiting on permission",
+                    tact_catalog::CatalogLocale::Zh => "等待权限",
+                },
+                StatusTone::Warn,
+            )
+        } else {
+            let tone = match runtime.current_phase {
+                tact_desktop_core::RunPhase::Idle => StatusTone::Muted,
+                tact_desktop_core::RunPhase::Failed => StatusTone::Bad,
+                tact_desktop_core::RunPhase::WaitingForGate => StatusTone::Warn,
+                _ => StatusTone::Ok,
+            };
+            (phase, tone)
+        };
+        let gate_value = if pending > 0 {
+            match self.snapshot.language {
+                tact_catalog::CatalogLocale::En => "waiting",
+                tact_catalog::CatalogLocale::Zh => "等待中",
+            }
+        } else {
+            match self.snapshot.language {
+                tact_catalog::CatalogLocale::En => "clear",
+                tact_catalog::CatalogLocale::Zh => "无",
+            }
+        };
+        let gate_tone = if pending > 0 {
+            cx.theme().warning
+        } else {
+            cx.theme().success
+        };
+        let agents_tone = if agents > 0 {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
+        let background_tone = if background.is_empty() {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().success
+        };
         let activity_rows = background
             .iter()
             .take(2)
-            .map(|task| Self::activity_line(task.command.to_string(), false, cx).into_any_element())
+            .map(|task| {
+                h_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .shadow(theme::floating_shadow(cx))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.))
+                            .text_color(palette.faint)
+                            .child(">_"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(cx.theme().foreground)
+                            .child(task.command.to_string()),
+                    )
+                    .into_any_element()
+            })
             .collect::<Vec<_>>();
+
+        let latest_activity: AnyElement = if let Some(tool) = runtime.latest_tool_detail.clone() {
+            let label = tool.label.clone();
+            let (tone, status_label) = match tool.status {
+                RowStatus::Pending => (StatusTone::Muted, self.text(TextKey::Pending)),
+                RowStatus::Running => (StatusTone::Run, self.text(TextKey::Running)),
+                RowStatus::Success | RowStatus::Resolved => {
+                    (StatusTone::Ok, self.text(TextKey::Completed))
+                }
+                RowStatus::Failed => (StatusTone::Bad, self.text(TextKey::Failed)),
+                RowStatus::Cancelled => (StatusTone::Warn, self.text(TextKey::Cancelled)),
+                RowStatus::Unknown => (StatusTone::Muted, self.text(TextKey::Unknown)),
+            };
+            let duration = tool
+                .duration_ms
+                .map(crate::ui::background::format_duration_ms);
+            let row = h_flex()
+                .w_full()
+                .min_w(px(0.))
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .shadow(theme::floating_shadow(cx))
+                .px(px(10.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.))
+                        .text_color(palette.faint)
+                        .child(">_"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .font_family(theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(cx.theme().foreground)
+                        .child(label.to_string()),
+                )
+                .child(status_pill(status_label, tone, cx))
+                .when_some(duration, |row, duration| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(duration),
+                    )
+                });
+            if let (Some(group), Some(row_id)) = (tool.group, tool.row) {
+                let weak = cx.weak_entity();
+                row.id("inspector-latest-tool")
+                    .debug_selector(|| "inspector-latest-tool".into())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().muted))
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let group_row = this.snapshot.transcript.iter().find_map(|candidate| {
+                                let RowBody::ToolGroup(candidate_group) = &candidate.body else {
+                                    return None;
+                                };
+                                if candidate.id != group {
+                                    return None;
+                                }
+                                let expanded =
+                                    candidate_group.items.iter().find_map(|item| match item {
+                                        ToolGroupItem::Tool(tool) if tool.id == row_id => {
+                                            Some(tool.expanded)
+                                        }
+                                        _ => None,
+                                    });
+                                Some((candidate_group.collapsed, expanded))
+                            });
+                            if let Some((collapsed, expanded)) = group_row {
+                                if expanded != Some(true) {
+                                    this.dispatch(DesktopIntent::ToggleTool {
+                                        group,
+                                        tool: row_id,
+                                    });
+                                }
+                                if collapsed {
+                                    this.dispatch(DesktopIntent::ToggleGroup { id: group });
+                                }
+                            }
+                            this.remember_focus(window, cx);
+                            this.open_transcript_reader(ReaderRef::ToolOutput(row_id), cx);
+                            let inline = crate::ui::layout::layout(
+                                f32::from(window.viewport_size().width),
+                                this.snapshot.text_scale,
+                                this.left_visible,
+                                true,
+                            )
+                            .inspector_inline;
+                            if !inline {
+                                this.right_visible = false;
+                                this.restore_focus(window, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            } else {
+                row.debug_selector(|| "inspector-latest-tool".into())
+                    .into_any_element()
+            }
+        } else {
+            v_flex()
+                .w_full()
+                .min_w(px(0.))
+                .gap(px(6.))
+                .children(activity_rows)
+                .into_any_element()
+        };
 
         v_flex()
             .id("run-inspector-content")
             .role(Role::Region)
             .aria_label(self.text(TextKey::Run))
             .w_full()
-            .min_w_0()
+            .min_w(px(0.))
             .gap(px(14.))
             .child(
                 v_flex()
-                    .rounded(px(10.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .rounded(px(14.))
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
+                    .shadow(theme::floating_shadow(cx))
                     .p(px(14.))
-                    .gap(px(10.))
                     .child(
                         h_flex()
                             .gap(px(12.))
@@ -6601,8 +6853,8 @@ impl DesktopRoot {
                             .child(
                                 v_flex()
                                     .flex_1()
-                                    .min_w_0()
-                                    .gap(px(3.))
+                                    .min_w(px(0.))
+                                    .gap(px(5.))
                                     .child(Self::kicker(
                                         match self.snapshot.language {
                                             tact_catalog::CatalogLocale::En => "ACTIVE RUN",
@@ -6612,39 +6864,20 @@ impl DesktopRoot {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(16.))
+                                            .text_size(px(15.))
                                             .font_semibold()
+                                            .line_height(px(20.))
                                             .truncate()
                                             .child(title),
                                     )
+                                    .child(status_pill(status_text, status_tone, cx))
                                     .child(
-                                        h_flex()
-                                            .gap(px(6.))
-                                            .items_center()
-                                            .child(div().size(px(6.)).rounded_full().bg(
-                                                if pending > 0 {
-                                                    cx.theme().warning
-                                                } else {
-                                                    cx.theme().success
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(if pending > 0 {
-                                                        match self.snapshot.language {
-                                                            tact_catalog::CatalogLocale::En => {
-                                                                "Waiting on permission"
-                                                            }
-                                                            tact_catalog::CatalogLocale::Zh => {
-                                                                "等待权限"
-                                                            }
-                                                        }
-                                                    } else {
-                                                        phase
-                                                    }),
-                                            ),
+                                        div()
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT_FAMILY)
+                                            .text_size(px(10.5))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(run_meta),
                                     ),
                             ),
                     ),
@@ -6653,6 +6886,8 @@ impl DesktopRoot {
                 let task = &tasks[index];
                 column.child(
                     v_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .gap(px(6.))
                         .child(
                             h_flex()
@@ -6671,16 +6906,20 @@ impl DesktopRoot {
                         )
                         .child(
                             v_flex()
-                                .rounded(px(6.))
-                                .border_l(px(2.))
-                                .border_color(cx.theme().primary)
-                                .bg(cx.theme().accent)
-                                .p(px(10.))
-                                .gap(px(3.))
+                                .w_full()
+                                .min_w(px(0.))
+                                .rounded(px(14.))
+                                .border_1()
+                                .border_color(cx.theme().primary.opacity(0.35))
+                                .bg(cx.theme().popover)
+                                .shadow(theme::floating_shadow(cx))
+                                .p(px(12.))
+                                .gap(px(4.))
                                 .child(
                                     h_flex()
                                         .gap(px(8.))
                                         .items_center()
+                                        .min_w(px(0.))
                                         .child(
                                             div()
                                                 .flex_none()
@@ -6688,9 +6927,9 @@ impl DesktopRoot {
                                                 .rounded_full()
                                                 .border_1()
                                                 .border_color(cx.theme().primary)
-                                                .text_size(px(10.))
                                                 .font_family(theme::MONO_FONT_FAMILY)
-                                                .text_color(cx.theme().link)
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().primary)
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -6699,7 +6938,7 @@ impl DesktopRoot {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .min_w_0()
+                                                .min_w(px(0.))
                                                 .truncate()
                                                 .text_size(px(13.))
                                                 .font_semibold()
@@ -6718,10 +6957,14 @@ impl DesktopRoot {
             })
             .child(
                 v_flex()
+                    .w_full()
+                    .min_w(px(0.))
                     .gap(px(6.))
                     .child(
                         h_flex()
+                            .w_full()
                             .justify_between()
+                            .items_center()
                             .child(Self::kicker(
                                 match self.snapshot.language {
                                     tact_catalog::CatalogLocale::En => "THREAD SIGNALS",
@@ -6729,58 +6972,54 @@ impl DesktopRoot {
                                 },
                                 cx,
                             ))
-                            .child(Self::kicker("LIVE", cx)),
+                            .child(live_indicator(cx)),
                     )
-                    .child(signal_row(
-                        self.text(TextKey::MainAgent),
-                        phase.to_string(),
-                        cx.theme().success,
-                        cx,
-                    ))
-                    .child(signal_row(
-                        match self.snapshot.language {
-                            tact_catalog::CatalogLocale::En => "Permission gate",
-                            tact_catalog::CatalogLocale::Zh => "权限门",
-                        },
-                        if pending > 0 {
-                            match self.snapshot.language {
-                                tact_catalog::CatalogLocale::En => "waiting",
-                                tact_catalog::CatalogLocale::Zh => "等待中",
-                            }
-                            .to_string()
-                        } else {
-                            match self.snapshot.language {
-                                tact_catalog::CatalogLocale::En => "clear",
-                                tact_catalog::CatalogLocale::Zh => "无",
-                            }
-                            .to_string()
-                        },
-                        if pending > 0 {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().success
-                        },
-                        cx,
-                    ))
-                    .child(signal_row(
-                        self.text(TextKey::Subagents),
-                        agents.to_string(),
-                        cx.theme().info,
-                        cx,
-                    ))
-                    .child(signal_row(
-                        self.text(TextKey::Background),
-                        background.len().to_string(),
-                        cx.theme().muted_foreground,
-                        cx,
-                    )),
+                    .child(
+                        div()
+                            .w_full()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(8.))
+                            .child(signal_tile(
+                                self.text(TextKey::MainAgent).to_string(),
+                                phase.to_string(),
+                                cx.theme().success,
+                                cx,
+                            ))
+                            .child(signal_tile(
+                                match self.snapshot.language {
+                                    tact_catalog::CatalogLocale::En => "Permission gate",
+                                    tact_catalog::CatalogLocale::Zh => "权限门",
+                                }
+                                .to_string(),
+                                gate_value.to_string(),
+                                gate_tone,
+                                cx,
+                            ))
+                            .child(signal_tile(
+                                self.text(TextKey::Subagents).to_string(),
+                                agents.to_string(),
+                                agents_tone,
+                                cx,
+                            ))
+                            .child(signal_tile(
+                                self.text(TextKey::Background).to_string(),
+                                background.len().to_string(),
+                                background_tone,
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(6.))
                     .child(
                         h_flex()
+                            .w_full()
                             .justify_between()
+                            .items_center()
                             .child(Self::kicker(
                                 match self.snapshot.language {
                                     tact_catalog::CatalogLocale::En => "LATEST ACTIVITY",
@@ -6788,110 +7027,16 @@ impl DesktopRoot {
                                 },
                                 cx,
                             ))
-                            .child(Self::kicker("LIVE", cx)),
+                            .child(live_indicator(cx)),
                     )
-                    .when_some(runtime.latest_tool_detail.clone(), |column, tool| {
-                        let label = truncate_display_text(&tool.label, 34);
-                        let status = match tool.status {
-                            RowStatus::Pending => ToolStatus::Pending,
-                            RowStatus::Running => ToolStatus::Running,
-                            RowStatus::Success | RowStatus::Resolved => ToolStatus::Success,
-                            RowStatus::Failed => ToolStatus::Failed,
-                            RowStatus::Cancelled => ToolStatus::Cancelled,
-                            RowStatus::Unknown => ToolStatus::Unknown,
-                        };
-                        let status_label = match tool.status {
-                            RowStatus::Pending => self.text(TextKey::Pending),
-                            RowStatus::Running => self.text(TextKey::Running),
-                            RowStatus::Success | RowStatus::Resolved => {
-                                self.text(TextKey::Completed)
-                            }
-                            RowStatus::Failed => self.text(TextKey::Failed),
-                            RowStatus::Cancelled => self.text(TextKey::Cancelled),
-                            RowStatus::Unknown => self.text(TextKey::Unknown),
-                        };
-                        let mut chip = ToolChip::new(tool.tool_id.clone(), label)
-                            .status(status)
-                            .status_label(status_label);
-                        if let Some(duration_ms) = tool.duration_ms {
-                            chip =
-                                chip.detail(crate::ui::background::format_duration_ms(duration_ms));
-                        }
-                        if let (Some(group), Some(row)) = (tool.group, tool.row) {
-                            let weak = cx.weak_entity();
-                            chip = chip.on_event(move |_, window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    let group_row =
-                                        this.snapshot.transcript.iter().find_map(|candidate| {
-                                            let RowBody::ToolGroup(candidate_group) =
-                                                &candidate.body
-                                            else {
-                                                return None;
-                                            };
-                                            if candidate.id != group {
-                                                return None;
-                                            }
-                                            let expanded =
-                                                candidate_group.items.iter().find_map(|item| {
-                                                    match item {
-                                                        ToolGroupItem::Tool(tool)
-                                                            if tool.id == row =>
-                                                        {
-                                                            Some(tool.expanded)
-                                                        }
-                                                        _ => None,
-                                                    }
-                                                });
-                                            Some((candidate_group.collapsed, expanded))
-                                        });
-                                    if let Some((collapsed, expanded)) = group_row {
-                                        if expanded != Some(true) {
-                                            this.dispatch(DesktopIntent::ToggleTool {
-                                                group,
-                                                tool: row,
-                                            });
-                                        }
-                                        if collapsed {
-                                            this.dispatch(DesktopIntent::ToggleGroup { id: group });
-                                        }
-                                    }
-                                    this.remember_focus(window, cx);
-                                    this.open_transcript_reader(ReaderRef::ToolOutput(row), cx);
-                                    let inline = crate::ui::layout::layout(
-                                        f32::from(window.viewport_size().width),
-                                        this.snapshot.text_scale,
-                                        this.left_visible,
-                                        true,
-                                    )
-                                    .inspector_inline;
-                                    if !inline {
-                                        this.right_visible = false;
-                                        this.restore_focus(window, cx);
-                                    }
-                                    cx.notify();
-                                });
-                            });
-                        }
-                        column.child(
-                            h_flex().w_full().min_w_0().items_center().child(
-                                h_flex()
-                                    .flex_none()
-                                    .max_w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .debug_selector(|| "inspector-latest-tool".into())
-                                    .child(chip),
-                            ),
-                        )
-                    })
-                    .children(activity_rows),
+                    .child(latest_activity),
             )
             .child(
                 div()
-                    .pt(px(4.))
-                    .text_size(px(10.))
+                    .pt(px(2.))
                     .font_family(theme::MONO_FONT_FAMILY)
-                    .text_color(cx.theme().muted_foreground)
+                    .text_size(px(10.))
+                    .text_color(palette.faint)
                     .child(match self.snapshot.language {
                         tact_catalog::CatalogLocale::En => {
                             "Ctrl 1-5 · Inspect without losing the run"
@@ -6923,22 +7068,64 @@ impl DesktopRoot {
             )
         });
         let rows = self.background_task_rows_for(&ordered, cx);
+        let live_tone = if running > 0 {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
         v_flex()
-            .gap_2()
+            .w_full()
+            .min_w(px(0.))
+            .gap(px(14.))
             .child(
                 h_flex()
                     .id("background-inspector-summary")
                     .debug_selector(|| "background-inspector-summary".into())
+                    .w_full()
+                    .items_center()
                     .justify_between()
-                    .child(section_label(self.text(TextKey::Background), cx))
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .id("background-inspector-running")
-                            .debug_selector(|| "background-inspector-running".into())
-                            .text_size(px(10.))
+                        h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(Self::kicker(
+                                self.text(TextKey::Background).to_uppercase(),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("background-inspector-running")
+                                    .debug_selector(|| "background-inspector-running".into())
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{running}/{}", tasks.len())),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(5.))
                             .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{running}/{}", tasks.len())),
+                            .child(div().size(px(5.)).rounded_full().bg(live_tone))
+                            .child(match self.snapshot.language {
+                                tact_catalog::CatalogLocale::En => {
+                                    format!("{running} running")
+                                }
+                                tact_catalog::CatalogLocale::Zh => {
+                                    format!("{running} 运行中")
+                                }
+                            }),
                     ),
             )
             .when(tasks.is_empty(), |column| {
@@ -6958,14 +7145,23 @@ impl DesktopRoot {
         tasks: &[&tact_desktop_core::BackgroundTaskView],
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let palette = theme::current(cx);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let open_label = format!("{} ↗", self.text(TextKey::OpenOutput));
         tasks
             .iter()
             .map(|task| {
-                let meta = crate::ui::background::meta_label(
-                    task,
-                    chrono::Utc::now().timestamp_millis(),
-                    background_status_label(task.status, self.snapshot.language),
-                );
+                let status_label = background_status_label(task.status, self.snapshot.language);
+                let meta = crate::ui::background::meta_label(task, now_ms, status_label);
+                let elapsed = crate::ui::background::elapsed_label(task, now_ms);
+                let tone = match task.status {
+                    tact_desktop_core::BackgroundTaskStatusSnapshot::Running => StatusTone::Run,
+                    tact_desktop_core::BackgroundTaskStatusSnapshot::Completed => StatusTone::Ok,
+                    tact_desktop_core::BackgroundTaskStatusSnapshot::Error => StatusTone::Bad,
+                };
+                let running =
+                    task.status == tact_desktop_core::BackgroundTaskStatusSnapshot::Running;
+                let tail = plain_tail_line(&task.output_tail);
                 v_flex()
                     .id(SharedString::from(format!(
                         "inspector-background-{}",
@@ -6977,60 +7173,119 @@ impl DesktopRoot {
                     })
                     .role(Role::Status)
                     .aria_label(format!("{meta} · {}", task.command))
-                    .gap_1()
                     .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(task.command.to_string()),
-                    )
+                    .min_w(px(0.))
+                    .gap(px(8.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .shadow(theme::floating_shadow(cx))
+                    .p(px(12.))
                     .child(
                         h_flex()
-                            .gap_1()
-                            .child(div().text_xs().child(meta))
+                            .w_full()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(status_pill(status_label, tone, cx))
+                            .when_some(elapsed, |row, elapsed| {
+                                row.child(
+                                    div()
+                                        .ml_auto()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT_FAMILY)
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(elapsed),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(3.))
+                            .rounded(px(6.))
+                            .bg(palette.code_bg)
+                            .px(px(8.))
+                            .py(px(7.))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("open-background-{}", task.id)))
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .line_clamp(2)
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.5))
+                                    .line_height(px(15.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(task.command.to_string()),
+                            )
+                            .when_some(tail, |block, tail| {
+                                block.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .line_clamp(1)
+                                        .font_family(theme::MONO_FONT_FAMILY)
+                                        .text_size(px(10.))
+                                        .line_height(px(14.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("↳ {tail}")),
+                                )
+                            }),
+                    )
+                    .when_some(task.output_path.clone(), |card, path| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_family(theme::MONO_FONT_FAMILY)
+                                .text_size(px(9.5))
+                                .text_color(palette.faint)
+                                .child(format!("log · {path}")),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .child(
+                                pill_button(
+                                    format!("open-background-{}", task.id),
+                                    open_label.clone(),
+                                    ButtonTone::Secondary,
+                                    cx,
+                                )
+                                .debug_selector({
+                                    let selector = format!("open-background-{}", task.id);
+                                    move || selector.clone()
+                                })
+                                .on_click(cx.listener({
+                                    let id = task.id.to_string();
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        this.remember_focus(window, cx);
+                                        this.open_transcript_reader(
+                                            ReaderRef::Background(id.clone()),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            )
+                            .when(running, |row| {
+                                row.child(
+                                    pill_button(
+                                        format!("stop-{}", task.id),
+                                        self.text(TextKey::Stop),
+                                        ButtonTone::Danger,
+                                        cx,
+                                    )
                                     .debug_selector({
-                                        let selector = format!("open-background-{}", task.id);
+                                        let selector = format!("stop-{}", task.id);
                                         move || selector.clone()
                                     })
-                                    .role(Role::Button)
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-                                    .aria_label(self.text(TextKey::OpenBackgroundOutput))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(cx.theme().link)
-                                    .child(self.text(TextKey::Open))
-                                    .on_click(cx.listener({
-                                        let id = task.id.to_string();
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.remember_focus(window, cx);
-                                            this.open_transcript_reader(
-                                                ReaderRef::Background(id.clone()),
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("stop-{}", task.id)))
-                                    .role(Role::Button)
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-                                    .aria_label(self.text(TextKey::StopBackground))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(cx.theme().danger)
-                                    .child(self.text(TextKey::Stop))
                                     .on_click(cx.listener({
                                         let id = task.id.to_string();
                                         move |this, _: &ClickEvent, _, _| {
@@ -7039,7 +7294,8 @@ impl DesktopRoot {
                                             });
                                         }
                                     })),
-                            ),
+                                )
+                            }),
                     )
                     .into_any_element()
             })
@@ -7049,12 +7305,14 @@ impl DesktopRoot {
     fn render_goals_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let create_goal = self.text(TextKey::CreateGoal);
         let objective_label = argument_label("objective", self.snapshot.language);
+        let palette = theme::current(cx);
         let goals = self
             .snapshot
             .inspector
             .goals
             .iter()
-            .map(|goal| {
+            .enumerate()
+            .map(|(goal_index, goal)| {
                 let snapshot = goal.snapshot.clone();
                 let summary = snapshot
                     .as_ref()
@@ -7070,11 +7328,14 @@ impl DesktopRoot {
                     })
                     .unwrap_or_else(|| self.text(TextKey::NoGoalSnapshot).into());
                 let Some(snapshot) = snapshot else {
-                    return div()
-                        .rounded_md()
+                    return v_flex()
+                        .w_full()
+                        .rounded(px(14.))
                         .border_1()
                         .border_color(cx.theme().border)
-                        .p_2()
+                        .bg(cx.theme().popover)
+                        .shadow(theme::floating_shadow(cx))
+                        .p(px(14.))
                         .text_sm()
                         .child(summary)
                         .into_any_element();
@@ -7082,7 +7343,59 @@ impl DesktopRoot {
                 let goal_id = snapshot.id.clone();
                 let steer_id = goal_id.clone();
                 let accept_id = goal_id.clone();
-                let details = [
+                let status_label = goal_status_label(snapshot.status, self.snapshot.language);
+                let status_tone = match snapshot.status {
+                    tact_desktop_core::GoalStatusSnapshot::Running => StatusTone::Run,
+                    tact_desktop_core::GoalStatusSnapshot::Queued
+                    | tact_desktop_core::GoalStatusSnapshot::Draft => StatusTone::Muted,
+                    tact_desktop_core::GoalStatusSnapshot::WaitingUser
+                    | tact_desktop_core::GoalStatusSnapshot::WaitingPermission
+                    | tact_desktop_core::GoalStatusSnapshot::Verifying
+                    | tact_desktop_core::GoalStatusSnapshot::Paused => StatusTone::Warn,
+                    tact_desktop_core::GoalStatusSnapshot::Succeeded => StatusTone::Ok,
+                    tact_desktop_core::GoalStatusSnapshot::Failed => StatusTone::Bad,
+                    tact_desktop_core::GoalStatusSnapshot::Cancelled => StatusTone::Muted,
+                };
+                let goal_title = if snapshot.title.is_empty() {
+                    snapshot.objective.clone()
+                } else {
+                    snapshot.title.clone()
+                };
+                let task_ratio = if snapshot.task_total == 0 {
+                    0.0
+                } else {
+                    snapshot.task_completed as f32 / snapshot.task_total as f32
+                };
+                let criteria_ratio = if snapshot.acceptance.required == 0 {
+                    0.0
+                } else {
+                    snapshot.acceptance.passed as f32 / snapshot.acceptance.required as f32
+                };
+                let (pending_word, passed_word, rejected_word) = match self.snapshot.language {
+                    tact_catalog::CatalogLocale::En => ("pending", "passed", "rejected"),
+                    tact_catalog::CatalogLocale::Zh => ("待验收", "通过", "驳回"),
+                };
+                let budget = snapshot.run_budget.as_ref().map(|budget| {
+                    let elapsed = if budget.elapsed_ms >= 1_000
+                        && budget.elapsed_ms < 60_000
+                        && budget.elapsed_ms % 1_000 == 0
+                    {
+                        format!("{}s", budget.elapsed_ms / 1_000)
+                    } else {
+                        crate::ui::background::format_duration_ms(budget.elapsed_ms)
+                    };
+                    match self.snapshot.language {
+                        tact_catalog::CatalogLocale::Zh => format!(
+                            "{} / {} 轮 · {}",
+                            budget.turns_used, budget.turn_limit, elapsed
+                        ),
+                        tact_catalog::CatalogLocale::En => format!(
+                            "{} / {} turns · {}",
+                            budget.turns_used, budget.turn_limit, elapsed
+                        ),
+                    }
+                });
+                let mut details = vec![
                     (
                         self.text(TextKey::Phase),
                         goal_phase_label(snapshot.phase, self.snapshot.language).to_string(),
@@ -7109,74 +7422,15 @@ impl DesktopRoot {
                     ),
                     (
                         self.text(TextKey::RunBudget),
-                        snapshot
-                            .run_budget
-                            .as_ref()
-                            .map(|budget| match self.snapshot.language {
-                                tact_catalog::CatalogLocale::Zh => format!(
-                                    "{}/{} 轮 · {}/{} 毫秒",
-                                    budget.turns_used,
-                                    budget.turn_limit,
-                                    budget.elapsed_ms,
-                                    budget.wall_clock_limit_ms
-                                ),
-                                tact_catalog::CatalogLocale::En => format!(
-                                    "{}/{} turns · {}/{} ms",
-                                    budget.turns_used,
-                                    budget.turn_limit,
-                                    budget.elapsed_ms,
-                                    budget.wall_clock_limit_ms
-                                ),
-                            })
-                            .unwrap_or_else(|| "—".into()),
-                    ),
-                    (
-                        self.text(TextKey::WaitReason),
-                        snapshot
-                            .wait_reason
-                            .as_deref()
-                            .map(|reason| localized_wait_reason(reason, self.snapshot.language))
-                            .unwrap_or_else(|| "—".into()),
+                        budget.clone().unwrap_or_else(|| "—".into()),
                     ),
                 ];
-                let plan_steps = snapshot
-                    .criteria
-                    .iter()
-                    .map(|criterion| {
-                        PlanStep::new(criterion.id.clone(), criterion.description.clone())
-                            .detail(match self.snapshot.language {
-                                tact_catalog::CatalogLocale::En => {
-                                    format!("{} evidence", criterion.evidence_count)
-                                }
-                                tact_catalog::CatalogLocale::Zh => {
-                                    format!("{} 条证据", criterion.evidence_count)
-                                }
-                            })
-                            .status(match criterion.status {
-                                tact_desktop_core::GoalCriterionStatusSnapshot::Pending => {
-                                    PlanStepStatus::Pending
-                                }
-                                tact_desktop_core::GoalCriterionStatusSnapshot::Passed => {
-                                    PlanStepStatus::Done
-                                }
-                                tact_desktop_core::GoalCriterionStatusSnapshot::Rejected => {
-                                    PlanStepStatus::Failed
-                                }
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                let plan_state = match snapshot.status {
-                    tact_desktop_core::GoalStatusSnapshot::Draft
-                    | tact_desktop_core::GoalStatusSnapshot::Queued => PlanState::Proposed,
-                    tact_desktop_core::GoalStatusSnapshot::Running
-                    | tact_desktop_core::GoalStatusSnapshot::WaitingUser
-                    | tact_desktop_core::GoalStatusSnapshot::WaitingPermission
-                    | tact_desktop_core::GoalStatusSnapshot::Verifying => PlanState::Running,
-                    tact_desktop_core::GoalStatusSnapshot::Paused => PlanState::Approved,
-                    tact_desktop_core::GoalStatusSnapshot::Succeeded => PlanState::Completed,
-                    tact_desktop_core::GoalStatusSnapshot::Failed => PlanState::Failed,
-                    tact_desktop_core::GoalStatusSnapshot::Cancelled => PlanState::Rejected,
-                };
+                if let Some(reason) = snapshot.wait_reason.as_deref() {
+                    details.push((
+                        self.text(TextKey::WaitReason),
+                        localized_wait_reason(reason, self.snapshot.language),
+                    ));
+                }
                 let mut actions = Vec::new();
                 if matches!(
                     snapshot.status,
@@ -7190,6 +7444,7 @@ impl DesktopRoot {
                         action_button(
                             format!("goal-pause-{goal_id}"),
                             self.text(TextKey::Pause),
+                            ButtonTone::Secondary,
                             goal_invoke("pause", &goal_id, None),
                             cx,
                         )
@@ -7201,6 +7456,7 @@ impl DesktopRoot {
                         action_button(
                             format!("goal-resume-{goal_id}"),
                             self.text(TextKey::Resume),
+                            ButtonTone::Secondary,
                             goal_invoke("resume", &goal_id, None),
                             cx,
                         )
@@ -7212,6 +7468,7 @@ impl DesktopRoot {
                         action_button(
                             format!("goal-cancel-{goal_id}"),
                             self.text(TextKey::Cancel),
+                            ButtonTone::Danger,
                             goal_invoke("cancel", &goal_id, None),
                             cx,
                         )
@@ -7246,6 +7503,7 @@ impl DesktopRoot {
                         } else {
                             self.text(TextKey::Archive)
                         },
+                        ButtonTone::Ghost,
                         goal_invoke(
                             if snapshot.archived {
                                 "unarchive"
@@ -7259,6 +7517,88 @@ impl DesktopRoot {
                     )
                     .into_any_element(),
                 );
+                let criteria = snapshot
+                    .criteria
+                    .iter()
+                    .map(|criterion| {
+                        let (mark_tone, mark_glyph, text_done) = match criterion.status {
+                            tact_desktop_core::GoalCriterionStatusSnapshot::Passed => {
+                                (StatusTone::Ok, "✓", true)
+                            }
+                            tact_desktop_core::GoalCriterionStatusSnapshot::Rejected => {
+                                (StatusTone::Bad, "✕", true)
+                            }
+                            tact_desktop_core::GoalCriterionStatusSnapshot::Pending => {
+                                (StatusTone::Muted, "", false)
+                            }
+                        };
+                        let mark = match mark_tone {
+                            StatusTone::Muted => div()
+                                .flex_none()
+                                .size(px(15.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.input)
+                                .into_any_element(),
+                            _ => div()
+                                .flex_none()
+                                .size(px(15.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .bg(if mark_tone == StatusTone::Ok {
+                                    cx.theme().success.opacity(0.14)
+                                } else {
+                                    cx.theme().danger.opacity(0.12)
+                                })
+                                .text_color(if mark_tone == StatusTone::Ok {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().danger
+                                })
+                                .child(mark_glyph)
+                                .into_any_element(),
+                        };
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap(px(8.))
+                            .child(mark)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .line_clamp(2)
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .when(text_done, |text| {
+                                        text.text_color(cx.theme().muted_foreground)
+                                    })
+                                    .when(!text_done, |text| text.text_color(cx.theme().foreground))
+                                    .child(criterion.description.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(9.5))
+                                    .text_color(palette.faint)
+                                    .child(match self.snapshot.language {
+                                        tact_catalog::CatalogLocale::En => {
+                                            format!("{} ev", criterion.evidence_count)
+                                        }
+                                        tact_catalog::CatalogLocale::Zh => {
+                                            format!("{} 条", criterion.evidence_count)
+                                        }
+                                    }),
+                            )
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>();
                 v_flex()
                     .id(SharedString::from(format!("goal-{}", snapshot.id)))
                     .role(Role::Status)
@@ -7270,51 +7610,178 @@ impl DesktopRoot {
                             .collect::<Vec<_>>()
                             .join(" · ")
                     ))
-                    .gap_2()
-                    .rounded_md()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(10.))
+                    .rounded(px(14.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .p_2()
-                    .child(div().text_sm().child(summary))
+                    .bg(cx.theme().popover)
+                    .shadow(theme::floating_shadow(cx))
+                    .p(px(14.))
                     .child(
-                        v_flex()
-                            .id(SharedString::from(format!("goal-details-{}", snapshot.id)))
-                            .gap_0p5()
-                            .children(details.into_iter().map(|(label, value)| {
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "goal-detail-{}-{label}",
-                                        snapshot.id
-                                    )))
-                                    .role(Role::Status)
-                                    .aria_label(format!("{label}: {value}"))
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{label}: {value}"))
-                            })),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(status_pill(status_label, status_tone, cx))
+                            .child(Self::kicker(format!("#{}", goal_index + 1), cx)),
                     )
-                    .when(!plan_steps.is_empty(), |card| {
-                        card.child(
-                            PlanCard::new(
-                                format!("goal-plan-{}", snapshot.id),
-                                if snapshot.title.is_empty() {
-                                    snapshot.objective.clone()
-                                } else {
-                                    snapshot.title.clone()
-                                },
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .line_clamp(2)
+                            .text_size(px(13.5))
+                            .font_semibold()
+                            .line_height(px(18.))
+                            .child(goal_title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_x(px(12.))
+                            .gap_y(px(10.))
+                            .child(
+                                v_flex()
+                                    .min_w(px(0.))
+                                    .gap(px(5.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(self.text(TextKey::Tasks))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT_FAMILY)
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!(
+                                                        "{}/{}",
+                                                        snapshot.task_completed,
+                                                        snapshot.task_total
+                                                    )),
+                                            ),
+                                    )
+                                    .child(thin_bar(
+                                        task_ratio,
+                                        if snapshot.task_total > 0
+                                            && snapshot.task_completed >= snapshot.task_total
+                                        {
+                                            cx.theme().success
+                                        } else {
+                                            cx.theme().primary
+                                        },
+                                        cx,
+                                    )),
                             )
-                            .labels(plan_card_labels(self.snapshot.language))
-                            .steps(plan_steps)
-                            .state(plan_state),
-                        )
+                            .child(
+                                v_flex()
+                                    .min_w(px(0.))
+                                    .gap(px(5.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(self.text(TextKey::Criteria))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT_FAMILY)
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!(
+                                                        "{}/{}",
+                                                        snapshot.acceptance.passed,
+                                                        snapshot.acceptance.required
+                                                    )),
+                                            ),
+                                    )
+                                    .child(thin_bar(
+                                        criteria_ratio,
+                                        if snapshot.acceptance.required > 0
+                                            && snapshot.acceptance.passed
+                                                >= snapshot.acceptance.required
+                                        {
+                                            cx.theme().success
+                                        } else {
+                                            cx.theme().primary
+                                        },
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .child(chip(
+                                format!("{} {pending_word}", snapshot.acceptance.pending),
+                                StatusTone::Warn,
+                                cx,
+                            ))
+                            .child(chip(
+                                format!("{} {passed_word}", snapshot.acceptance.passed),
+                                StatusTone::Ok,
+                                cx,
+                            ))
+                            .child(chip(
+                                format!("{} {rejected_word}", snapshot.acceptance.rejected),
+                                if snapshot.acceptance.rejected > 0 {
+                                    StatusTone::Bad
+                                } else {
+                                    StatusTone::Muted
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(kv_row(
+                        self.text(TextKey::Phase).to_string(),
+                        goal_phase_label(snapshot.phase, self.snapshot.language).to_string(),
+                        cx,
+                    ))
+                    .when_some(budget, |card, budget| {
+                        card.child(kv_row(
+                            self.text(TextKey::RunBudget).to_string(),
+                            budget,
+                            cx,
+                        ))
                     })
-                    .child(h_flex().flex_wrap().gap_1().children(actions))
+                    .when_some(snapshot.wait_reason.as_deref(), |card, reason| {
+                        card.child(kv_row(
+                            self.text(TextKey::WaitReason).to_string(),
+                            localized_wait_reason(reason, self.snapshot.language),
+                            cx,
+                        ))
+                    })
+                    .when(!criteria.is_empty(), |card| {
+                        card.child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .gap(px(8.))
+                                    .children(criteria),
+                            )
+                    })
+                    .child(h_flex().w_full().flex_wrap().gap(px(5.)).children(actions))
                     .into_any_element()
             })
             .collect::<Vec<_>>();
         v_flex()
-            .gap_2()
-            .child(section_label(self.text(TextKey::Goals), cx))
+            .w_full()
+            .min_w(px(0.))
+            .gap(px(14.))
             .children(goals)
             .child(
                 div()
@@ -7322,12 +7789,22 @@ impl DesktopRoot {
                     .role(Role::Button)
                     .focusable()
                     .tab_stop(true)
-                    .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
+                    .focus_visible(|style| style.bg(cx.theme().accent))
                     .aria_label(create_goal)
                     .cursor_pointer()
-                    .text_sm()
-                    .text_color(cx.theme().link)
-                    .child(create_goal)
+                    .w_full()
+                    .h(px(34.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(palette.input)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|style| style.border_color(cx.theme().primary).bg(cx.theme().accent))
+                    .child(format!("＋ {create_goal}"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.remember_focus(window, cx);
                         this.set_form(
@@ -7347,6 +7824,20 @@ impl DesktopRoot {
     }
 
     fn render_subagents_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = theme::current(cx);
+        let language = self.snapshot.language;
+        let total = self.snapshot.inspector.subagents.len();
+        let running = self
+            .snapshot
+            .inspector
+            .subagents
+            .iter()
+            .filter(|agent| agent.status == tact_desktop_core::SubagentStatusSnapshot::Running)
+            .count();
+        let open_label = match language {
+            tact_catalog::CatalogLocale::En => "Open transcript ↗",
+            tact_catalog::CatalogLocale::Zh => "打开记录 ↗",
+        };
         let rows = self
             .snapshot
             .inspector
@@ -7354,16 +7845,45 @@ impl DesktopRoot {
             .iter()
             .map(|agent| {
                 let model = agent.model.as_deref().unwrap_or("—");
-                let context = format!(
-                    "{}/{}",
-                    agent.context.total_tokens,
-                    agent
-                        .context
-                        .context_window
-                        .map(|window| window.to_string())
-                        .unwrap_or_else(|| "—".into())
-                );
+                let total_tokens = agent.context.total_tokens as u64;
+                let window = agent.context.context_window.unwrap_or(0) as u64;
+                let known = window > 0;
+                let ratio = if known {
+                    (total_tokens as f32 / window as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let context_tone = if ratio >= 0.85 {
+                    cx.theme().danger
+                } else if ratio >= 0.65 {
+                    cx.theme().warning
+                } else {
+                    cx.theme().primary
+                };
+                let context_text = if known {
+                    format!(
+                        "{} / {} · {:.0}%",
+                        format_tokens(total_tokens),
+                        format_tokens(window),
+                        ratio * 100.0
+                    )
+                } else {
+                    format_tokens(total_tokens)
+                };
                 let last_activity = agent.last_activity.as_deref().unwrap_or("—");
+                let status_label = subagent_status_label(agent.status, language);
+                let status_tone = match agent.status {
+                    tact_desktop_core::SubagentStatusSnapshot::Running => StatusTone::Run,
+                    tact_desktop_core::SubagentStatusSnapshot::Completed => StatusTone::Ok,
+                    tact_desktop_core::SubagentStatusSnapshot::Failed => StatusTone::Bad,
+                    tact_desktop_core::SubagentStatusSnapshot::Cancelled => StatusTone::Muted,
+                };
+                let elapsed = crate::ui::background::format_duration_ms(agent.elapsed_ms);
+                let title = if agent.summary.trim().is_empty() {
+                    agent.child_id.to_string()
+                } else {
+                    agent.summary.to_string()
+                };
                 v_flex()
                     .id(SharedString::from(format!(
                         "inspector-subagent-{}",
@@ -7372,123 +7892,218 @@ impl DesktopRoot {
                     .role(Role::Status)
                     .aria_label(format!(
                         "{} · {} · {} · {}",
-                        agent.child_id,
-                        subagent_status_label(agent.status, self.snapshot.language),
-                        model,
-                        agent.summary
+                        agent.child_id, status_label, model, agent.summary
                     ))
-                    .gap_1()
-                    .rounded_md()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(8.))
+                    .rounded(px(14.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .p_2()
-                    .child(div().truncate().text_sm().child(agent.child_id.to_string()))
+                    .bg(cx.theme().popover)
+                    .shadow(theme::floating_shadow(cx))
+                    .p(px(12.))
                     .child(
                         h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(subagent_status_label(agent.status, self.snapshot.language))
-                            .child(crate::ui::background::format_duration_ms(agent.elapsed_ms)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .w_full()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(status_pill(status_label, status_tone, cx))
                             .child(
                                 div()
-                                    .truncate()
-                                    .child(format!("{}: {model}", self.text(TextKey::Model))),
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .bg(cx.theme().muted)
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .child(agent.child_id.to_string()),
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .child(format!("{}: {context}", self.text(TextKey::Context))),
+                                    .ml_auto()
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(elapsed),
                             ),
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{}: {last_activity}",
-                                self.text(TextKey::LastActivity)
-                            )),
+                            .w_full()
+                            .min_w(px(0.))
+                            .line_clamp(2)
+                            .text_size(px(12.5))
+                            .font_semibold()
+                            .line_height(px(17.))
+                            .child(title),
                     )
-                    .child(div().truncate().text_xs().child(agent.summary.to_string()))
                     .child(
-                        h_flex()
-                            .gap_2()
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(model.to_string()),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.text(TextKey::Context))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT_FAMILY)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .child(context_text),
+                                    ),
+                            )
+                            .child(thin_bar(ratio, context_tone, cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(Self::kicker(
+                                self.text(TextKey::LastActivity).to_uppercase(),
+                                cx,
+                            ))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("open-{}", agent.child_id)))
-                                    .role(Role::Button)
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-                                    .aria_label(self.text(TextKey::OpenSubagentTranscript))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(cx.theme().link)
-                                    .child(self.text(TextKey::Open))
-                                    .on_click(cx.listener({
-                                        let child_id = agent.child_id.to_string();
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.remember_focus(window, cx);
-                                            this.open_overlay(Overlay::Subagent(child_id.clone()));
-                                            cx.notify();
-                                        }
-                                    })),
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .line_clamp(2)
+                                    .rounded(px(6.))
+                                    .bg(palette.code_bg)
+                                    .px(px(8.))
+                                    .py(px(7.))
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.5))
+                                    .line_height(px(15.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(last_activity.to_string()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .child(
+                                pill_button(
+                                    format!("open-{}", agent.child_id),
+                                    open_label,
+                                    ButtonTone::Secondary,
+                                    cx,
+                                )
+                                .aria_label(self.text(TextKey::OpenSubagentTranscript))
+                                .on_click(cx.listener({
+                                    let child_id = agent.child_id.to_string();
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        this.remember_focus(window, cx);
+                                        this.open_overlay(Overlay::Subagent(child_id.clone()));
+                                        cx.notify();
+                                    }
+                                })),
                             )
                             .when(
                                 agent.status == tact_desktop_core::SubagentStatusSnapshot::Running,
                                 |row| {
                                     row.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "cancel-{}",
-                                                agent.child_id
-                                            )))
-                                            .role(Role::Button)
-                                            .focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-                                            .aria_label(self.text(TextKey::CancelSubagent))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(cx.theme().danger)
-                                            .child(self.text(TextKey::Cancel))
-                                            .on_click(cx.listener({
+                                        pill_button(
+                                            format!("cancel-{}", agent.child_id),
+                                            self.text(TextKey::Cancel),
+                                            ButtonTone::Danger,
+                                            cx,
+                                        )
+                                        .aria_label(self.text(TextKey::CancelSubagent))
+                                        .on_click(
+                                            cx.listener({
                                                 let child_id = agent.child_id.to_string();
                                                 move |this, _: &ClickEvent, _, _| {
                                                     this.dispatch(DesktopIntent::CancelSubagent {
                                                         child_id: child_id.clone(),
                                                     });
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 },
                             ),
                     )
+                    .into_any_element()
             })
             .collect::<Vec<_>>();
-        let active = self
-            .snapshot
-            .inspector
-            .subagents
-            .iter()
-            .any(|agent| agent.status == tact_desktop_core::SubagentStatusSnapshot::Running);
+        let live_tone = if running > 0 {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
         v_flex()
-            .gap_2()
+            .w_full()
+            .min_w(px(0.))
+            .gap(px(14.))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
-                    .gap_2()
-                    .child(section_label(self.text(TextKey::Subagents), cx))
-                    .when(active, |row| row.child(Orbs::new().diameter(px(24.)))),
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(Self::kicker(
+                                self.text(TextKey::Subagents).to_uppercase(),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(total.to_string()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(5.))
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(div().size(px(5.)).rounded_full().bg(live_tone))
+                            .child(match language {
+                                tact_catalog::CatalogLocale::En => format!("{running} running"),
+                                tact_catalog::CatalogLocale::Zh => format!("{running} 运行中"),
+                            }),
+                    ),
             )
             .children(rows)
             .into_any_element()
@@ -7496,16 +8111,20 @@ impl DesktopRoot {
 
     fn render_context_inspector(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let usage = &self.snapshot.inspector.context;
+        let language = self.snapshot.language;
         let evidence = self.retained_evidence();
         let weak = cx.weak_entity();
+        let count = evidence.len();
         let cards: Vec<AnyElement> = evidence
             .into_iter()
-            .map(|(row_id, hook, source, snippet)| {
+            .map(|(row_id, hook, name, source, snippet)| {
                 let weak = weak.clone();
                 ContextCard::new(
                     format!("{}-{}", if hook { "hook" } else { "tool" }, row_id.value()),
                     source,
                 )
+                .name(name)
+                .hook(hook)
                 .snippet(snippet)
                 .on_event(move |event, _, cx| {
                     let ContextCardEvent::Opened { .. } = event;
@@ -7533,67 +8152,79 @@ impl DesktopRoot {
         .output(usage.completion_tokens as u64)
         .cached(usage.cache_hit_tokens as u64)
         .reasoning(usage.reasoning_tokens as u64);
-        v_flex()
-            .gap_2()
-            .child(section_label(self.text(TextKey::Context), cx))
-            .child(
-                ContextMeter::new("inspector-context-meter", &context)
-                    .label(self.text(TextKey::Context)),
-            )
-            .child(metric(
-                self.text(TextKey::Prompt),
-                &usage.prompt_tokens.to_string(),
-                cx,
-            ))
-            .child(metric(
-                self.text(TextKey::Completion),
-                &usage.completion_tokens.to_string(),
-                cx,
-            ))
-            .child(metric(
-                self.text(TextKey::Cached),
-                &usage.cache_hit_tokens.to_string(),
-                cx,
-            ))
-            .child(metric(
-                self.text(TextKey::Reasoning),
-                &usage.reasoning_tokens.to_string(),
-                cx,
-            ))
-            .child(metric(
-                self.text(TextKey::Window),
-                &usage
-                    .context_window
-                    .map(|window| window.to_string())
-                    .unwrap_or_else(|| "—".into()),
-                cx,
-            ))
-            .when(!cards.is_empty(), |body| {
-                let mut body = body
-                    .child(section_label(self.text(TextKey::RetainedEvidence), cx))
+        let heading = match language {
+            tact_catalog::CatalogLocale::En => "CONTEXT WINDOW",
+            tact_catalog::CatalogLocale::Zh => "上下文窗口",
+        };
+        let window_label = match language {
+            tact_catalog::CatalogLocale::En => "Context window",
+            tact_catalog::CatalogLocale::Zh => "上下文窗口",
+        };
+        let help = match language {
+            tact_catalog::CatalogLocale::En => "Evidence the run still holds in context.",
+            tact_catalog::CatalogLocale::Zh => "本轮运行仍保留在上下文中的证据。",
+        };
+        let mut body = v_flex().w_full().min_w(px(0.)).gap(px(16.)).child(
+            ContextMeter::new("inspector-context-meter", &context)
+                .label(heading)
+                .window_label(window_label)
+                .stat_labels(
+                    self.text(TextKey::Prompt),
+                    self.text(TextKey::Completion),
+                    self.text(TextKey::Cached),
+                    self.text(TextKey::Reasoning),
+                ),
+        );
+        if !cards.is_empty() {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(Self::kicker(self.text(TextKey::RetainedEvidence), cx))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(count.to_string()),
+                            ),
+                    )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .w_full()
+                            .mt(px(5.))
+                            .text_size(px(11.))
+                            .line_height(px(16.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(match self.snapshot.language {
-                                tact_catalog::CatalogLocale::En => {
-                                    "Evidence the run still holds in context."
-                                }
-                                tact_catalog::CatalogLocale::Zh => {
-                                    "本轮运行仍保留在上下文中的证据。"
-                                }
-                            }),
-                    );
-                for card in cards {
-                    body = body.child(card);
-                }
-                body
-            })
-            .into_any_element()
+                            .child(help),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(8.))
+                            .mt(px(10.))
+                            .children(cards),
+                    ),
+            );
+        }
+        body.into_any_element()
     }
 
     /// Hook contexts and tool outputs the run still carries, newest first.
-    fn retained_evidence(&self) -> Vec<(RowId, bool, String, String)> {
+    fn retained_evidence(&self) -> Vec<(RowId, bool, String, String, String)> {
         let mut evidence = Vec::new();
         for index in (0..self.snapshot.transcript.len()).rev() {
             let Some(row) = self.snapshot.transcript.get(index) else {
@@ -7604,6 +8235,7 @@ impl DesktopRoot {
                     evidence.push((
                         row.id,
                         true,
+                        "hook".to_string(),
                         hook.source
                             .as_deref()
                             .unwrap_or(self.text(TextKey::HookSources))
@@ -7622,12 +8254,13 @@ impl DesktopRoot {
                         if detail.trim().is_empty() {
                             continue;
                         }
-                        let source = if tool.arg_summary.is_empty() {
-                            tool.name.to_string()
-                        } else {
-                            format!("{} · {}", tool.name, tool.arg_summary)
-                        };
-                        evidence.push((tool.id, false, source, evidence_snippet(detail)));
+                        evidence.push((
+                            tool.id,
+                            false,
+                            tool.name.to_string(),
+                            tool.arg_summary.to_string(),
+                            evidence_snippet(detail),
+                        ));
                     }
                 }
                 _ => {}
@@ -7667,27 +8300,68 @@ impl DesktopRoot {
     fn render_gate_banner(
         &self,
         gate: tact_desktop_core::GateCard,
+        docked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // A slim status line, not a second copy of the card: one dot, what is
+        // being asked of the user, the pending question in muted ink, and the
+        // Review jump. When the card scrolls out of view this is what keeps
+        // the decision on screen.
+        let label = match (self.snapshot.language, gate.purpose) {
+            (tact_catalog::CatalogLocale::En, tact_desktop_core::UiRequestPurpose::Permission) => {
+                "Permission needed"
+            }
+            (tact_catalog::CatalogLocale::En, _) => "Approval needed",
+            (tact_catalog::CatalogLocale::Zh, tact_desktop_core::UiRequestPurpose::Permission) => {
+                "需要授权"
+            }
+            (tact_catalog::CatalogLocale::Zh, _) => "需要确认",
+        };
         h_flex()
             .debug_selector(|| "gate-banner".into())
             .w_full()
             // Shares the card's width, so the strip has one right edge instead
             // of two. Both fill the composer's column now.
             .min_w_0()
-            .gap_2()
-            .rounded_md()
+            .items_center()
+            .gap(px(8.))
+            // Docked onto the task card the strip is the top of one shell:
+            // tightened top corners, square bottom, no gutter between them.
+            .when(docked, |strip| {
+                strip
+                    .rounded_tl(px(6.))
+                    .rounded_tr(px(6.))
+                    .rounded_bl(px(0.))
+                    .rounded_br(px(0.))
+            })
+            .when(!docked, |strip| strip.rounded(px(10.)))
             .border_1()
-            .border_color(cx.theme().warning)
-            .bg(cx.theme().warning.opacity(0.08))
-            .px_3()
-            .py_2()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .px(px(12.))
+            .py(px(7.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(cx.theme().warning),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(label),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
                     .child(gate_prompt_line(&gate.prompt).to_string()),
             )
             .child(
@@ -7700,8 +8374,14 @@ impl DesktopRoot {
                     .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
                     .aria_label(self.text(TextKey::Review))
                     .cursor_pointer()
-                    .text_xs()
-                    .text_color(cx.theme().warning)
+                    .flex_none()
+                    .rounded(px(6.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .text_size(px(11.))
+                    .font_semibold()
+                    .text_color(cx.theme().primary)
+                    .hover(|style| style.bg(cx.theme().accent))
                     .child(self.text(TextKey::Review))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.remember_focus(window, cx);
@@ -7787,6 +8467,7 @@ impl DesktopRoot {
     }
 
     fn render_sticky(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = theme::current(cx);
         let pending = crate::ui::sticky::pending_gate(&self.snapshot.pending_gates).cloned();
         let all_tasks = &self.snapshot.inspector.tasks;
         let completed = all_tasks
@@ -7846,22 +8527,25 @@ impl DesktopRoot {
                         })
                         .role(Role::Status)
                         .w_full()
-                        .min_w_0()
+                        .min_w(px(0.))
                         .items_center()
-                        .gap_2()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .pt(px(4.))
+                        .pb(px(2.))
                         .child(
                             div()
                                 .flex_none()
-                                .text_xs()
+                                .text_size(px(10.))
                                 .font_semibold()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text(Self::sticky_status_key(status))),
+                                .text_color(palette.faint)
+                                .child(self.text(Self::sticky_status_key(status)).to_uppercase()),
                         )
                         .child(
                             div()
                                 .flex_none()
-                                .text_xs()
-                                .font_family(theme::MONO_FONT_FAMILY)
+                                .text_size(px(10.))
+                                .font_semibold()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(count.to_string()),
                         )
@@ -7880,16 +8564,20 @@ impl DesktopRoot {
                     .role(Role::Status)
                     .aria_label(task.subject.to_string())
                     .w_full()
-                    .min_w_0()
+                    .min_w(px(0.))
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(cx.theme().secondary))
                     .child(Self::marker_for(status, cx))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(0.))
                             .truncate()
-                            .text_sm()
+                            .text_size(px(12.5))
                             .child(task.subject.to_string()),
                     )
                     // The row's metadata, in the kit's order: owner, what it is
@@ -7900,9 +8588,11 @@ impl DesktopRoot {
                     .child(
                         div()
                             .flex_none()
-                            .text_xs()
+                            .w(px(20.))
+                            .text_right()
                             .font_family(theme::MONO_FONT_FAMILY)
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(px(10.))
+                            .text_color(palette.faint)
                             .child(format!("{painted:02}")),
                     )
                     .into_any_element(),
@@ -7917,7 +8607,8 @@ impl DesktopRoot {
                     .debug_selector(|| "sticky-tasks-more".into())
                     .role(Role::Status)
                     .w_full()
-                    .text_xs()
+                    .px(px(6.))
+                    .text_size(px(10.))
                     .text_color(cx.theme().muted_foreground)
                     .child(more)
                     .into_any_element(),
@@ -7931,6 +8622,13 @@ impl DesktopRoot {
         let goals = self.snapshot.inspector.goals.len();
         let agents = self.snapshot.inspector.subagents.len();
         let background = self.snapshot.inspector.background.len();
+        let running_background = self
+            .snapshot
+            .inspector
+            .background
+            .iter()
+            .filter(|task| task.status == tact_desktop_core::BackgroundTaskStatusSnapshot::Running)
+            .count();
         // The TUI host hides its sticky when every domain is quiet; the card
         // merges those domains, so it paints while any of them would keep the
         // TUI strip up. An all-completed task list on its own is not enough.
@@ -7940,10 +8638,60 @@ impl DesktopRoot {
             &self.snapshot.inspector.subagents,
             &self.snapshot.inspector.background,
         );
+        // A pending decision docks onto the task card the way the card docks
+        // onto the composer: one shell, hairline seams, no gutter between.
+        let gate_docked = pending.is_some() && card_visible;
+        let all_complete = task_total > 0 && completed == task_total;
         let chevron = if self.sticky_tasks_collapsed {
             IconName::ChevronDown
         } else {
             IconName::ChevronUp
+        };
+        let current_label: Option<(String, bool)> = if all_complete {
+            Some((
+                match self.snapshot.language {
+                    tact_catalog::CatalogLocale::En => "All tasks complete".to_string(),
+                    tact_catalog::CatalogLocale::Zh => "全部任务已完成".to_string(),
+                },
+                false,
+            ))
+        } else {
+            current.map(|task| {
+                (
+                    task.subject.to_string(),
+                    task.status == tact_desktop_core::TaskStatusSnapshot::InProgress,
+                )
+            })
+        };
+        let has_current = current_label.is_some();
+        let glyph = if all_complete {
+            div()
+                .flex_none()
+                .size(px(22.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().success.opacity(0.14))
+                .child(
+                    Icon::new(IconName::Check)
+                        .size(px(12.))
+                        .text_color(cx.theme().success),
+                )
+        } else {
+            div()
+                .flex_none()
+                .size(px(22.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().accent)
+                .child(
+                    Icon::new(IconName::LoaderCircle)
+                        .size(px(13.))
+                        .text_color(cx.theme().primary),
+                )
         };
 
         v_flex()
@@ -7959,7 +8707,11 @@ impl DesktopRoot {
             // a narrower surface floating above it.
             .px(px(crate::ui::layout::COMPOSER_PADDING_X))
             .pt_2()
-            .pb(px(crate::ui::layout::ACCESSORY_GAP))
+            .pb(px(if card_visible {
+                0.
+            } else {
+                crate::ui::layout::ACCESSORY_GAP
+            }))
             .child(
                 v_flex()
                     .id("sticky-column")
@@ -7968,9 +8720,9 @@ impl DesktopRoot {
                     .max_w(px(crate::ui::layout::COMPOSER_WIDTH))
                     .mx_auto()
                     .items_start()
-                    .gap_2()
+                    .gap(px(if gate_docked { 0. } else { 8. }))
                     .when_some(pending, |strip, gate| {
-                        strip.child(self.render_gate_banner(gate, cx))
+                        strip.child(self.render_gate_banner(gate, gate_docked, cx))
                     })
                     .when(card_visible, |strip| {
                         strip.child(
@@ -7986,150 +8738,216 @@ impl DesktopRoot {
                                 // separate surface rather than its header.
                                 .w_full()
                                 .flex_none()
-                                .min_w_0()
-                                .rounded_lg()
+                                .min_w(px(0.))
+                                // Docked header: tightened top corners, square
+                                // bottom corners, and no bottom border — the
+                                // composer below drops its top border so the
+                                // two read as one shell.
+                                .rounded_tl(px(if gate_docked { 0. } else { 6. }))
+                                .rounded_tr(px(if gate_docked { 0. } else { 6. }))
+                                .rounded_bl(px(0.))
+                                .rounded_br(px(0.))
                                 .border_1()
+                                .border_b_0()
+                                .when(gate_docked, |card| card.border_t_0())
                                 .border_color(cx.theme().border)
                                 .bg(cx.theme().popover)
-                                .p_3()
-                                .gap_2()
+                                .overflow_hidden()
                                 .child(
-                                    h_flex()
+                                    v_flex()
                                         .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_2()
+                                        .min_w(px(0.))
+                                        .px(px(12.))
+                                        .pt(px(9.))
+                                        .pb(px(12.))
+                                        .gap(px(2.))
                                         .child(
-                                            div()
-                                                .flex_none()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(format!(
-                                                    "{} {completed}/{task_total}",
-                                                    self.text(TextKey::Tasks).to_uppercase()
-                                                )),
-                                        )
-                                        .when_some(current, |header, task| {
-                                            header.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .child(task.subject.to_string()),
-                                            )
-                                        })
-                                        .when(current.is_none(), |header| {
-                                            header.child(div().flex_1())
-                                        })
-                                        .child(sticky_count(
-                                            self.text(TextKey::Goals),
-                                            goals,
-                                            InspectorTab::Goals,
-                                            cx,
-                                        ))
-                                        .child(sticky_count(
-                                            self.text(TextKey::Subagents),
-                                            agents,
-                                            InspectorTab::Subagents,
-                                            cx,
-                                        ))
-                                        .when(background > 0, |header| {
-                                            header.child(sticky_count(
-                                                self.text(TextKey::Background),
-                                                background,
-                                                InspectorTab::Background,
-                                                cx,
-                                            ))
-                                        })
-                                        .child(
-                                            div()
-                                                .id("toggle-sticky-tasks")
-                                                .debug_selector(|| "toggle-sticky-tasks".into())
-                                                .role(Role::Button)
-                                                .focusable()
-                                                .tab_stop(true)
-                                                .focus_visible(|style| {
-                                                    style.bg(gpui::rgba(0x007aff22))
-                                                })
-                                                .aria_label(if self.sticky_tasks_collapsed {
-                                                    self.text(TextKey::ExpandStickyTasks)
-                                                } else {
-                                                    self.text(TextKey::CollapseStickyTasks)
-                                                })
-                                                .cursor_pointer()
-                                                .rounded_md()
-                                                .p_1()
-                                                .hover(|style| style.bg(cx.theme().muted))
+                                            h_flex()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .child(glyph)
                                                 .child(
-                                                    Icon::new(chevron)
-                                                        .size(px(13.))
-                                                        .text_color(cx.theme().muted_foreground),
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .items_baseline()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_semibold()
+                                                                .text_color(palette.faint)
+                                                                .child("TASKS"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.))
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child(format!(
+                                                                    "{completed}/{task_total}"
+                                                                )),
+                                                        ),
                                                 )
-                                                .on_click(cx.listener(
-                                                    |this, _: &ClickEvent, _, cx| {
-                                                        this.sticky_tasks_collapsed =
-                                                            !this.sticky_tasks_collapsed;
-                                                        // A collapsed strip shows one row, so
-                                                        // a remembered offset would reopen
-                                                        // mid-list with no way to see the
-                                                        // rows above.
-                                                        this.sticky_tasks_scroll = 0;
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        ),
+                                                .when_some(current_label, |header, (label, strong)| {
+                                                    header.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .truncate()
+                                                            .pl(px(8.))
+                                                            .ml(px(2.))
+                                                            .border_l_1()
+                                                            .border_color(cx.theme().border)
+                                                            .text_size(px(12.))
+                                                            .when(strong, |text| {
+                                                                text.font_semibold()
+                                                                    .text_color(cx.theme().foreground)
+                                                            })
+                                                            .when(!strong, |text| {
+                                                                text.text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                            })
+                                                            .child(label),
+                                                    )
+                                                })
+                                                .when(!has_current, |header| {
+                                                    header.child(div().flex_1())
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .child(sticky_count(
+                                                            self.text(TextKey::Goals),
+                                                            goals,
+                                                            InspectorTab::Goals,
+                                                            cx.theme().warning,
+                                                            false,
+                                                            cx,
+                                                        ))
+                                                        .child(sticky_count(
+                                                            self.text(TextKey::Subagents),
+                                                            agents,
+                                                            InspectorTab::Subagents,
+                                                            cx.theme().primary,
+                                                            false,
+                                                            cx,
+                                                        ))
+                                                        .child(sticky_count(
+                                                            self.text(TextKey::Background),
+                                                            background,
+                                                            InspectorTab::Background,
+                                                            cx.theme().success,
+                                                            running_background > 0,
+                                                            cx,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("toggle-sticky-tasks")
+                                                        .debug_selector(|| "toggle-sticky-tasks".into())
+                                                        .role(Role::Button)
+                                                        .focusable()
+                                                        .tab_stop(true)
+                                                        .focus_visible(|style| {
+                                                            style.bg(cx.theme().accent)
+                                                        })
+                                                        .aria_label(if self.sticky_tasks_collapsed {
+                                                            self.text(TextKey::ExpandStickyTasks)
+                                                        } else {
+                                                            self.text(TextKey::CollapseStickyTasks)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .flex_none()
+                                                        .size(px(24.))
+                                                        .rounded(px(6.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|style| {
+                                                            style.bg(cx.theme().secondary)
+                                                        })
+                                                        .child(
+                                                            Icon::new(chevron)
+                                                                .size(px(13.))
+                                                                .text_color(cx.theme().muted_foreground),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _: &ClickEvent, _, cx| {
+                                                                this.sticky_tasks_collapsed =
+                                                                    !this.sticky_tasks_collapsed;
+                                                                // A collapsed strip shows one row, so
+                                                                // a remembered offset would reopen
+                                                                // mid-list with no way to see the
+                                                                // rows above.
+                                                                this.sticky_tasks_scroll = 0;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .when(!self.sticky_tasks_collapsed || task_total == 1, |card| {
+                                            card.child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .gap(px(2.))
+                                                    .pt(px(4.))
+                                                    .children(grouped)
+                                                    // The strip is a summary, so its overflow
+                                                    // scrolls inside it rather than growing the
+                                                    // card over the transcript above.
+                                                    .on_scroll_wheel(cx.listener(
+                                                        |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                                                            let delta = f32::from(
+                                                                event.delta.pixel_delta(px(20.)).y,
+                                                            );
+                                                            if delta == 0. {
+                                                                return;
+                                                            }
+                                                            let step = delta.signum() as i64;
+                                                            let next = (this.sticky_tasks_scroll as i64
+                                                                - step)
+                                                                .max(0)
+                                                                as usize;
+                                                            if next != this.sticky_tasks_scroll {
+                                                                this.sticky_tasks_scroll = next;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        }),
                                 )
-                                .child(
+                                // The seam: a 3px progress line when there are
+                                // tasks, otherwise a 1px hairline, so the docked
+                                // card and composer always share a boundary.
+                                .child(if task_total > 0 {
                                     div()
-                                        .h(px(3.))
                                         .w_full()
-                                        .rounded_full()
+                                        .h(px(3.))
                                         .bg(cx.theme().muted)
                                         .child(
                                             div()
                                                 .h_full()
                                                 .w(gpui::relative(progress))
-                                                .rounded_full()
-                                                .bg(if completed == task_total {
+                                                .bg(if all_complete {
                                                     cx.theme().success
                                                 } else {
                                                     cx.theme().primary
                                                 }),
-                                        ),
-                                )
-                                .when(!self.sticky_tasks_collapsed || task_total == 1, |card| {
-                                    card.child(
-                                        v_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .children(grouped)
-                                            // The strip is a summary, so its overflow
-                                            // scrolls inside it rather than growing the
-                                            // card over the transcript above.
-                                            .on_scroll_wheel(cx.listener(
-                                                |this, event: &gpui::ScrollWheelEvent, _, cx| {
-                                                    let delta = f32::from(
-                                                        event.delta.pixel_delta(px(20.)).y,
-                                                    );
-                                                    if delta == 0. {
-                                                        return;
-                                                    }
-                                                    let step = delta.signum() as i64;
-                                                    let next = (this.sticky_tasks_scroll as i64
-                                                        - step)
-                                                        .max(0)
-                                                        as usize;
-                                                    if next != this.sticky_tasks_scroll {
-                                                        this.sticky_tasks_scroll = next;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w_full()
+                                        .h(px(1.))
+                                        .bg(cx.theme().border)
+                                        .into_any_element()
                                 }),
                         )
                     }),
@@ -8142,14 +8960,21 @@ impl DesktopRoot {
         match status {
             GroupStatus::Pending => div()
                 .flex_none()
-                .size(px(12.))
+                .size(px(16.))
                 .rounded_full()
                 .border_1()
-                .border_color(cx.theme().muted_foreground)
+                .border_color(cx.theme().input)
                 .into_any_element(),
-            GroupStatus::InProgress => Icon::new(IconName::LoaderCircle)
-                .size(px(13.))
-                .text_color(cx.theme().info)
+            GroupStatus::InProgress => div()
+                .flex_none()
+                .size(px(16.))
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().primary)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(6.)).rounded_full().bg(cx.theme().primary))
                 .into_any_element(),
         }
     }
@@ -8170,19 +8995,19 @@ impl DesktopRoot {
         }
         if !task.blocked_by.is_empty() {
             let ids: Vec<String> = task.blocked_by.iter().map(|id| format!("#{id}")).collect();
-            parts.push(format!("⏳ {}", ids.join(", ")));
+            parts.push(ids.join(", "));
         }
         if let Some(elapsed) =
             crate::ui::sticky::elapsed_label(task.started_at, task.completed_at, now_ms)
         {
-            parts.push(format!("⏱ {elapsed}"));
+            parts.push(elapsed);
         }
         div()
             .flex_none()
-            .text_xs()
+            .text_size(px(10.))
             .font_family(theme::MONO_FONT_FAMILY)
             .text_color(cx.theme().muted_foreground)
-            .child(parts.join("  "))
+            .child(parts.join(" · "))
             .into_any_element()
     }
 
@@ -8661,9 +9486,12 @@ impl DesktopRoot {
                 .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
                 .aria_label(self.text(TextKey::Attachment))
                 .cursor_pointer()
-                .rounded(px(6.))
-                .p(px(4.))
-                .hover(|style| style.bg(cx.theme().muted))
+                .rounded(px(8.))
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|style| style.bg(cx.theme().secondary))
                 .child(
                     Icon::new(IconName::File)
                         .size(px(14.))
@@ -8855,6 +9683,14 @@ impl DesktopRoot {
     }
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let docked = crate::ui::sticky::card_visible(
+            &self.snapshot.inspector.tasks,
+            &self.snapshot.inspector.goals,
+            &self.snapshot.inspector.subagents,
+            &self.snapshot.inspector.background,
+        );
+        self.prompt
+            .update(cx, |prompt, cx| prompt.set_docked(docked, cx));
         let labels = prompt_bar_labels(self.snapshot.language);
         self.prompt.update(cx, |prompt, cx| {
             prompt.set_labels(labels, window, cx);
@@ -9253,6 +10089,35 @@ impl DesktopRoot {
             Some(Overlay::Reader(reader)) => reader.clone(),
             _ => return None,
         };
+        if let Some(ReaderRef::Background(id)) = reader.reference.clone()
+            && let Some(task) = self
+                .snapshot
+                .inspector
+                .background
+                .iter()
+                .find(|task| task.id.as_ref() == id)
+                .cloned()
+        {
+            return Some(self.render_background_reader_overlay(&task, window, cx));
+        }
+        if let Some(ReaderRef::ToolOutput(row)) = reader.reference.clone()
+            && let Some(tool) = self
+                .tool_row(row)
+                .filter(|tool| is_runner_tool_row(tool))
+                .cloned()
+        {
+            let truncated = tool.output.truncated;
+            if let Some(Overlay::Reader(stored)) = &mut self.overlay {
+                stored.artifact_view = reader.artifact_view;
+                stored.selection = reader.selection.take();
+                stored.markdown_view = reader.markdown_view.take();
+                stored.diff_table = reader.diff_table.take();
+                stored.decisions = std::mem::take(&mut reader.decisions);
+                stored.diff_epoch = reader.diff_epoch;
+                stored.diff_applied = reader.diff_applied;
+            }
+            return Some(self.render_tool_reader_overlay(&tool, truncated, window, cx));
+        }
         let body = self.reader_body(&mut reader, window, cx);
         let truncated = match reader.reference.as_ref() {
             Some(ReaderRef::ToolOutput(row)) => self
@@ -9342,6 +10207,1050 @@ impl DesktopRoot {
                 .child(div().flex_1().min_h_0().child(body))
                 .into_any_element(),
         )
+    }
+
+    /// The dedicated tool-output modal (bash / shell and friends): header with
+    /// the tool glyph, status pill and elapsed time; the invoked command; a
+    /// result-dot strip; and the output panel with Copy.
+    ///
+    /// Replaces the generic Markdown reader for runner-style tool rows so the
+    /// command, exit status and (often ANSI-coloured) output each get a proper
+    /// surface instead of a title and a raw paragraph.
+    fn render_tool_reader_overlay(
+        &self,
+        tool: &ToolRow,
+        truncated: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme::current(cx);
+        let language = self.snapshot.language;
+        let dark = self.snapshot.appearance == Appearance::Dark;
+        let (status_label, status_tone) = match tool.status {
+            RowStatus::Pending => (self.text(TextKey::Pending), StatusTone::Muted),
+            RowStatus::Running => (self.text(TextKey::Running), StatusTone::Run),
+            RowStatus::Success | RowStatus::Resolved => {
+                (self.text(TextKey::Completed), StatusTone::Ok)
+            }
+            RowStatus::Failed => (self.text(TextKey::Failed), StatusTone::Bad),
+            RowStatus::Cancelled => (self.text(TextKey::Cancelled), StatusTone::Warn),
+            RowStatus::Unknown => (self.text(TextKey::Unknown), StatusTone::Muted),
+        };
+        let title = tool.name.to_string();
+        let summary = tool.arg_summary.to_string();
+        let command = self.tool_command_text(&tool.arg_full, &tool.arg_summary);
+        let output = tool
+            .output
+            .detail
+            .as_deref()
+            .or_else(|| {
+                (!tool.output.preview.trim().is_empty()).then(|| tool.output.preview.as_ref())
+            })
+            .unwrap_or_default()
+            .to_string();
+        let has_output = !output.trim().is_empty();
+        let ansi_output = ansi::contains_ansi(&output);
+        let line_count = output.lines().count();
+        let elapsed = tool
+            .duration_ms
+            .map(crate::ui::background::format_duration_ms);
+        let kicker = |text: &'static str| {
+            div()
+                .text_size(px(10.5))
+                .font_semibold()
+                .text_color(palette.faint)
+                .child(text)
+        };
+        let copy_header_click = {
+            let command = command.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()));
+            })
+        };
+        let copy_footer_click = {
+            let command = command.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()));
+            })
+        };
+        let copy_output_header_click = {
+            let output = output.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(output.clone()));
+            })
+        };
+        let copy_output_footer_click = {
+            let output = output.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(output.clone()));
+            })
+        };
+
+        // The result-dot strip: one dot per output line, coloured by what the
+        // line says, so a long run's shape reads at a glance.
+        let dots: Vec<gpui::Hsla> = output
+            .lines()
+            .take(32)
+            .map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    palette.faint
+                } else if trimmed.contains("FAILED")
+                    || trimmed.starts_with('✗')
+                    || trimmed.starts_with('x')
+                    || trimmed.to_lowercase().contains("error")
+                {
+                    cx.theme().danger
+                } else if trimmed.to_lowercase().starts_with("warning") || trimmed.starts_with('!')
+                {
+                    cx.theme().warning
+                } else if trimmed.starts_with('✓')
+                    || trimmed.starts_with('✔')
+                    || trimmed.contains("passed")
+                    || trimmed.contains(" ok")
+                {
+                    cx.theme().success
+                } else {
+                    cx.theme().muted_foreground
+                }
+            })
+            .collect();
+        let dot_strip = if dots.is_empty() {
+            None
+        } else {
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_wrap()
+                    .children(dots.into_iter().map(|color| {
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(color)
+                            .into_any_element()
+                    })),
+            )
+        };
+
+        let output_panel = if !has_output {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .px(px(16.))
+                .py(px(26.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded(px(10.))
+                        .bg(cx.theme().muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(theme::MONO_FONT_FAMILY)
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("···"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(match language {
+                            tact_catalog::CatalogLocale::En => "No output",
+                            tact_catalog::CatalogLocale::Zh => "暂无输出",
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(match language {
+                            tact_catalog::CatalogLocale::En => "This command produced no output.",
+                            tact_catalog::CatalogLocale::Zh => "该命令没有产生输出。",
+                        }),
+                )
+                .into_any_element()
+        } else if ansi_output {
+            div()
+                .id("tool-output-ansi")
+                .debug_selector(|| "tool-reader-ansi".into())
+                .w_full()
+                .min_w(px(0.))
+                .max_h(px(300.))
+                .overflow_y_scrollbar()
+                .child(ansi::element("reader-ansi", &ansi::parse(&output), dark))
+                .into_any_element()
+        } else {
+            div()
+                .id("tool-output-scroll")
+                .w_full()
+                .min_w(px(0.))
+                .max_h(px(300.))
+                .overflow_y_scrollbar()
+                .px(px(12.))
+                .py(px(12.))
+                .font_family(theme::MONO_FONT_FAMILY)
+                .text_size(px(11.5))
+                .line_height(px(19.))
+                .text_color(cx.theme().foreground)
+                .child(output.clone())
+                .into_any_element()
+        };
+        let output_summary = match language {
+            tact_catalog::CatalogLocale::En => format!("output · {line_count} lines"),
+            tact_catalog::CatalogLocale::Zh => format!("输出 · {line_count} 行"),
+        };
+
+        v_flex()
+            .id("reader-overlay")
+            .debug_selector(|| "reader-overlay".into())
+            .role(Role::Dialog)
+            .aria_label(title.clone())
+            .w(overlay_width(window, 620.))
+            .max_h(overlay_height(window, 660.))
+            .overflow_hidden()
+            .rounded(px(20.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_lg()
+            .child(
+                h_flex()
+                    .debug_selector(|| "reader-header".into())
+                    .w_full()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(20.))
+                    .pt(px(18.))
+                    .pb(px(14.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(36.))
+                            .rounded(px(10.))
+                            .bg(cx.theme().muted)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(">_"),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_semibold()
+                                    .line_height(px(20.))
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(summary.clone()),
+                            ),
+                    )
+                    .child(status_pill(status_label, status_tone, cx))
+                    .when_some(elapsed, |header, elapsed| {
+                        header.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO_FONT_FAMILY)
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(elapsed),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("close-reader")
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|style| style.bg(cx.theme().accent))
+                            .aria_label(self.text(TextKey::Close))
+                            .cursor_pointer()
+                            .flex_none()
+                            .size(px(30.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|style| style.bg(cx.theme().secondary))
+                            .child("✕")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_overlay();
+                                this.restore_focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(14.))
+                    .px(px(20.))
+                    .pb(px(4.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .mb(px(6.))
+                                    .child(kicker(match language {
+                                        tact_catalog::CatalogLocale::En => "COMMAND",
+                                        tact_catalog::CatalogLocale::Zh => "命令",
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("tool-copy-command")
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|style| style.bg(cx.theme().accent))
+                                            .aria_label(match language {
+                                                tact_catalog::CatalogLocale::En => "Copy command",
+                                                tact_catalog::CatalogLocale::Zh => "复制命令",
+                                            })
+                                            .cursor_pointer()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|style| style.text_color(cx.theme().foreground))
+                                            .child(match language {
+                                                tact_catalog::CatalogLocale::En => "Copy",
+                                                tact_catalog::CatalogLocale::Zh => "复制",
+                                            })
+                                            .on_click(copy_header_click),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(palette.code_bg)
+                                    .px(px(12.))
+                                    .py(px(11.))
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(11.5))
+                                    .line_height(px(18.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(command.clone()),
+                            ),
+                    )
+                    .when_some(dot_strip, |body, dots| {
+                        body.child(
+                            v_flex()
+                                .w_full()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(kicker(match language {
+                                    tact_catalog::CatalogLocale::En => "RESULT",
+                                    tact_catalog::CatalogLocale::Zh => "结果",
+                                }))
+                                .child(dots),
+                        )
+                    })
+                    .when(truncated, |body| {
+                        body.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().warning)
+                                .child(self.text(TextKey::ToolOutputTruncated)),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(kicker(match language {
+                                tact_catalog::CatalogLocale::En => "OUTPUT",
+                                tact_catalog::CatalogLocale::Zh => "输出",
+                            }))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .mt(px(6.))
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(palette.code_bg)
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(12.))
+                                            .py(px(8.))
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(div().size(px(6.)).rounded_full().bg(
+                                                        if has_output {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        },
+                                                    ))
+                                                    .child(output_summary),
+                                            )
+                                            .when(has_output, |bar| {
+                                                bar.child(
+                                                    div()
+                                                        .id("tool-copy-output")
+                                                        .role(Role::Button)
+                                                        .focusable()
+                                                        .tab_stop(true)
+                                                        .focus_visible(|style| {
+                                                            style.bg(cx.theme().accent)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .hover(|style| {
+                                                            style.text_color(cx.theme().foreground)
+                                                        })
+                                                        .child(match language {
+                                                            tact_catalog::CatalogLocale::En => {
+                                                                "Copy output"
+                                                            }
+                                                            tact_catalog::CatalogLocale::Zh => {
+                                                                "复制输出"
+                                                            }
+                                                        })
+                                                        .on_click(copy_output_header_click),
+                                                )
+                                            }),
+                                    )
+                                    .child(output_panel),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(20.))
+                    .pt(px(14.))
+                    .pb(px(18.))
+                    .child(
+                        modal_button(
+                            "tool-copy-command-button",
+                            match language {
+                                tact_catalog::CatalogLocale::En => "Copy command",
+                                tact_catalog::CatalogLocale::Zh => "复制命令",
+                            },
+                            ModalButtonTone::Secondary,
+                            cx,
+                        )
+                        .on_click(copy_footer_click),
+                    )
+                    .when(has_output, |footer| {
+                        footer.child(
+                            modal_button(
+                                "tool-copy-output-button",
+                                match language {
+                                    tact_catalog::CatalogLocale::En => "Copy output",
+                                    tact_catalog::CatalogLocale::Zh => "复制输出",
+                                },
+                                ModalButtonTone::Primary,
+                                cx,
+                            )
+                            .on_click(copy_output_footer_click),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The command line a runner tool row invoked: prefer the full argument
+    /// payload when it looks like a single command string, else the summary.
+    fn tool_command_text(&self, arg_full: &Option<Arc<str>>, arg_summary: &Arc<str>) -> String {
+        let raw = arg_full
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(arg_summary.as_ref());
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(command) = value
+                .get("command")
+                .or_else(|| value.get("cmd"))
+                .and_then(|value| value.as_str())
+        {
+            return command.to_string();
+        }
+        if trimmed.is_empty() {
+            "—".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// The dedicated Background task modal: header, command block, meta cards,
+    /// output panel, and footer actions.
+    ///
+    /// Replaces the generic Markdown reader for `ReaderRef::Background` so the
+    /// task's status, command, timestamps, output and actions each have a
+    /// proper surface instead of a bulleted list.
+    fn render_background_reader_overlay(
+        &self,
+        task: &tact_desktop_core::BackgroundTaskView,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme::current(cx);
+        let language = self.snapshot.language;
+        let dark = self.snapshot.appearance == Appearance::Dark;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let running = task.status == tact_desktop_core::BackgroundTaskStatusSnapshot::Running;
+        let status_label = background_status_label(task.status, language);
+        let status_tone = match task.status {
+            tact_desktop_core::BackgroundTaskStatusSnapshot::Running => StatusTone::Run,
+            tact_desktop_core::BackgroundTaskStatusSnapshot::Completed => StatusTone::Ok,
+            tact_desktop_core::BackgroundTaskStatusSnapshot::Error => StatusTone::Bad,
+        };
+        let elapsed = crate::ui::background::elapsed_label(task, now_ms);
+        let command = task.command.to_string();
+        let output = task.output_tail.to_string();
+        let has_output = !output.trim().is_empty();
+        let ansi_output = ansi::contains_ansi(&output);
+        let line_count = output.lines().count();
+        let started = format_timestamp_ms(task.started_at);
+        let finished = task
+            .finished_at
+            .map(format_timestamp_ms)
+            .unwrap_or_else(|| "—".into());
+        let output_path = task.output_path.as_ref().map(|path| path.to_string());
+        let title = match language {
+            tact_catalog::CatalogLocale::En => "Background task",
+            tact_catalog::CatalogLocale::Zh => "后台任务",
+        };
+        let command_label = match language {
+            tact_catalog::CatalogLocale::En => "COMMAND",
+            tact_catalog::CatalogLocale::Zh => "命令",
+        };
+        let output_label = match language {
+            tact_catalog::CatalogLocale::En => "OUTPUT",
+            tact_catalog::CatalogLocale::Zh => "输出",
+        };
+        let started_label = self.text(TextKey::DetailStarted);
+        let finished_label = match language {
+            tact_catalog::CatalogLocale::En => "Finished",
+            tact_catalog::CatalogLocale::Zh => "结束",
+        };
+        let output_path_label = match language {
+            tact_catalog::CatalogLocale::En => "Output path",
+            tact_catalog::CatalogLocale::Zh => "输出路径",
+        };
+        let kicker = |text: &'static str| {
+            div()
+                .text_size(px(10.5))
+                .font_semibold()
+                .text_color(palette.faint)
+                .child(text)
+        };
+        let field = |label: &'static str, value: String, path: bool, cx: &mut Context<Self>| {
+            v_flex()
+                .min_w(px(0.))
+                .gap(px(3.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(palette.tile)
+                .px(px(12.))
+                .py(px(9.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .truncate()
+                        .when(path, |value| {
+                            value
+                                .font_family(theme::MONO_FONT_FAMILY)
+                                .text_size(px(11.))
+                        })
+                        .when(!path, |value| {
+                            value
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                        })
+                        .text_color(cx.theme().foreground)
+                        .child(value),
+                )
+        };
+        let copy_header_click = {
+            let command = command.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()));
+            })
+        };
+        let copy_footer_click = {
+            let command = command.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()));
+            })
+        };
+        let open_log_header = output_path.clone().map(|path| {
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                let url = format!("file://{path}");
+                cx.open_url(url.as_str());
+            })
+        });
+        let open_log_footer = output_path.clone().map(|path| {
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                let url = format!("file://{path}");
+                cx.open_url(url.as_str());
+            })
+        });
+        let output_panel = if !has_output {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .px(px(16.))
+                .py(px(26.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded(px(10.))
+                        .bg(cx.theme().muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(theme::MONO_FONT_FAMILY)
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("···"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(match language {
+                            tact_catalog::CatalogLocale::En => "No output yet",
+                            tact_catalog::CatalogLocale::Zh => "暂无输出",
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(match language {
+                            tact_catalog::CatalogLocale::En => {
+                                "The task is still running — output will appear here."
+                            }
+                            tact_catalog::CatalogLocale::Zh => "任务仍在运行，输出会显示在这里。",
+                        }),
+                )
+                .into_any_element()
+        } else if ansi_output {
+            div()
+                .id("background-output-ansi")
+                .debug_selector(|| "reader-background-ansi".into())
+                .w_full()
+                .min_w(px(0.))
+                .max_h(px(190.))
+                .overflow_y_scrollbar()
+                .child(ansi::element("reader-ansi", &ansi::parse(&output), dark))
+                .into_any_element()
+        } else {
+            div()
+                .id("background-output-scroll")
+                .w_full()
+                .min_w(px(0.))
+                .max_h(px(190.))
+                .overflow_y_scrollbar()
+                .px(px(12.))
+                .py(px(12.))
+                .font_family(theme::MONO_FONT_FAMILY)
+                .text_size(px(11.5))
+                .line_height(px(19.))
+                .text_color(cx.theme().foreground)
+                .child(output.clone())
+                .into_any_element()
+        };
+        let output_summary = if running {
+            match language {
+                tact_catalog::CatalogLocale::En => "live tail".to_string(),
+                tact_catalog::CatalogLocale::Zh => "实时输出".to_string(),
+            }
+        } else {
+            match language {
+                tact_catalog::CatalogLocale::En => format!("output tail · {line_count} lines"),
+                tact_catalog::CatalogLocale::Zh => format!("输出尾部 · {line_count} 行"),
+            }
+        };
+
+        v_flex()
+            .id("reader-overlay")
+            .debug_selector(|| "reader-overlay".into())
+            .role(Role::Dialog)
+            .aria_label(title)
+            .w(overlay_width(window, 620.))
+            .max_h(overlay_height(window, 660.))
+            .overflow_hidden()
+            .rounded(px(20.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_lg()
+            .child(
+                h_flex()
+                    .debug_selector(|| "reader-header".into())
+                    .w_full()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(20.))
+                    .pt(px(18.))
+                    .pb(px(14.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(36.))
+                            .rounded(px(10.))
+                            .bg(cx.theme().muted)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(theme::MONO_FONT_FAMILY)
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(">_"),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_semibold()
+                                    .line_height(px(20.))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(task.id.to_string()),
+                            ),
+                    )
+                    .child(status_pill(status_label, status_tone, cx))
+                    .when_some(elapsed, |header, elapsed| {
+                        header.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO_FONT_FAMILY)
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(elapsed),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("close-reader")
+                            .role(Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|style| style.bg(cx.theme().accent))
+                            .aria_label(self.text(TextKey::Close))
+                            .cursor_pointer()
+                            .flex_none()
+                            .size(px(30.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|style| style.bg(cx.theme().secondary))
+                            .child("✕")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_overlay();
+                                this.restore_focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(14.))
+                    .px(px(20.))
+                    .pb(px(4.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .mb(px(6.))
+                                    .child(kicker(command_label))
+                                    .child(
+                                        div()
+                                            .id("background-copy-command")
+                                            .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|style| style.bg(cx.theme().accent))
+                                            .aria_label(match language {
+                                                tact_catalog::CatalogLocale::En => "Copy command",
+                                                tact_catalog::CatalogLocale::Zh => "复制命令",
+                                            })
+                                            .cursor_pointer()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|style| style.text_color(cx.theme().foreground))
+                                            .child(match language {
+                                                tact_catalog::CatalogLocale::En => "Copy",
+                                                tact_catalog::CatalogLocale::Zh => "复制",
+                                            })
+                                            .on_click(copy_header_click),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(palette.code_bg)
+                                    .px(px(12.))
+                                    .py(px(11.))
+                                    .font_family(theme::MONO_FONT_FAMILY)
+                                    .text_size(px(11.5))
+                                    .line_height(px(18.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(command.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(8.))
+                            .child(field(started_label, started, false, cx))
+                            .child(field(finished_label, finished, false, cx))
+                            .child(
+                                v_flex()
+                                    .col_span(2)
+                                    .min_w(px(0.))
+                                    .gap(px(3.))
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(palette.tile)
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(output_path_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT_FAMILY)
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().foreground)
+                                            .child(
+                                                output_path.clone().unwrap_or_else(|| "—".into()),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .child(kicker(output_label))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .mt(px(6.))
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(palette.code_bg)
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(12.))
+                                            .py(px(8.))
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(div().size(px(6.)).rounded_full().bg(
+                                                        if running {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        },
+                                                    ))
+                                                    .child(output_summary),
+                                            )
+                                            .when_some(open_log_header, |bar, handler| {
+                                                bar.child(
+                                                    div()
+                                                        .id("background-open-log")
+                                                        .role(Role::Button)
+                                                        .focusable()
+                                                        .tab_stop(true)
+                                                        .focus_visible(|style| {
+                                                            style.bg(cx.theme().accent)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .hover(|style| {
+                                                            style.text_color(cx.theme().foreground)
+                                                        })
+                                                        .child(match language {
+                                                            tact_catalog::CatalogLocale::En => {
+                                                                "Open log file ↗"
+                                                            }
+                                                            tact_catalog::CatalogLocale::Zh => {
+                                                                "打开日志 ↗"
+                                                            }
+                                                        })
+                                                        .on_click(handler),
+                                                )
+                                            }),
+                                    )
+                                    .child(output_panel),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(20.))
+                    .pt(px(14.))
+                    .pb(px(18.))
+                    .when(running, |footer| {
+                        let id = task.id.to_string();
+                        footer.child(
+                            modal_button(
+                                "background-stop-task",
+                                match language {
+                                    tact_catalog::CatalogLocale::En => "Stop task",
+                                    tact_catalog::CatalogLocale::Zh => "停止任务",
+                                },
+                                ModalButtonTone::Danger,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, _| {
+                                    this.dispatch(DesktopIntent::CancelBackgroundTask {
+                                        task_id: id.clone(),
+                                    });
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        modal_button(
+                            "background-copy-command-button",
+                            match language {
+                                tact_catalog::CatalogLocale::En => "Copy command",
+                                tact_catalog::CatalogLocale::Zh => "复制命令",
+                            },
+                            ModalButtonTone::Secondary,
+                            cx,
+                        )
+                        .on_click(copy_footer_click),
+                    )
+                    .when_some(open_log_footer, |footer, handler| {
+                        footer.child(
+                            modal_button(
+                                "background-open-output",
+                                match language {
+                                    tact_catalog::CatalogLocale::En => "Open output file",
+                                    tact_catalog::CatalogLocale::Zh => "打开输出文件",
+                                },
+                                ModalButtonTone::Primary,
+                                cx,
+                            )
+                            .on_click(handler),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Picks the typed surface for the row behind a reader.
@@ -12737,6 +14646,318 @@ enum FormValue {
     Setting(SettingId, SettingValue),
 }
 
+/// Semantic tone for a status pill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusTone {
+    Ok,
+    Run,
+    Warn,
+    Bad,
+    Muted,
+}
+
+/// A rounded status pill: tinted background, dot, label.
+fn status_pill(
+    label: impl Into<SharedString>,
+    tone: StatusTone,
+    cx: &mut Context<DesktopRoot>,
+) -> impl IntoElement {
+    let (fg, bg) = match tone {
+        StatusTone::Ok => (cx.theme().success, cx.theme().success.opacity(0.14)),
+        StatusTone::Run => (cx.theme().primary, cx.theme().accent),
+        StatusTone::Warn => (cx.theme().warning, cx.theme().warning.opacity(0.14)),
+        StatusTone::Bad => (cx.theme().danger, cx.theme().danger.opacity(0.12)),
+        StatusTone::Muted => (cx.theme().muted_foreground, cx.theme().muted),
+    };
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(10.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(div().flex_none().size(px(5.)).rounded_full().bg(fg))
+        .child(label.into())
+}
+
+/// A compact mono count chip.
+fn chip(
+    label: impl Into<SharedString>,
+    tone: StatusTone,
+    cx: &mut Context<DesktopRoot>,
+) -> impl IntoElement {
+    let (fg, bg) = match tone {
+        StatusTone::Ok => (cx.theme().success, cx.theme().success.opacity(0.14)),
+        StatusTone::Run => (cx.theme().primary, cx.theme().accent),
+        StatusTone::Warn => (cx.theme().warning, cx.theme().warning.opacity(0.14)),
+        StatusTone::Bad => (cx.theme().danger, cx.theme().danger.opacity(0.12)),
+        StatusTone::Muted => (cx.theme().muted_foreground, cx.theme().muted),
+    };
+    div()
+        .flex_none()
+        .font_family(theme::MONO_FONT_FAMILY)
+        .text_size(px(9.5))
+        .font_semibold()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .child(label.into())
+}
+
+/// Visual weight of an inspector action button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+/// A compact 24px inspector action button.
+fn pill_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    tone: ButtonTone,
+    cx: &mut Context<DesktopRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    let label = label.into();
+    let palette = theme::current(cx);
+    let button = div()
+        .id(id)
+        .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.bg(cx.theme().accent))
+        .aria_label(label.clone())
+        .cursor_pointer()
+        .h(px(24.))
+        .px(px(9.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .child(label);
+    match tone {
+        ButtonTone::Secondary => button
+            .border_1()
+            .border_color(palette.input)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().foreground)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .hover(|style| style.bg(cx.theme().secondary)),
+        ButtonTone::Danger => button
+            .border_1()
+            .border_color(gpui::rgba(0x00000000))
+            .text_color(cx.theme().danger)
+            .hover(|style| style.bg(cx.theme().danger.opacity(0.12))),
+        ButtonTone::Ghost => button
+            .border_1()
+            .border_color(gpui::rgba(0x00000000))
+            .text_color(cx.theme().muted_foreground)
+            .hover(|style| style.bg(cx.theme().secondary)),
+    }
+}
+
+/// Visual weight of a modal footer button (32px tall).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalButtonTone {
+    Secondary,
+    Danger,
+    Primary,
+}
+
+/// A 32px modal footer button.
+fn modal_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    tone: ModalButtonTone,
+    cx: &mut Context<DesktopRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    let label = label.into();
+    let palette = theme::current(cx);
+    let button = div()
+        .id(id)
+        .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.bg(cx.theme().accent))
+        .aria_label(label.clone())
+        .cursor_pointer()
+        .h(px(32.))
+        .px(px(14.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .text_size(px(12.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(label);
+    match tone {
+        ModalButtonTone::Secondary => button
+            .border_1()
+            .border_color(palette.input)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().foreground)
+            .hover(|style| style.bg(cx.theme().secondary)),
+        ModalButtonTone::Danger => button
+            .border_1()
+            .border_color(cx.theme().danger.opacity(0.45))
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().danger)
+            .hover(|style| style.bg(cx.theme().danger.opacity(0.12))),
+        ModalButtonTone::Primary => button
+            .border_1()
+            .border_color(gpui::rgba(0x00000000))
+            .bg(cx.theme().foreground)
+            .text_color(cx.theme().background)
+            .hover(|style| style.opacity(0.9)),
+    }
+}
+
+/// A 4px rounded usage bar.
+fn thin_bar(ratio: f32, tone: gpui::Hsla, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .bg(cx.theme().muted)
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(ratio.clamp(0.0, 1.0)))
+                .rounded_full()
+                .bg(tone),
+        )
+}
+
+/// A `label — value` line inside a goal card.
+fn kv_row(label: String, value: String, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w(px(0.))
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(10.5))
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(10.5))
+                .text_color(cx.theme().foreground)
+                .child(value),
+        )
+}
+
+/// One cell of the Run tab's 2×2 signal grid.
+fn signal_tile(
+    label: String,
+    value: String,
+    tone: gpui::Hsla,
+    cx: &mut Context<DesktopRoot>,
+) -> impl IntoElement {
+    v_flex()
+        .min_w(px(0.))
+        .gap(px(4.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().popover)
+        .shadow(theme::floating_shadow(cx))
+        .px(px(12.))
+        .py(px(10.))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(10.))
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.))
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(div().flex_none().size(px(5.)).rounded_full().bg(tone))
+                .child(div().truncate().child(value)),
+        )
+}
+
+/// The `● LIVE` indicator beside a section kicker.
+fn live_indicator(cx: &mut Context<DesktopRoot>) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .font_family(theme::MONO_FONT_FAMILY)
+        .text_size(px(10.))
+        .text_color(cx.theme().muted_foreground)
+        .child(div().size(px(5.)).rounded_full().bg(cx.theme().success))
+        .child("LIVE")
+}
+
+/// `2027-01-01 02:30:46` in local time for an epoch-millisecond timestamp.
+fn format_timestamp_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return "—".into();
+    }
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// The last non-empty line of a task's output, with ANSI escapes stripped.
+fn plain_tail_line(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        None
+    } else {
+        Some(truncate_display_text(out, 96))
+    }
+}
+
 fn filter_button(
     label: &'static str,
     selected: bool,
@@ -12802,27 +15023,13 @@ fn is_cjk_title(locale: tact_catalog::CatalogLocale, title: &str) -> bool {
 fn action_button(
     id: String,
     label: &'static str,
+    tone: ButtonTone,
     intent: DesktopIntent,
     cx: &mut Context<DesktopRoot>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-        .aria_label(label)
-        .cursor_pointer()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .px_2()
-        .py_0p5()
-        .text_xs()
-        .child(label)
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
-            this.dispatch(intent.clone());
-        }))
+    pill_button(id, label, tone, cx).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+        this.dispatch(intent.clone());
+    }))
 }
 
 fn form_action_button(
@@ -12831,22 +15038,8 @@ fn form_action_button(
     action: FormAction,
     cx: &mut Context<DesktopRoot>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-        .aria_label(label)
-        .cursor_pointer()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .px_2()
-        .py_0p5()
-        .text_xs()
-        .child(label)
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+    pill_button(id, label, ButtonTone::Secondary, cx).on_click(cx.listener(
+        move |this, _: &ClickEvent, window, cx| {
             this.remember_focus(window, cx);
             this.form_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -12859,7 +15052,8 @@ fn form_action_button(
                 choice: None,
             }));
             cx.notify();
-        }))
+        },
+    ))
 }
 
 fn extension_action(
@@ -12925,87 +15119,61 @@ fn sticky_count(
     label: &'static str,
     count: usize,
     tab: InspectorTab,
+    dot: gpui::Hsla,
+    active: bool,
     cx: &mut Context<DesktopRoot>,
 ) -> impl IntoElement {
     let text = format!("{label} {count}");
-    div()
+    let zero = count == 0;
+    h_flex()
         .id(SharedString::from(format!("sticky-count-{label}")))
         .role(Role::Button)
         .focusable()
         .tab_stop(true)
-        .focus_visible(|style| style.bg(gpui::rgba(0x007aff22)))
-        .aria_label(text.clone())
+        .focus_visible(|style| style.bg(cx.theme().accent))
+        .aria_label(text)
         .cursor_pointer()
-        .rounded_md()
-        .px_1p5()
-        .py_0p5()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .hover(|style| style.bg(cx.theme().muted))
-        .child(text)
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.select_inspector(tab, cx);
-            cx.notify();
-        }))
-}
-
-fn signal_row(
-    label: &str,
-    value: String,
-    tone: gpui::Hsla,
-    cx: &mut Context<DesktopRoot>,
-) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .justify_between()
-        .gap_2()
-        .text_size(px(11.))
-        .child(
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap(px(7.))
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label.to_string()),
-                ),
-        )
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(26.))
+        .px(px(10.))
+        .rounded_full()
+        .when(active, |pill| pill.bg(cx.theme().success.opacity(0.14)))
+        .when(!active, |pill| {
+            pill.hover(|style| style.bg(cx.theme().secondary))
+        })
+        .when(zero, |pill| pill.opacity(0.62))
+        .child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
         .child(
             div()
                 .flex_none()
-                .text_color(cx.theme().muted_foreground)
-                .child(value),
-        )
-}
-
-fn metric(label: &'static str, value: &str, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
-    h_flex()
-        .id(SharedString::from(format!("metric-{label}")))
-        .role(Role::Status)
-        .aria_label(format!("{label}: {value}"))
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .justify_between()
-        .text_sm()
-        .child(
-            div()
-                .flex_none()
+                .text_size(px(12.))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_right()
-                .child(value.to_string()),
+                .flex_none()
+                .text_size(px(12.))
+                .when(zero, |value| {
+                    value
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                })
+                .when(!zero, |value| {
+                    value.font_semibold().text_color(if active {
+                        cx.theme().success
+                    } else {
+                        cx.theme().foreground
+                    })
+                })
+                .child(count.to_string()),
         )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.select_inspector(tab, cx);
+            cx.notify();
+        }))
 }
 
 fn prompt_bar_labels(locale: tact_catalog::CatalogLocale) -> PromptBarLabels {
@@ -13224,32 +15392,6 @@ fn message_queue_labels(locale: tact_catalog::CatalogLocale) -> MessageQueueLabe
     }
 }
 
-fn plan_card_labels(locale: tact_catalog::CatalogLocale) -> PlanCardLabels {
-    match locale {
-        tact_catalog::CatalogLocale::En => PlanCardLabels::default(),
-        tact_catalog::CatalogLocale::Zh => PlanCardLabels {
-            eyebrow: "计划".into(),
-            steps: "步骤".into(),
-            aria_prefix: "计划".into(),
-            aria_of: "/".into(),
-            aria_steps_done: "项完成".into(),
-            step_prefix: "步骤".into(),
-            approve: "批准计划".into(),
-            reject: "拒绝".into(),
-            edit: "编辑计划".into(),
-            proposed: "待决定".into(),
-            approved: "已批准".into(),
-            rejected: "已拒绝".into(),
-            running: "进行中".into(),
-            completed: "已完成".into(),
-            failed: "失败".into(),
-            pending: "待处理".into(),
-            done: "完成".into(),
-            skipped: "已跳过".into(),
-        },
-    }
-}
-
 fn thinking_labels(locale: tact_catalog::CatalogLocale) -> ThinkingLabels {
     match locale {
         tact_catalog::CatalogLocale::En => ThinkingLabels::default(),
@@ -13286,15 +15428,6 @@ fn tool_call_labels(locale: tact_catalog::CatalogLocale) -> ToolCallLabels {
             unknown: "状态未知".into(),
         },
     }
-}
-
-/// A read-only section label shared by the sticky inspectors.
-fn section_label(label: &'static str, cx: &mut Context<DesktopRoot>) -> impl IntoElement {
-    div()
-        .text_xs()
-        .font_semibold()
-        .text_color(cx.theme().muted_foreground)
-        .child(label)
 }
 
 /// Per-row rendering context that the row's own data cannot answer.
@@ -14403,6 +16536,15 @@ fn tool_group_item_element(
     }
 }
 
+/// Runner-style tools (bash and friends) whose output gets the dedicated
+/// tool-output modal rather than the generic Markdown reader.
+fn is_runner_tool_row(tool: &ToolRow) -> bool {
+    matches!(
+        tool.name.as_ref(),
+        "bash" | "shell" | "sh" | "terminal" | "exec" | "run" | "command" | "powershell" | "cmd"
+    )
+}
+
 fn reader_markdown_element(
     reader: &mut ReaderState,
     window: &mut Window,
@@ -14505,10 +16647,29 @@ fn tool_row_element(
 fn evidence_snippet(text: &str) -> String {
     let line = text
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches('#')
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.chars().all(|ch| {
+                    matches!(
+                        ch,
+                        '—' | '-' | '=' | '━' | '─' | '═' | '_' | '*' | '·' | ' '
+                    )
+                })
+        })
+        .unwrap_or_default();
+    // Drop a leading `28:` line number and decorative rules around the text.
+    let line = match line.split_once(':') {
+        Some((prefix, rest))
+            if !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => line,
+    };
+    let line = line
+        .trim_start_matches(['#', '—', '━', '─', '=', ' '])
+        .trim_end_matches(['━', '─', '=', '—', ' '])
         .trim();
     let line = line.replace("**", "").replace('`', "");
     let mut chars = line.chars();
@@ -14928,29 +17089,26 @@ fn gate_element(
         }
         let request_id = gate.request_id.0;
         let session_epoch = gate.session_epoch;
-        let kicker = match locale {
-            tact_catalog::CatalogLocale::En => format!(
-                "{} · {}",
-                match gate.purpose {
-                    tact_desktop_core::UiRequestPurpose::Permission => "PERMISSION REQUEST",
-                    _ => "PLAN APPROVAL",
-                },
-                origin.to_uppercase()
-            ),
-            tact_catalog::CatalogLocale::Zh => format!(
-                "{} · {}",
-                match gate.purpose {
-                    tact_desktop_core::UiRequestPurpose::Permission => "权限请求",
-                    _ => "计划审批",
-                },
-                origin
-            ),
+        let kind_label = match (locale, gate.purpose) {
+            (tact_catalog::CatalogLocale::En, tact_desktop_core::UiRequestPurpose::Permission) => {
+                "PERMISSION REQUEST"
+            }
+            (tact_catalog::CatalogLocale::En, _) => "PLAN APPROVAL",
+            (tact_catalog::CatalogLocale::Zh, tact_desktop_core::UiRequestPurpose::Permission) => {
+                "权限请求"
+            }
+            (tact_catalog::CatalogLocale::Zh, _) => "计划审批",
         };
-        // Every host option is a button: the design's card decides in one
-        // click, and the runtime can offer four choices (allow once, deny,
-        // always for this tool, always for this pattern), so a fixed
-        // three-button component would hide one.
-        let mut actions = h_flex().flex_wrap().items_center().gap(px(7.));
+        let origin_label = match locale {
+            tact_catalog::CatalogLocale::En => origin.to_uppercase(),
+            tact_catalog::CatalogLocale::Zh => origin.clone(),
+        };
+        let palette = theme::palette(snapshot.theme, snapshot.appearance);
+        // Every host option is a button: the card decides in one click, and the
+        // runtime can offer four choices (allow once, deny, always for this
+        // tool, always for this pattern), so a fixed three-button component
+        // would hide one.
+        let mut actions = h_flex().flex_wrap().items_center().gap(px(6.));
         for (index, label) in gate.options.iter().enumerate() {
             let weak = weak.clone();
             let option_label = label.to_string();
@@ -14969,10 +17127,10 @@ fn gate_element(
                 })
                 .role(Role::Button)
                 .aria_label(option_label.clone())
-                .h(px(29.))
-                .px(px(10.))
-                .rounded(px(5.))
-                .text_size(px(10.))
+                .h(px(28.))
+                .px(px(11.))
+                .rounded(px(7.))
+                .text_size(px(11.5))
                 .focus(|style| {
                     style
                         .border_1()
@@ -14985,8 +17143,7 @@ fn gate_element(
                         .child(option_label)
                         .when_some(hint, |line, hint| {
                             let hint_color = if index == 0 {
-                                theme::palette(snapshot.theme, snapshot.appearance)
-                                    .primary_foreground
+                                palette.primary_foreground
                             } else if deny {
                                 snapshot_theme_danger(snapshot)
                             } else {
@@ -14994,7 +17151,7 @@ fn gate_element(
                             };
                             line.child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(px(9.5))
                                     .font_family(theme::MONO_FONT_FAMILY)
                                     .text_color(hint_color)
                                     .opacity(0.75)
@@ -15024,9 +17181,7 @@ fn gate_element(
             if index == 0 {
                 action = action
                     .bg(snapshot_theme_primary(snapshot))
-                    .text_color(
-                        theme::palette(snapshot.theme, snapshot.appearance).primary_foreground,
-                    )
+                    .text_color(palette.primary_foreground)
                     .font_semibold();
                 if let Some(focus) = gate_focus {
                     action = action.track_focus(focus);
@@ -15046,45 +17201,72 @@ fn gate_element(
             .clone()
             .or_else(|| gate_prompt_command(&gate.prompt));
         let command_description = gate_description(locale, gate_tool_name(snapshot, gate));
-        let signal = div()
+        // The warning lives in one small badge and the kicker, not in a heavy
+        // outline around the whole card: the decision itself stays ink on a
+        // floating surface, the same grammar as every other card in the shell.
+        let badge = div()
             .flex_none()
-            .size(px(34.))
+            .size(px(16.))
             .rounded_full()
-            .border_1()
-            .border_color(snapshot_theme_warning(snapshot))
-            .text_size(px(20.))
-            .font_family(theme::DISPLAY_FONT_FAMILY)
+            .bg(snapshot_theme_warning(snapshot).opacity(0.16))
+            .text_size(px(10.))
+            .font_semibold()
             .text_color(snapshot_theme_warning(snapshot))
             .flex()
             .items_center()
             .justify_center()
             .child("!");
-        let copy = v_flex()
-            .flex_1()
+        let header = h_flex()
+            .w_full()
             .min_w_0()
-            .gap(px(10.))
+            .items_center()
+            .gap(px(6.))
+            .child(badge)
             .child(
                 div()
+                    .flex_none()
                     .text_size(px(10.))
-                    .font_family(theme::MONO_FONT_FAMILY)
+                    .font_semibold()
                     .text_color(snapshot_theme_warning(snapshot))
-                    .child(kicker),
+                    .child(kind_label),
             )
             .child(
                 div()
-                    .text_size(px(19.))
-                    .font_semibold()
-                    .text_color(snapshot_ink(snapshot))
-                    .child(gate_prompt_line(&gate.prompt).to_string()),
+                    .ml_auto()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme::MONO_FONT_FAMILY)
+                    .text_size(px(9.5))
+                    .text_color(snapshot_row_muted(snapshot))
+                    .child(origin_label),
+            );
+        let body = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.))
+            .child(header)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_semibold()
+                            .line_height(px(19.))
+                            .text_color(snapshot_ink(snapshot))
+                            .child(gate_prompt_line(&gate.prompt).to_string()),
+                    )
+                    .when_some(command_description, |column, description| {
+                        column.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(snapshot_row_muted(snapshot))
+                                .child(description),
+                        )
+                    }),
             )
-            .when_some(command_description, |card, description| {
-                card.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(snapshot_row_muted(snapshot))
-                        .child(description),
-                )
-            })
             .when_some(prompt_command, |card, command| {
                 let clamped = command.lines().count() > GATE_COMMAND_PREVIEW_LINES;
                 card.child(
@@ -15095,15 +17277,15 @@ fn gate_element(
                         .rounded(px(8.))
                         .border_1()
                         .border_color(snapshot_row_border(snapshot))
-                        .bg(snapshot_row_background(snapshot))
+                        .bg(snapshot_code_bg(snapshot))
                         .when(clamped, |block| block.h(px(GATE_COMMAND_MAX_HEIGHT)))
                         .child(
                             div()
                                 .w_full()
                                 .overflow_y_scrollbar()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .text_size(px(12.))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_size(px(11.5))
                                 .font_family(theme::MONO_FONT_FAMILY)
                                 .text_color(snapshot_ink(snapshot))
                                 .child(command),
@@ -15111,22 +17293,20 @@ fn gate_element(
                 )
             })
             .child(actions);
-        return h_flex()
+        return v_flex()
             .id(SharedString::from(format!("gate-inline-{request_id}")))
             .debug_selector(move || format!("gate-inline-{request_id}"))
             .role(Role::Group)
             .aria_label(gate.prompt.to_string())
             .w_full()
-            .items_start()
-            .gap(px(13.))
+            .min_w_0()
             .rounded(px(12.))
             .border_1()
-            .border_color(snapshot_theme_warning(snapshot))
+            .border_color(snapshot_row_border(snapshot))
             .bg(snapshot_row_surface(snapshot))
-            .p(px(15.))
-            .shadow_sm()
-            .child(signal)
-            .child(copy)
+            .shadow(theme::floating_shadow_for(snapshot.appearance))
+            .p(px(12.))
+            .child(body)
             .into_any_element();
     }
     match gate.kind {
@@ -15452,6 +17632,12 @@ fn snapshot_row_border(snapshot: &DesktopSnapshot) -> gpui::Hsla {
     theme::palette(snapshot.theme, snapshot.appearance).border
 }
 
+/// Inline code blocks inside a snapshot-rendered card: the quiet well the
+/// command preview sits in.
+fn snapshot_code_bg(snapshot: &DesktopSnapshot) -> gpui::Hsla {
+    theme::palette(snapshot.theme, snapshot.appearance).code_bg
+}
+
 /// Groups hook items by source; a source with any pending item needs review.
 fn group_hook_sources(
     trusted: &[tact_desktop_core::HookItemSnapshot],
@@ -15672,8 +17858,11 @@ fn composer_voice_button(
         .tab_stop(true)
         .aria_label(label)
         .cursor_pointer()
-        .rounded(px(5.))
-        .p(px(4.))
+        .rounded(px(8.))
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
         .when(active, |button| button.bg(cx.theme().danger.opacity(0.14)))
         .hover(|style| style.bg(cx.theme().muted))
         .child(
@@ -15721,9 +17910,11 @@ fn composer_insert_button(
         .tab_stop(true)
         .aria_label(aria_label)
         .cursor_pointer()
-        .rounded(px(5.))
-        .px(px(4.))
-        .py(px(2.))
+        .rounded(px(8.))
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
         .text_size(px(12.))
         .text_color(cx.theme().muted_foreground)
         .hover(|style| style.bg(cx.theme().muted))
@@ -15739,12 +17930,32 @@ fn composer_insert_button(
         }))
 }
 
+/// The tab's place in the inspector strip.
+///
+/// The strip paints this order, the digit shortcuts pick by it, and the
+/// content transition reads it to know which way the user travelled.
+const fn inspector_tab_position(tab: InspectorTab) -> u64 {
+    match tab {
+        InspectorTab::Run => 0,
+        InspectorTab::Context => 1,
+        InspectorTab::Goals => 2,
+        InspectorTab::Subagents => 3,
+        InspectorTab::Background => 4,
+    }
+}
+
+/// Cubic ease-out: fast departure, soft landing. The curve the shell's
+/// transitions share.
+fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
 fn next_inspector(tab: InspectorTab) -> InspectorTab {
     match tab {
-        InspectorTab::Run => InspectorTab::Goals,
+        InspectorTab::Run => InspectorTab::Context,
+        InspectorTab::Context => InspectorTab::Goals,
         InspectorTab::Goals => InspectorTab::Subagents,
-        InspectorTab::Subagents => InspectorTab::Context,
-        InspectorTab::Context => InspectorTab::Background,
+        InspectorTab::Subagents => InspectorTab::Background,
         InspectorTab::Background => InspectorTab::Run,
     }
 }
@@ -15752,10 +17963,10 @@ fn next_inspector(tab: InspectorTab) -> InspectorTab {
 fn previous_inspector(tab: InspectorTab) -> InspectorTab {
     match tab {
         InspectorTab::Run => InspectorTab::Background,
-        InspectorTab::Goals => InspectorTab::Run,
+        InspectorTab::Context => InspectorTab::Run,
+        InspectorTab::Goals => InspectorTab::Context,
         InspectorTab::Subagents => InspectorTab::Goals,
-        InspectorTab::Context => InspectorTab::Subagents,
-        InspectorTab::Background => InspectorTab::Context,
+        InspectorTab::Background => InspectorTab::Subagents,
     }
 }
 

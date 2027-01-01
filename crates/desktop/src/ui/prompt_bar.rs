@@ -6,7 +6,8 @@ use gpui::{
     Anchor, AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    StyledImage as _, Subscription, Window, div, img, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, h_flex,
@@ -16,6 +17,7 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::theme;
 use crate::ui::leaf::{AttachmentItem, is_image_path};
 use crate::ui::row_scroll::RowScroll;
 use crate::ui::surface;
@@ -291,6 +293,10 @@ pub struct PromptBar {
     progress_visible: bool,
     footer_status: Option<SharedString>,
     submit: PromptSubmit,
+    /// Whether the composer is docked under a sticky status card: its top
+    /// corners square off and the top border is dropped so the two share one
+    /// shell.
+    docked: bool,
     attach_visible: bool,
     enhance_visible: bool,
     leading_controls: Option<ControlBuilder>,
@@ -376,6 +382,7 @@ impl PromptBar {
             progress_visible: true,
             footer_status: None,
             submit: PromptSubmit::default(),
+            docked: false,
             attach_visible: true,
             enhance_visible: true,
             leading_controls: None,
@@ -574,6 +581,14 @@ impl PromptBar {
         }
     }
 
+    /// Dock the composer under the sticky status card.
+    pub fn set_docked(&mut self, docked: bool, cx: &mut Context<Self>) {
+        if self.docked != docked {
+            self.docked = docked;
+            cx.notify();
+        }
+    }
+
     pub fn set_submit(&mut self, submit: PromptSubmit, cx: &mut Context<Self>) {
         if self.submit != submit {
             self.submit = submit;
@@ -709,6 +724,7 @@ fn end_position(text: &str) -> Position {
 
 impl Render for PromptBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = theme::current(cx);
         let leading = self
             .leading_controls
             .as_ref()
@@ -801,9 +817,9 @@ impl Render for PromptBar {
                     .role(Role::Button)
                     .aria_label(self.labels.available_models.clone())
                     .selected(self.model_menu_open)
-                    .rounded(px(5.))
-                    .px(px(4.))
-                    .py(px(2.))
+                    .rounded(px(8.))
+                    .px(px(6.))
+                    .py(px(3.))
                     .text_size(px(11.))
                     .text_color(cx.theme().muted_foreground)
                     .hover(|style| style.bg(cx.theme().muted))
@@ -941,10 +957,10 @@ impl Render for PromptBar {
             .aria_label(self.labels.send.clone())
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(px(7.))
-            .bg(cx.theme().primary)
-            .text_color(cx.theme().primary_foreground)
+            .size(px(30.))
+            .rounded_full()
+            .bg(cx.theme().foreground)
+            .text_color(cx.theme().background)
             .cursor_pointer()
             .child(match self.submit {
                 PromptSubmit::Label => self.labels.send.clone().into_any_element(),
@@ -964,8 +980,8 @@ impl Render for PromptBar {
             .aria_label(self.labels.cancel.clone())
             .items_center()
             .justify_center()
-            .size(px(28.))
-            .rounded(px(7.))
+            .size(px(30.))
+            .rounded_full()
             .bg(cx.theme().danger)
             .text_color(cx.theme().primary_foreground)
             .cursor_pointer()
@@ -987,24 +1003,31 @@ impl Render for PromptBar {
             |row, status| {
                 row.child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(status),
                 )
             },
         );
+        let leading_group = h_flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .children(leading);
         let footer = h_flex()
             .w_full()
             .items_center()
             .gap_1()
-            .children(leading)
+            .child(leading_group)
             .child(footer_spacer)
             .child(model_control)
             .children(trailing)
             // The stop control is transient. Reserve its slot while idle so
             // starting a run does not move the model and permission pickers.
             .when(running, |row| row.child(stop))
-            .when(!running, |row| row.child(div().size(px(28.))))
+            .when(!running, |row| row.child(div().size(px(30.))))
             .child(send);
         let mut attachments = h_flex()
             .debug_selector(|| "prompt-bar-attachments".into())
@@ -1068,6 +1091,7 @@ impl Render for PromptBar {
             );
             attachments = attachments.child(chip);
         }
+        let docked = self.docked;
         v_flex()
             .id(ElementId::Name(self.id.clone()))
             .role(Role::Group)
@@ -1075,11 +1099,24 @@ impl Render for PromptBar {
             .w_full()
             .min_w_0()
             .gap_2()
-            .rounded(px(12.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .p_2()
+            .when(docked, |bar| {
+                bar.border_t_0()
+                    .rounded_tl(px(0.))
+                    .rounded_tr(px(0.))
+                    .rounded_bl(px(20.))
+                    .rounded_br(px(20.))
+            })
+            .when(!docked, |bar| bar.rounded(px(20.)))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(cx.theme().popover, 0.0),
+                linear_color_stop(palette.tile, 1.0),
+            ))
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(12.))
             .when(!self.attachments.is_empty(), |bar| bar.child(attachments))
             .when(!suggestions.is_empty(), |bar| {
                 bar.child(

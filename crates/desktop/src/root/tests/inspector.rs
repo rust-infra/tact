@@ -185,14 +185,46 @@ fn inspector_tabs_switch_through_the_real_controller(cx: &mut TestAppContext) {
         });
         window.draw(cx).clear(cx);
     });
-    let goals = window
+    // The strip paints Run, Context, Goals, Subagents, Background: Context
+    // sits right after Run and the digit shortcuts follow the same order.
+    let context = window
         .debug_bounds("inspector-tab-1")
+        .expect("Context inspector tab");
+    window.simulate_click(context.center(), gpui::Modifiers::default());
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        window.update(|_, cx| root.read(cx).snapshot.inspector.tab),
+        InspectorTab::Context
+    );
+    assert_eq!(
+        window.update(|_, cx| root.read(cx).inspector_tab_shift),
+        1.0,
+        "moving right slides the incoming page in from the right"
+    );
+
+    let goals = window
+        .debug_bounds("inspector-tab-2")
         .expect("Goals inspector tab");
     window.simulate_click(goals.center(), gpui::Modifiers::default());
     window.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(
         window.update(|_, cx| root.read(cx).snapshot.inspector.tab),
         InspectorTab::Goals
+    );
+
+    let run = window
+        .debug_bounds("inspector-tab-0")
+        .expect("Run inspector tab");
+    window.simulate_click(run.center(), gpui::Modifiers::default());
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        window.update(|_, cx| root.read(cx).snapshot.inspector.tab),
+        InspectorTab::Run
+    );
+    assert_eq!(
+        window.update(|_, cx| root.read(cx).inspector_tab_shift),
+        -1.0,
+        "moving back slides the incoming page in from the left"
     );
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);
@@ -228,9 +260,9 @@ fn the_sticky_card_matches_the_composer_column(cx: &mut TestAppContext) {
         "the card shares the composer's left gutter"
     );
     assert_eq!(
-        composer.origin.y - card.bottom(),
-        px(crate::ui::layout::ACCESSORY_GAP),
-        "the card settles one tight gap above the composer: card={card:?}, composer={composer:?}"
+        composer.origin.y,
+        card.bottom(),
+        "the card docks flush onto the composer with no gap: card={card:?}, composer={composer:?}"
     );
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);
