@@ -1,19 +1,22 @@
 //! Local prompt composer built on `gpui-component`'s textarea.
 
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Subscription, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px,
+    StyledImage as _, Subscription, Transformation, Window, div, img, linear_color_stop,
+    linear_gradient, percentage, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, h_flex,
     input::{InputEvent, InputState, Position, Textarea, TextareaState},
     popover::Popover,
-    spinner::Spinner,
     v_flex,
 };
 
@@ -26,6 +29,10 @@ const MODEL_MENU_ROW_HEIGHT: f32 = 27.5;
 const MODEL_MENU_VISIBLE_ROWS: usize = 8;
 const SUGGESTION_ROW_HEIGHT: f32 = 27.5;
 const SUGGESTION_VISIBLE_ROWS: usize = 8;
+/// How long the stop control takes for one full turn.
+const SPIN_PERIOD: Duration = Duration::from_millis(900);
+/// How often the stop control nudges its own frame while a run is live.
+const SPIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 fn clipboard_image_path(cx: &App) -> Option<PathBuf> {
     let item = cx.read_from_clipboard()?;
@@ -291,6 +298,20 @@ pub struct PromptBar {
     attachments: Vec<AttachmentItem>,
     progress: ProgressState,
     progress_visible: bool,
+    /// When the live run's spinner started turning.
+    ///
+    /// The composer owns this clock rather than gpui-component's `Spinner`:
+    /// that one relies on an animation id shared by every spinner in the
+    /// window, and a queued prompt taking over never paints a non-running
+    /// frame between the previous run and its own, so the inherited element
+    /// could stay at whatever angle it last had. Resetting the clock on every
+    /// transition into `Running` guarantees each run — queued or typed —
+    /// starts a visible turn.
+    spin_started: Option<Instant>,
+    /// Frames the spin clock has ticked in the current run, bumped on every
+    /// tick so a test can tell the spinner is repainting.
+    pub(crate) spin_frame: u64,
+    spin_task_running: bool,
     footer_status: Option<SharedString>,
     submit: PromptSubmit,
     /// Whether the composer is docked under a sticky status card: its top
@@ -380,6 +401,9 @@ impl PromptBar {
             attachments: Vec::new(),
             progress: ProgressState::Pending,
             progress_visible: true,
+            spin_started: None,
+            spin_frame: 0,
+            spin_task_running: false,
             footer_status: None,
             submit: PromptSubmit::default(),
             docked: false,
@@ -561,10 +585,53 @@ impl PromptBar {
     }
 
     pub fn set_progress(&mut self, progress: ProgressState, cx: &mut Context<Self>) {
-        if self.progress != progress {
-            self.progress = progress;
-            cx.notify();
+        if self.progress == progress {
+            return;
         }
+        let running = matches!(progress, ProgressState::Running);
+        self.progress = progress;
+        if running {
+            // A fresh run starts its spinner from the top, even when the
+            // previous run's frame was still "Running" on screen.
+            self.spin_started = Some(Instant::now());
+            self.spin_frame = 0;
+            self.start_spin_clock(cx);
+        } else {
+            self.spin_started = None;
+        }
+        cx.notify();
+    }
+
+    /// Keeps the stop control repainting while a run is live.
+    ///
+    /// One lightweight task per run: it ticks the spinner clock, asks gpui to
+    /// repaint the composer, and stops as soon as the run is no longer
+    /// `Running` (or the bar is gone). A paused run idles without frames.
+    fn start_spin_clock(&mut self, cx: &mut Context<Self>) {
+        if self.spin_task_running {
+            return;
+        }
+        self.spin_task_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SPIN_FRAME_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !matches!(this.progress, ProgressState::Running) {
+                            this.spin_task_running = false;
+                            return false;
+                        }
+                        this.spin_frame = this.spin_frame.wrapping_add(1);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_progress_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -973,6 +1040,12 @@ impl Render for PromptBar {
         // A run can spend a while waiting on the model's first bytes, so the
         // control shows that work is happening rather than only offering the
         // interrupt: a static block reads as "stopped" during that gap.
+        let spin = self
+            .spin_started
+            .map(|started| {
+                (started.elapsed().as_secs_f32() / SPIN_PERIOD.as_secs_f32()).rem_euclid(1.0)
+            })
+            .unwrap_or(0.0);
         let stop = h_flex()
             .id("prompt-bar-stop-control")
             .debug_selector(|| "prompt-bar-stop-control".into())
@@ -988,7 +1061,12 @@ impl Render for PromptBar {
             .child(
                 div()
                     .debug_selector(|| "prompt-bar-stop-spinner".into())
-                    .child(Spinner::new().small().color(cx.theme().primary_foreground)),
+                    .child(
+                        Icon::new(IconName::Loader)
+                            .size(px(15.))
+                            .text_color(cx.theme().primary_foreground)
+                            .transform(Transformation::rotate(percentage(spin))),
+                    ),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 cx.emit(PromptBarEvent::CancelRequested {

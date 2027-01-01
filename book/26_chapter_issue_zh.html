@@ -850,6 +850,7 @@
 <li class="toc-l2"><a href="#115-2027-01-01--final-answer-%E7%9A%84%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%A7%BB%E5%88%B0%E7%AD%94%E6%A1%88%E5%BA%95%E9%83%A8%E6%8C%89-t3code-%E6%A0%B7%E5%BC%8F%E8%A1%A5-copy-%E4%B8%8E-thumbs" title="115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs"><span class="toc-label">115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs</span></a></li>
 <li class="toc-l2"><a href="#116-2027-01-01--tool%E5%90%8E%E5%8F%B0%E4%BB%BB%E5%8A%A1%E5%BC%B9%E7%AA%97%E5%86%85%E5%AE%B9%E8%A2%AB%E8%A3%81%E5%88%87%E5%BC%B9%E7%AA%97%E4%BD%93%E5%86%85%E6%94%AF%E6%8C%81%E6%BB%9A%E5%8A%A8%E9%A2%84%E8%A7%88%E5%85%A8%E9%83%A8" title="116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部"><span class="toc-label">116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部</span></a></li>
 <li class="toc-l2"><a href="#117-2027-01-01--%E7%AD%94%E6%A1%88%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%9A%84%E5%9B%BE%E6%A0%87%E6%8C%89%E9%92%AE%E6%82%AC%E5%81%9C%E6%98%BE%E7%A4%BA%E5%8A%9F%E8%83%BD%E5%90%8D" title="117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名"><span class="toc-label">117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名</span></a></li>
+<li class="toc-l2"><a href="#118-2027-01-01--queued-%E6%8F%90%E7%A4%BA%E6%8E%A5%E7%AE%A1%E5%93%8D%E5%BA%94%E6%97%B6%E5%81%9C%E6%AD%A2%E6%8C%89%E9%92%AE%E7%9A%84%E8%BD%AC%E5%9C%88%E5%9B%BE%E6%A0%87%E4%BF%9D%E6%8C%81%E8%BD%AC%E5%8A%A8" title="118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动"><span class="toc-label">118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25982,6 +25983,29 @@ Copy 为 <code>Copy message</code> / <code>复制消息</code>（复制后的确
 时钟推进 700ms 后四个按钮各自出现自己的提示；369 passed）。</p>
 <p><strong>Pointers：</strong><code>crates/desktop/src/root.rs</code>（<code>AnswerActionHint</code>、
 <code>answer_action_hint</code>、<code>answer_actions</code>）。</p>
+<h2 id="118-2027-01-01--queued-提示接管响应时停止按钮的转圈图标保持转动">118. 2027-01-01 — QUEUED 提示接管响应时，停止按钮的转圈图标保持转动</h2>
+<p><strong>现象：</strong>上一轮结束时，队列里的提示自动接管成为正在响应的 prompt；此时
+composer 右下角的红底停止按钮里，转圈图标停在上一轮最后的角度不再转动，看起来像卡住了。
+第一轮手动提交时图标正常旋转。</p>
+<p><strong>根因：</strong>停止按钮吃的是 <code>gpui_component::Spinner</code>，它的
+<code>with_animation</code> 用共享的 <code>"circle"</code> 动画 id；而队列接管时
+Ready 提交与 flush 提交落在同一帧里，<code>ProgressState</code> 从 <code>Running</code>
+直接保持到下一轮 <code>Running</code>，<code>PromptBar</code> 从未真正渲染过非运行帧，
+转圈元素沿用上一轮的状态。</p>
+<p><strong>决策：</strong>composer 自己掌握转圈时钟。<code>PromptBar</code> 增加
+<code>spin_started</code> / <code>spin_frame</code> / <code>spin_task_running</code>：
+<code>set_progress</code> 每次进入 <code>Running</code> 都重置起点并从首帧启动一条每
+16ms 自增并 <code>cx.notify()</code> 的任务（离开 <code>Running</code> 自动退出，空闲时
+不请求帧）；停止控件改成 <code>IconName::Loader</code>，角度按经过时间 / 900ms 计算
+（<code>Transformation::rotate</code>），不再依赖 <code>Spinner</code> 的共享动画 id。
+无论首轮还是队列接管（含同帧 Ready→Running）都会重新从 0° 转起来。</p>
+<p><strong>验证：</strong><code>cargo test -p tact-desktop --lib</code>（新增
+<code>the_running_spinner_keeps_turning_when_a_queued_prompt_takes_over</code>：运行中
+推进时钟后 <code>spin_frame</code> 增长；<code>Pending</code>→<code>Running</code> 同帧发生
+后计数归零并继续增长，<code>prompt-bar-stop-spinner</code> 始终渲染；371 passed）。</p>
+<p><strong>Pointers：</strong><code>crates/desktop/src/ui/prompt_bar.rs</code>
+（<code>SPIN_PERIOD</code>、<code>set_progress</code>、<code>start_spin_clock</code>、
+停止控件）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>

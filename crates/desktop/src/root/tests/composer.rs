@@ -822,3 +822,76 @@ fn a_multi_line_draft_stays_inside_the_composer_frame(cx: &mut TestAppContext) {
     shutdown.shutdown_blocking().unwrap();
     let _ = std::fs::remove_dir_all(data_dir);
 }
+
+/// The stop control's spinner keeps turning while a run is live, and a
+/// queued prompt taking over restarts it: the Ready commit and the queue-flush
+/// commit can land in the same frame, so the composer never paints a
+/// non-running frame between the two runs.
+#[gpui::test]
+fn the_running_spinner_keeps_turning_when_a_queued_prompt_takes_over(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.session.phase = SessionPhase::Running;
+            this.snapshot = Arc::new(snapshot);
+            this.prompt.update(cx, |prompt, cx| {
+                prompt.set_progress(ProgressState::Running, cx);
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        window.debug_bounds("prompt-bar-stop-spinner").is_some(),
+        "the running composer paints the stop spinner"
+    );
+    let start = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    window
+        .cx
+        .background_executor
+        .advance_clock(Duration::from_millis(40));
+    window.run_until_parked();
+    let after_tick = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    assert!(
+        after_tick > start,
+        "the spinner repaints while a run is live: {start} -> {after_tick}"
+    );
+
+    // The previous run ends and the queued prompt starts within one frame:
+    // the composer goes Pending -> Running without being drawn in between.
+    window.update(|window, cx| {
+        root.update(cx, |this, cx| {
+            let mut snapshot = (*this.snapshot).clone();
+            snapshot.session.phase = SessionPhase::Running;
+            this.snapshot = Arc::new(snapshot);
+            this.prompt.update(cx, |prompt, cx| {
+                prompt.set_progress(ProgressState::Pending, cx);
+                prompt.set_progress(ProgressState::Running, cx);
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let restarted = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    assert_eq!(
+        restarted, 0,
+        "the queued prompt's run starts a fresh spinner clock"
+    );
+    window
+        .cx
+        .background_executor
+        .advance_clock(Duration::from_millis(40));
+    window.run_until_parked();
+    let after = window.update(|_, cx| root.read(cx).prompt.read(cx).spin_frame);
+    assert!(
+        after > restarted,
+        "the queued prompt's spinner keeps turning: {restarted} -> {after}"
+    );
+    assert!(
+        window.debug_bounds("prompt-bar-stop-spinner").is_some(),
+        "the queued prompt still shows the spinner"
+    );
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
