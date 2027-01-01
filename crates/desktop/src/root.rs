@@ -8,11 +8,12 @@ use std::{
 };
 
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, AppContext as _, ClickEvent, Context, Entity,
-    FollowMode, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    PathBuilder, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, WeakEntity, Window, canvas, div, list, point, prelude::FluentBuilder as _, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, AnyView, App, AppContext as _, ClickEvent,
+    Context, Entity, FollowMode, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PathBuilder, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, canvas, div, list, point,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::FocusTrapElement as _;
 use gpui_component::popover::Popover;
@@ -15423,6 +15424,54 @@ fn message_queue_labels(locale: tact_catalog::CatalogLocale) -> MessageQueueLabe
     }
 }
 
+/// The hover hint beside an answer action: a small floating label naming what
+/// the icon does ("Copy message" / "复制消息"). Fork, Copy and the two thumbs
+/// are icon-only, so the hint is the only place the word appears.
+struct AnswerActionHint {
+    /// The button this hint belongs to (`fork`, `copy`, `feedback-up`,
+    /// `feedback-down`); also names the selector a test can look for.
+    action: &'static str,
+    label: SharedString,
+}
+
+impl Render for AnswerActionHint {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = theme::current(cx);
+        let selector = format!("answer-action-hint-{}", self.action);
+        h_flex()
+            .debug_selector(move || selector.clone())
+            .flex_none()
+            // Same offset gpui-component's own tooltips use, so the hint sits
+            // beside the pointer instead of under the glyph it names.
+            .m(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.popover)
+            .shadow(theme::floating_shadow(cx))
+            .px(px(8.))
+            .py(px(4.))
+            .text_size(px(11.))
+            .text_color(palette.popover_foreground)
+            .child(self.label.clone())
+    }
+}
+
+/// Builds the tooltip view for one answer action. gpui calls this once the
+/// pointer has rested on the button long enough to show its hint.
+fn answer_action_hint(
+    action: &'static str,
+    label: SharedString,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        cx.new(|_| AnswerActionHint {
+            action,
+            label: label.clone(),
+        })
+        .into()
+    }
+}
+
 /// The action bar under a finished final answer: Fork, Copy and the two
 /// thumbs, side by side at the bottom of the answer, then the answer's clock.
 ///
@@ -15460,6 +15509,10 @@ fn answer_actions(
             .debug_selector(move || format!("fork-from-answer-{row_ordinal}"))
             .role(Role::Button)
             .aria_label(i18n::text(language, TextKey::ForkFromHere))
+            .tooltip(answer_action_hint(
+                "fork",
+                SharedString::from(i18n::text(language, TextKey::ForkFromHere)),
+            ))
             .cursor_pointer()
             .size(px(26.))
             .flex()
@@ -15488,17 +15541,19 @@ fn answer_actions(
 
     let copy_text = markdown;
     let copy_view = row_view.clone();
+    let copy_label = SharedString::from(i18n::text(
+        language,
+        if copied {
+            TextKey::Copied
+        } else {
+            TextKey::CopyMessage
+        },
+    ));
     let copy = gpui_base::Button::new(("copy-answer", row_ordinal as usize))
         .debug_selector(move || format!("copy-answer-{row_ordinal}"))
         .role(Role::Button)
-        .aria_label(i18n::text(
-            language,
-            if copied {
-                TextKey::Copied
-            } else {
-                TextKey::CopyMessage
-            },
-        ))
+        .aria_label(copy_label.clone())
+        .tooltip(answer_action_hint("copy", copy_label))
         .cursor_pointer()
         .size(px(26.))
         .flex()
@@ -15557,10 +15612,16 @@ fn answer_actions(
         };
         let debug_selector = selector.clone();
         let view_weak = row_view.clone();
+        let hint = SharedString::from(i18n::text(language, label));
+        let action = match kind {
+            AnswerFeedback::Up => "feedback-up",
+            AnswerFeedback::Down => "feedback-down",
+        };
         gpui_base::Button::new((SharedString::from(selector.clone()), row_ordinal as usize))
             .debug_selector(move || debug_selector.clone())
             .role(Role::Button)
-            .aria_label(i18n::text(language, label))
+            .aria_label(hint.clone())
+            .tooltip(answer_action_hint(action, hint))
             .selected(on)
             .cursor_pointer()
             .size(px(26.))

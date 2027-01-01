@@ -315,6 +315,109 @@ fn a_final_answer_ends_with_fork_copy_and_feedback(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
+/// Fork, Copy and the two thumbs are icon-only, so hovering one shows a small
+/// hint naming the action — "Copy message" / "复制消息" on the copy glyph.
+#[gpui::test]
+fn answer_actions_name_themselves_on_hover(cx: &mut TestAppContext) {
+    let (root, window, shutdown, data_dir) = probe_root(cx);
+    window.simulate_resize(size(px(1280.), px(1200.)));
+    let view = tact_desktop_core::TranscriptView::from_rows(vec![std::sync::Arc::new(
+        tact_desktop_core::TranscriptRow {
+            id: tact_desktop_core::RowId::new(1),
+            ordinal: 0,
+            loop_id: None,
+            time: None,
+            message_ordinal: Some(2),
+            body: tact_desktop_core::RowBody::Assistant(
+                tact_desktop_core::transcript::AssistantRow {
+                    markdown: "the answer".into(),
+                    status: tact_desktop_core::RowStatus::Success,
+                    suggestions: [].into(),
+                    phase: Some(MessagePhase::FinalAnswer),
+                },
+            ),
+        },
+    )]);
+    window.update(|_, cx| {
+        root.update(cx, |this, cx| {
+            set_transcript_session(this, "hover-hint-test", 1, &view, cx);
+        });
+    });
+    window.update(|window, cx| window.draw(cx).clear(cx));
+    let language = window.update(|_, cx| root.read(cx).snapshot.language);
+
+    let actions = [
+        (
+            "fork-from-answer-0",
+            "answer-action-hint-fork",
+            TextKey::ForkFromHere,
+        ),
+        (
+            "copy-answer-0",
+            "answer-action-hint-copy",
+            TextKey::CopyMessage,
+        ),
+        (
+            "feedback-up-0",
+            "answer-action-hint-feedback-up",
+            TextKey::Helpful,
+        ),
+        (
+            "feedback-down-0",
+            "answer-action-hint-feedback-down",
+            TextKey::NotHelpful,
+        ),
+    ];
+    for (button_selector, hint_selector, key) in actions {
+        let button = match window.debug_bounds(button_selector) {
+            Some(bounds) => bounds,
+            None => panic!("{button_selector} is painted"),
+        };
+        // Nothing is shown while the pointer is away from the bar.
+        assert!(
+            window.debug_bounds(hint_selector).is_none(),
+            "{hint_selector} is a hover hint, not a permanent label"
+        );
+
+        // Resting the pointer on the button schedules the hint; it shows once
+        // the tooltip delay elapses.
+        window.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            window.debug_bounds(hint_selector).is_none(),
+            "{hint_selector} waits for the pointer to rest"
+        );
+        window
+            .cx
+            .background_executor
+            .advance_clock(Duration::from_millis(700));
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+
+        let label = i18n::text(language, key);
+        let hint = window
+            .debug_bounds(hint_selector)
+            .unwrap_or_else(|| panic!("{button_selector} must name itself \"{label}\" on hover"));
+        assert!(
+            hint.size.width > px(0.) && hint.size.height > px(0.),
+            "{hint_selector} paints a real label"
+        );
+
+        // Move the pointer off the bar so the next action starts a fresh hover.
+        window.simulate_mouse_move(point(px(8.), px(8.)), None, gpui::Modifiers::default());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window
+            .cx
+            .background_executor
+            .advance_clock(Duration::from_millis(700));
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    shutdown.shutdown_blocking().unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
 /// The workspace switcher sits in the title bar and opens the folder
 /// picker. It must be clickable: the title bar's own drag handling runs
 /// `start_window_move` on any pointer movement, which steals the click.

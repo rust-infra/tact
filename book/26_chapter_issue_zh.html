@@ -849,6 +849,7 @@
 <li class="toc-l2"><a href="#114-2027-01-01--%E6%9D%83%E9%99%90%E5%8D%A1%E5%86%8D%E6%94%B6%E7%B4%A7banner-%E8%B4%B4%E5%88%B0%E4%BB%BB%E5%8A%A1%E5%8D%A1%E4%B8%8A%E8%BF%90%E8%A1%8C%E6%A0%87%E9%A2%98%E9%99%8D%E4%B8%80%E6%A1%A3" title="114. 2027-01-01 — 权限卡再收紧，banner 贴到任务卡上，运行标题降一档"><span class="toc-label">114. 2027-01-01 — 权限卡再收紧，banner 贴到任务卡上，运行标题降一档</span></a></li>
 <li class="toc-l2"><a href="#115-2027-01-01--final-answer-%E7%9A%84%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%A7%BB%E5%88%B0%E7%AD%94%E6%A1%88%E5%BA%95%E9%83%A8%E6%8C%89-t3code-%E6%A0%B7%E5%BC%8F%E8%A1%A5-copy-%E4%B8%8E-thumbs" title="115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs"><span class="toc-label">115. 2027-01-01 — Final Answer 的操作栏移到答案底部，按 t3code 样式补 Copy 与 thumbs</span></a></li>
 <li class="toc-l2"><a href="#116-2027-01-01--tool%E5%90%8E%E5%8F%B0%E4%BB%BB%E5%8A%A1%E5%BC%B9%E7%AA%97%E5%86%85%E5%AE%B9%E8%A2%AB%E8%A3%81%E5%88%87%E5%BC%B9%E7%AA%97%E4%BD%93%E5%86%85%E6%94%AF%E6%8C%81%E6%BB%9A%E5%8A%A8%E9%A2%84%E8%A7%88%E5%85%A8%E9%83%A8" title="116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部"><span class="toc-label">116. 2027-01-01 — 工具/后台任务弹窗内容被裁切，弹窗体内支持滚动预览全部</span></a></li>
+<li class="toc-l2"><a href="#117-2027-01-01--%E7%AD%94%E6%A1%88%E6%93%8D%E4%BD%9C%E6%A0%8F%E7%9A%84%E5%9B%BE%E6%A0%87%E6%8C%89%E9%92%AE%E6%82%AC%E5%81%9C%E6%98%BE%E7%A4%BA%E5%8A%9F%E8%83%BD%E5%90%8D" title="117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名"><span class="toc-label">117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名</span></a></li>
 <li class="toc-l2"><a href="#related-docs" title="Related Docs"><span class="toc-label">Related Docs</span></a></li>
 </ol>
 </div>
@@ -25965,6 +25966,22 @@ Copy 写入剪贴板并亮起确认态、两个 thumb 可切换与取消）。</
 滚轮后输出上移 &gt;100px 且 footer 不动；368 passed）。</p>
 <p><strong>Pointers：</strong><code>crates/desktop/src/root.rs</code>（两个 reader 弹窗、
 <code>settings-list</code>、<code>extensions-list</code>）。</p>
+<h2 id="117-2027-01-01--答案操作栏的图标按钮悬停显示功能名">117. 2027-01-01 — 答案操作栏的图标按钮悬停显示功能名</h2>
+<p><strong>现象：</strong>Fork、Copy 与两个反馈按钮都是 26px 的纯图标按钮，除了无障碍 aria-label
+之外界面上没有任何文字说明，新用户看不出 ⑂ 与两个拇指各代表什么。</p>
+<p><strong>决策：</strong>给四个按钮挂上 gpui 原生 tooltip（<code>.tooltip(build)</code>，
+默认 500ms 悬停延迟，在指针旁偏移 8px 处显示）：新增 <code>AnswerActionHint</code> 视图，
+小号悬浮标签（圆角 6、发丝描边、<code>popover</code> 底、11px 文字、<code>floating_shadow</code>），
+文字沿用各按钮已有的 i18n key——Fork 为 <code>Fork from here</code> / <code>从此处创建分支</code>，
+Copy 为 <code>Copy message</code> / <code>复制消息</code>（复制后的确认态为 <code>Copied</code> / <code>已复制</code>），
+拇指为 <code>Helpful</code> / <code>有帮助</code> 与 <code>Not helpful</code> / <code>没帮助</code>。
+提示视图的 debug selector 按动作命名为
+<code>answer-action-hint-{fork,copy,feedback-up,feedback-down}</code>。</p>
+<p><strong>验证：</strong><code>cargo test -p tact-desktop --lib</code>（新增
+<code>answer_actions_name_themselves_on_hover</code>：离开时不显示、悬停未到延迟不显示、
+时钟推进 700ms 后四个按钮各自出现自己的提示；369 passed）。</p>
+<p><strong>Pointers：</strong><code>crates/desktop/src/root.rs</code>（<code>AnswerActionHint</code>、
+<code>answer_action_hint</code>、<code>answer_actions</code>）。</p>
 <hr />
 <h2 id="related-docs">Related Docs</h2>
 <ul>
